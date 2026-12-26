@@ -1,0 +1,18 @@
+[package]
+name = "localscribe-capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+localscribe-protocol.workspace = true
+hound.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+windows-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,34 @@
+[package]
+name = "localscribe-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "localscribe_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+localscribe-protocol.workspace = true
+localscribe-capture.workspace = true
+localscribe-audio.workspace = true
+localscribe-asr.workspace = true
+localscribe-storage.workspace = true
+localscribe-models.workspace = true
+localscribe-session.workspace = true
+tauri.workspace = true
+tauri-plugin-dialog.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+directories.workspace = true
+parking_lot.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

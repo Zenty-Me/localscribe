@@ -1,0 +1,18 @@
+[package]
+name = "localscribe-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+localscribe-protocol.workspace = true
+rusqlite.workspace = true
+crossbeam-channel.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

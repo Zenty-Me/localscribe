@@ -1,0 +1,639 @@
+// Frozen single-source TypeScript mirror of crates/protocol & Tauri 2 IPC contract.
+// Owned by coordinator — workers must treat this file as READ-ONLY.
+
+export const PROTOCOL_VERSION = 1;
+
+export type SeqString = string; // Decimal u64 string, compare using BigInt(a) vs BigInt(b)
+
+export type ErrorCode =
+  | "invalid_argument"
+  | "invalid_state"
+  | "stale_client"
+  | "stale_generation"
+  | "not_found"
+  | "conflict"
+  | "already_exists"
+  | "cancelled"
+  | "timeout"
+  | "device_not_found"
+  | "device_unavailable"
+  | "device_format_unsupported"
+  | "device_lost"
+  | "com_init_failed"
+  | "audio_pipeline_error"
+  | "runtime_missing"
+  | "runtime_load_failed"
+  | "runtime_arch_mismatch"
+  | "runtime_symbol_missing"
+  | "runtime_version_mismatch"
+  | "runtime_hash_mismatch"
+  | "model_missing"
+  | "model_invalid"
+  | "model_hash_mismatch"
+  | "model_download_failed"
+  | "model_import_invalid"
+  | "asr_init_failed"
+  | "asr_inference_failed"
+  | "vad_init_failed"
+  | "vad_inference_failed"
+  | "storage_locked"
+  | "storage_io_failed"
+  | "storage_corrupt"
+  | "export_target_exists"
+  | "export_failed"
+  | "grant_invalid"
+  | "internal";
+
+export type Stage =
+  | "bootstrap"
+  | "capture"
+  | "audio"
+  | "vad"
+  | "asr"
+  | "runtime"
+  | "models"
+  | "storage"
+  | "export"
+  | "session"
+  | "ipc";
+
+export interface EditConflict {
+  session_id: string;
+  segment_id: string;
+  current_rev: number;
+  current_text: string;
+  selection_seq: SeqString;
+}
+
+export interface AppError {
+  code: ErrorCode;
+  stage: Stage;
+  message: string;
+  retryable: boolean;
+  native_code: number | null;
+  conflict?: EditConflict | null;
+}
+
+export type DeviceChoice =
+  | { kind: "default_multimedia" }
+  | { kind: "endpoint"; id: string };
+
+export interface DeviceInfo {
+  id: string;
+  name: string;
+  is_default: boolean;
+  sample_rate: number | null;
+  channels: number | null;
+}
+
+export type Precision = "int8" | "fp32";
+export type InferenceBackend = "cpu" | "mock";
+
+export interface RuntimeFileStatus {
+  name: string;
+  present: boolean;
+  hash_ok: boolean;
+  path: string | null;
+}
+
+export interface RuntimeStatus {
+  ready: boolean;
+  runtime_dir: string;
+  sherpa_version: string | null;
+  ort_version: string | null;
+  expected_sherpa_version: string;
+  expected_ort_version: string;
+  backend: InferenceBackend;
+  files: RuntimeFileStatus[];
+  error: string | null;
+}
+
+export type ModelFileRole = "encoder" | "decoder" | "tokens";
+
+export interface ModelFileSpec {
+  role: ModelFileRole;
+  name: string;
+  size_bytes: number;
+  sha256: string;
+}
+
+export type ModelInstallSource =
+  | { kind: "official" }
+  | { kind: "hf_mirror" }
+  | { kind: "custom_https"; base_url: string }
+  | { kind: "local_directory"; path: string }
+  | { kind: "local_archive"; path: string };
+
+export interface ModelPrecisionInfo {
+  precision: Precision;
+  recommended: boolean;
+  total_bytes: number;
+  installed: boolean;
+  active: boolean;
+  files: ModelFileSpec[];
+}
+
+export interface ModelInfo {
+  id: string;
+  name: string;
+  version: string;
+  languages: string[];
+  sample_rate: number;
+  license: string;
+  description: string;
+  install_dir: string;
+  variants: ModelPrecisionInfo[];
+}
+
+export type ModelJobPhase =
+  | "queued"
+  | "downloading"
+  | "extracting"
+  | "verifying"
+  | "probing"
+  | "activating"
+  | "completed"
+  | "cancelled"
+  | "failed";
+
+export interface ModelProgress {
+  job_id: string;
+  model_id: string;
+  precision: Precision;
+  phase: ModelJobPhase;
+  file: string | null;
+  bytes: number;
+  total: number | null;
+  message: string | null;
+  error: string | null;
+}
+
+export type ModelJobState = ModelProgress;
+
+export type SessionState =
+  | "idle"
+  | "loading"
+  | "live"
+  | "pausing"
+  | "paused"
+  | "stopping"
+  | "error";
+
+export type SessionStatus =
+  | "loading"
+  | "live"
+  | "pausing"
+  | "paused"
+  | "stopping"
+  | "completed"
+  | "interrupted"
+  | "error";
+
+export type RevisionKind = "live" | "refine" | "manual";
+export type CutReason =
+  | "silence"
+  | "no_packet"
+  | "soft"
+  | "hard"
+  | "pause"
+  | "stop"
+  | "gap"
+  | "device_lost";
+
+export type TimelineEventKind =
+  | "session_created"
+  | "epoch_opened"
+  | "epoch_closed"
+  | "segment_committed"
+  | "revision_appended"
+  | "revision_selected"
+  | "pause"
+  | "resume"
+  | "gap"
+  | "hard_split"
+  | "session_completed"
+  | "session_interrupted"
+  | "session_error";
+
+export type ExportFormat = "markdown" | "txt" | "json" | "srt";
+
+export interface GapEvent {
+  start_ms: number;
+  end_ms: number;
+  dropped_frames: number;
+  reason: string;
+}
+
+export interface SessionRow {
+  id: string;
+  title: string;
+  started_utc: string;
+  ended_utc: string | null;
+  status: SessionStatus;
+  model_id: string;
+  model_version: string;
+  precision: Precision;
+  backend: InferenceBackend;
+  last_seq: SeqString;
+  last_committed_ms: number;
+  segment_count: number;
+  gap_count: number;
+  end_reason: string | null;
+}
+
+export interface SegmentRow {
+  session_id: string;
+  segment_id: string;
+  epoch: number;
+  start_ms: number;
+  end_ms: number;
+  created_seq: SeqString;
+  selected_rev: number;
+  selection_seq: SeqString;
+  text: string;
+  revision_count: number;
+  cut_reason: CutReason;
+  estimated: boolean;
+}
+
+export interface RevisionRow {
+  session_id: string;
+  segment_id: string;
+  rev: number;
+  kind: RevisionKind;
+  text: string;
+  base_rev: number | null;
+  created_seq: SeqString;
+  created_utc: string;
+}
+
+export interface RevisionChange {
+  segment_id: string;
+  rev: number;
+  selected_rev: number;
+  selection_seq: SeqString;
+  kind: RevisionKind;
+  text: string;
+  base_rev: number | null;
+}
+
+export interface TimelineEntry {
+  session_id: string;
+  seq: SeqString;
+  kind: TimelineEventKind;
+  epoch: number | null;
+  segment_id: string | null;
+  rev: number | null;
+  start_ms: number;
+  end_ms: number;
+  reason: string | null;
+}
+
+export interface AudioLevel {
+  rms: number;
+  peak: number;
+  speech_prob: number;
+  speech_active: boolean;
+  no_signal: boolean;
+}
+
+export interface SessionMetrics {
+  elapsed_ms: number;
+  raw_queue_ms: number;
+  pcm_queue_ms: number;
+  dropped_frames: number;
+  gap_count: number;
+  total_gap_ms: number;
+  decode_rtf: number;
+  last_first_token_ms: number | null;
+  backend: InferenceBackend;
+  model_ready: boolean;
+  saved_segments: number;
+  unsaved_segments: number;
+}
+
+export interface PartialCaption {
+  session_id: string;
+  epoch: number;
+  generation: number;
+  segment_id: string;
+  update: number;
+  start_ms: number;
+  text: string;
+}
+
+export interface ActiveSessionInfo {
+  session_id: string;
+  generation: number;
+  epoch: number;
+  device_id: string;
+  device_name: string;
+  model_id: string;
+  precision: Precision;
+  backend: InferenceBackend;
+  state: SessionState;
+  last_seq: SeqString;
+  unsaved_count: number;
+}
+
+export interface BootstrapPayload {
+  protocol_version: number;
+  client_id: string;
+  state: SessionState;
+  active: ActiveSessionInfo | null;
+  runtime: RuntimeStatus;
+  models: ModelInfo[];
+  recovered_sessions: string[];
+}
+
+export interface StatusPayload {
+  state: SessionState;
+  active: ActiveSessionInfo | null;
+  current_partial: PartialCaption | null;
+  metrics: SessionMetrics | null;
+  unsaved_count: number;
+}
+
+export interface SubscriptionAck {
+  subscription_id: string;
+  state: SessionState;
+  active: ActiveSessionInfo | null;
+  current_partial: PartialCaption | null;
+  last_seq: SeqString;
+}
+
+export interface OpReceipt {
+  request_id: string;
+  session_id: string;
+  generation: number;
+  state: SessionState;
+}
+
+export interface StoppedSummary {
+  session_id: string;
+  generation: number;
+  last_seq: SeqString;
+  saved_count: number;
+  gap_count: number;
+  gap_ms: number;
+  unsaved_count: number;
+}
+
+export interface SessionListPage {
+  sessions: SessionRow[];
+  next_cursor: string | null;
+}
+
+export interface SnapshotPage {
+  session: SessionRow;
+  last_seq: SeqString;
+  segments: SegmentRow[];
+  next_cursor: string | null;
+  timeline: TimelineEntry[];
+}
+
+export type EditSegmentOutcome =
+  | {
+      outcome: "updated";
+      segment: SegmentRow;
+      revision: RevisionRow;
+      last_seq: SeqString;
+    }
+  | {
+      outcome: "conflict";
+      conflict: EditConflict;
+    };
+
+export interface PathGrant {
+  grant_id: string;
+  display_name: string;
+  exists: boolean;
+}
+
+export interface ExportReceipt {
+  path: string;
+  format: ExportFormat;
+  last_seq: SeqString;
+  segment_count: number;
+}
+
+export type WireEvent =
+  | {
+      type: "partial";
+      session_id: string;
+      epoch: number;
+      generation: number;
+      segment_id: string;
+      update: number;
+      start_ms: number;
+      text: string;
+    }
+  | {
+      type: "partial_cleared";
+      session_id: string;
+      epoch: number;
+      generation: number;
+      segment_id: string;
+    }
+  | {
+      type: "committed";
+      session_id: string;
+      epoch: number;
+      seq: SeqString;
+      segment: SegmentRow;
+    }
+  | {
+      type: "revision";
+      session_id: string;
+      seq: SeqString;
+      change: RevisionChange;
+    }
+  | {
+      type: "session_changed";
+      session_id: string;
+      seq: SeqString;
+      session: SessionRow;
+    }
+  | {
+      type: "timeline";
+      session_id: string;
+      seq: SeqString;
+      entry: TimelineEntry;
+    }
+  | {
+      type: "gap";
+      session_id: string;
+      epoch: number | null;
+      seq: SeqString;
+      gap: GapEvent;
+    }
+  | {
+      type: "state";
+      session_id: string | null;
+      epoch: number | null;
+      generation: number | null;
+      version: number;
+      state: SessionState;
+      device_name: string | null;
+      reason: string | null;
+    }
+  | {
+      type: "stopped";
+      summary: StoppedSummary;
+    }
+  | {
+      type: "meter";
+      session_id: string;
+      generation: number;
+      level: AudioLevel;
+    }
+  | {
+      type: "metrics";
+      session_id: string;
+      generation: number;
+      metrics: SessionMetrics;
+    }
+  | {
+      type: "session_deleted";
+      session_id: string;
+    }
+  | {
+      type: "error";
+      session_id: string | null;
+      generation: number | null;
+      error: AppError;
+    }
+  | {
+      type: "resync_required";
+      session_id: string | null;
+    };
+
+// ============================================================================
+// Tauri 2 IPC Command Request Payloads (all commands take `{ req }` (+ optional `onEvent`/`onProgress` Channel))
+// ============================================================================
+
+export interface SubscribeReq {
+  client_id: string;
+  session_id: string | null;
+}
+
+export interface UnsubscribeReq {
+  subscription_id: string;
+}
+
+export interface StartSessionReq {
+  client_id: string;
+  request_id: string;
+  device: DeviceChoice;
+  model_id: string;
+  precision: Precision;
+  asr_threads?: number;
+  title?: string | null;
+}
+
+export interface SessionOpReq {
+  client_id: string;
+  request_id: string;
+  session_id: string;
+  generation: number;
+}
+
+export interface ResumeSessionReq extends SessionOpReq {
+  device?: DeviceChoice | null;
+}
+
+export interface ListSessionsReq {
+  cursor?: string | null;
+  limit?: number;
+}
+
+export interface GetSnapshotReq {
+  session_id: string;
+  before_cursor?: string | null;
+  limit?: number;
+  as_of_seq?: SeqString | null;
+}
+
+export interface GetChangesReq {
+  session_id: string;
+  after_seq: SeqString;
+  limit?: number;
+}
+
+export interface ListRevisionsReq {
+  session_id: string;
+  segment_id: string;
+}
+
+export interface EditSegmentReq {
+  session_id: string;
+  segment_id: string;
+  base_rev: number;
+  expected_selection_seq: SeqString;
+  text: string;
+  op_id: string;
+}
+
+export interface SelectRevisionReq {
+  session_id: string;
+  segment_id: string;
+  target_rev: number;
+  expected_selection_seq: SeqString;
+  op_id: string;
+}
+
+export interface DeleteSessionReq {
+  session_id: string;
+  expected_last_seq?: SeqString | null;
+}
+
+export interface PickExportTargetReq {
+  format: ExportFormat;
+  default_name?: string | null;
+}
+
+export interface ExportSessionReq {
+  session_id: string;
+  format: ExportFormat;
+  grant_id: string;
+  expected_last_seq?: SeqString | null;
+  overwrite_confirmed: boolean;
+}
+
+export interface ExportUnsavedReq {
+  grant_id: string;
+  overwrite_confirmed: boolean;
+}
+
+export interface PickModelSourceReq {
+  kind: "archive" | "folder";
+}
+
+export type InstallModelSourceInput =
+  | { kind: "official" }
+  | { kind: "hf_mirror" }
+  | { kind: "custom_https"; base_url: string }
+  | { kind: "grant"; grant_id: string };
+
+export interface InstallModelReq {
+  model_id: string;
+  precision: Precision;
+  source: InstallModelSourceInput;
+}
+
+export interface ModelJobReq {
+  job_id: string;
+}
+
+export interface ActivateModelReq {
+  model_id: string;
+  version: string;
+  precision: Precision;
+}
+
+export interface AckRenderReq {
+  session_id: string;
+  generation: number;
+  segment_id: string;
+  update: number;
+}

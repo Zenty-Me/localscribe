@@ -15,6 +15,7 @@ apps/desktop/src-tauri/gen/
 
 # Local models, runtime data, SQLite DBs, audio recordings
 models/downloaded/
+*.dll
 *.onnx
 *.bin
 *.gguf

@@ -1,0 +1,70 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/protocol",
+  "crates/capture",
+  "crates/audio",
+  "crates/asr",
+  "crates/storage",
+  "crates/models",
+  "crates/session",
+  "apps/bench",
+  "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+localscribe-protocol = { path = "crates/protocol" }
+localscribe-capture = { path = "crates/capture" }
+localscribe-audio = { path = "crates/audio" }
+localscribe-asr = { path = "crates/asr" }
+localscribe-storage = { path = "crates/storage" }
+localscribe-models = { path = "crates/models" }
+localscribe-session = { path = "crates/session" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+crossbeam-channel = "0.5"
+parking_lot = "0.12"
+rtrb = "0.3"
+rubato = "0.16"
+hound = "3.5"
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "api-28"] }
+libloading = "0.8"
+rusqlite = { version = "0.34", features = ["bundled"] }
+sha2 = "0.10"
+hex = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+bzip2 = "0.5"
+tar = "0.4"
+directories = "6"
+tempfile = "3"
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+tauri = { version = "2", features = [] }
+tauri-build = { version = "2", features = [] }
+tauri-plugin-dialog = "=2.9.0"
+windows-core = "=0.62.2"
+windows = { version = "=0.62.2", features = [
+  "Win32_Foundation",
+  "Win32_Media_Audio",
+  "Win32_Media_KernelStreaming",
+  "Win32_Media_Multimedia",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Performance",
+  "Win32_System_Threading",
+  "Win32_System_Variant",
+  "Win32_UI_Shell_PropertiesSystem",
+  "Win32_Devices_FunctionDiscovery",
+] }

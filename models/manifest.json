@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "runtime": {
+    "sherpa_onnx_version": "2.0.4",
+    "onnxruntime_version": "1.28.2",
+    "silero_vad": {
+      "version": "6.3",
+      "file": "silero_vad.onnx",
+      "size_bytes": 2204103,
+      "sha256": "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31",
+      "license": "MIT",
+      "source_url": "https://raw.githubusercontent.com/snakers4/silero-vad/v6.3/src/silero_vad/data/silero_vad.onnx"
+    }
+  },
+  "models": [
+    {
+      "id": "sherpa-onnx-streaming-paraformer-bilingual-zh-en",
+      "name": "Paraformer 流式中英双语",
+      "version": "2024-03-09-8e40c432",
+      "languages": ["zh", "en"],
+      "sample_rate": 16000,
+      "license": "Apache-2.0",
+      "description": "阿里达摩院流式中英双语 Paraformer（sherpa-onnx 导出），低延迟 CPU 实时转写首选。",
+      "official_archive_url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-paraformer-bilingual-zh-en.tar.bz2",
+      "mirrors": {
+        "official": "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-paraformer-bilingual-zh-en/resolve/8e40c43232a1c5c66c82111efc5820d3accca11b",
+        "hf_mirror": "https://hf-mirror.com/csukuangfj/sherpa-onnx-streaming-paraformer-bilingual-zh-en/resolve/8e40c43232a1c5c66c82111efc5820d3accca11b"
+      },
+      "variants": {
+        "int8": {
+          "precision": "int8",
+          "recommended": true,
+          "total_bytes": 237202501,
+          "files": [
+            {
+              "role": "encoder",
+              "name": "encoder.int8.onnx",
+              "size_bytes": 165462184,
+              "sha256": "81a70226a8934e6ed92aa1d4fc486b428b5398e2f2619ed4897b7294cab90e9a"
+            },
+            {
+              "role": "decoder",
+              "name": "decoder.int8.onnx",
+              "size_bytes": 71664561,
+              "sha256": "f3cca9f77bb9d93c8fcbfb63ae617b6b1ee96818df3aa3b151c40658fe38594f"
+            },
+            {
+              "role": "tokens",
+              "name": "tokens.txt",
+              "size_bytes": 75756,
+              "sha256": "59aba8873a2ed1e122c25fee421e25f283b63290efbde85c1f01a853d83cb6e6"
+            }
+          ]
+        },
+        "fp32": {
+          "precision": "fp32",
+          "recommended": false,
+          "total_bytes": 864888677,
+          "files": [
+            {
+              "role": "encoder",
+              "name": "encoder.onnx",
+              "size_bytes": 636348877,
+              "sha256": "832c8e8d3f758f4ab0fcfc011eec91154ecd129b7305564a7b461b20064ebcc6"
+            },
+            {
+              "role": "decoder",
+              "name": "decoder.onnx",
+              "size_bytes": 228464044,
+              "sha256": "e178f5a7dd4efbf5905a797807006d773b12116eb39fed3d16758e68f9f50921"
+            },
+            {
+              "role": "tokens",
+              "name": "tokens.txt",
+              "size_bytes": 75756,
+              "sha256": "59aba8873a2ed1e122c25fee421e25f283b63290efbde85c1f01a853d83cb6e6"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}
