@@ -1,0 +1,34 @@
+# Rust / Cargo
+/target/
+**/target/
+
+# Node / Frontend
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+.vite/
+
+# Tauri / Windows build outputs
+apps/desktop/src-tauri/gen/
+*.pdb
+
+# Local models, runtime data, SQLite DBs, audio recordings
+models/downloaded/
+*.onnx
+*.bin
+*.gguf
+*.wav
+*.pcm
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+
+# Logs & OS & IDE
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+.tmp/
