@@ -76,6 +76,7 @@ fn probe_model_set_propagates_runtime_missing() {
     let tmp = tempfile::tempdir().unwrap();
     let model_set = ModelSet {
         id: "test".into(),
+        arch: localscribe_protocol::ModelArch::StreamingParaformer,
         version: "1".into(),
         precision: Precision::Int8,
         encoder: tmp.path().join("encoder.onnx"),

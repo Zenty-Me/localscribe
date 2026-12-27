@@ -42,6 +42,7 @@ pub struct StartSessionReq {
     pub model_id: String,
     pub precision: Precision,
     pub asr_threads: Option<u16>,
+    pub playback_speed_x100: Option<u16>,
     pub title: Option<String>,
 }
 
@@ -249,7 +250,8 @@ pub fn start_session(
         device: req.device,
         model_id: req.model_id,
         precision: req.precision,
-        asr_threads: req.asr_threads.unwrap_or(2),
+        asr_threads: req.asr_threads.unwrap_or(4),
+        playback_speed_x100: req.playback_speed_x100.unwrap_or(100),
         title: req.title,
     };
     state

@@ -12,8 +12,8 @@ use std::{
 
 use bzip2::read::BzDecoder;
 use localscribe_protocol::{
-    AppError, AppResult, ErrorCode, InstallModelRequest, ModelFileRole, ModelFileSpec, ModelInfo,
-    ModelInstallSource, ModelJobPhase, ModelJobState, ModelManager, ModelPrecisionInfo,
+    AppError, AppResult, ErrorCode, InstallModelRequest, ModelArch, ModelFileRole, ModelFileSpec,
+    ModelInfo, ModelInstallSource, ModelJobPhase, ModelJobState, ModelManager, ModelPrecisionInfo,
     ModelProgress, ModelSet, Precision, Stage,
 };
 use parking_lot::Mutex;
@@ -34,6 +34,8 @@ struct ManifestDoc {
 #[derive(Debug, Clone, Deserialize)]
 struct ManifestModel {
     id: String,
+    #[serde(default)]
+    arch: ModelArch,
     name: String,
     version: String,
     languages: Vec<String>,
@@ -56,18 +58,23 @@ struct MirrorUrls {
 #[derive(Debug, Clone, Deserialize)]
 struct VariantMap {
     int8: VariantSpec,
-    fp32: VariantSpec,
+    #[serde(default)]
+    fp32: Option<VariantSpec>,
 }
 
 impl VariantMap {
-    fn get(&self, precision: Precision) -> &VariantSpec {
+    fn get(&self, precision: Precision) -> Option<&VariantSpec> {
         match precision {
-            Precision::Int8 => &self.int8,
-            Precision::Fp32 => &self.fp32,
+            Precision::Int8 => Some(&self.int8),
+            Precision::Fp32 => self.fp32.as_ref(),
         }
     }
-    fn all(&self) -> [&VariantSpec; 2] {
-        [&self.int8, &self.fp32]
+    fn all(&self) -> Vec<&VariantSpec> {
+        let mut list = vec![&self.int8];
+        if let Some(fp32) = &self.fp32 {
+            list.push(fp32);
+        }
+        list
     }
 }
 
@@ -138,17 +145,24 @@ impl ModelService {
         }
         for m in &manifest.models {
             for v in m.variants.all() {
-                if v.precision != m.variants.get(v.precision).precision {
+                let expected = m.variants.get(v.precision).ok_or_else(|| {
+                    err(ErrorCode::ModelInvalid, "manifest variant precision missing")
+                })?;
+                if v.precision != expected.precision {
                     return Err(err(
                         ErrorCode::ModelInvalid,
                         "manifest variant precision mismatch",
                     ));
                 }
-                for role in [
-                    ModelFileRole::Encoder,
-                    ModelFileRole::Decoder,
-                    ModelFileRole::Tokens,
-                ] {
+                let required_roles: &[ModelFileRole] = match m.arch {
+                    ModelArch::SenseVoice => &[ModelFileRole::Model, ModelFileRole::Tokens],
+                    ModelArch::StreamingParaformer | ModelArch::Whisper => &[
+                        ModelFileRole::Encoder,
+                        ModelFileRole::Decoder,
+                        ModelFileRole::Tokens,
+                    ],
+                };
+                for &role in required_roles {
                     let f = v.file(role)?;
                     if f.name.is_empty() || f.name.contains(['/', '\\']) {
                         return Err(err(
@@ -267,7 +281,12 @@ impl ModelService {
                     format!("model not in manifest: {model_id}"),
                 )
             })?;
-        let variant = model.variants.get(precision);
+        let variant = model.variants.get(precision).ok_or_else(|| {
+            err(
+                ErrorCode::ModelMissing,
+                format!("precision {} not available for model {model_id}", precision.as_str()),
+            )
+        })?;
         if variant.precision != precision {
             return Err(err(
                 ErrorCode::ModelInvalid,
@@ -334,15 +353,25 @@ impl ModelService {
         variant: &VariantSpec,
         dir: &Path,
     ) -> AppResult<ModelSet> {
-        let encoder = variant.file(ModelFileRole::Encoder)?;
-        let decoder = variant.file(ModelFileRole::Decoder)?;
         let tokens = variant.file(ModelFileRole::Tokens)?;
+        let (encoder, decoder) = match model.arch {
+            ModelArch::SenseVoice => {
+                let single = variant.file(ModelFileRole::Model)?;
+                (dir.join(&single.name), PathBuf::new())
+            }
+            ModelArch::StreamingParaformer | ModelArch::Whisper => {
+                let encoder = variant.file(ModelFileRole::Encoder)?;
+                let decoder = variant.file(ModelFileRole::Decoder)?;
+                (dir.join(&encoder.name), dir.join(&decoder.name))
+            }
+        };
         Ok(ModelSet {
             id: model.id.clone(),
+            arch: model.arch,
             version: model.version.clone(),
             precision: variant.precision,
-            encoder: dir.join(&encoder.name),
-            decoder: dir.join(&decoder.name),
+            encoder,
+            decoder,
             tokens: dir.join(&tokens.name),
             vad: self.vad_path.clone(),
         })
@@ -902,6 +931,7 @@ impl ModelManager for ModelService {
             }
             out.push(ModelInfo {
                 id: model.id.clone(),
+                arch: model.arch,
                 name: model.name.clone(),
                 version: model.version.clone(),
                 languages: model.languages.clone(),
@@ -958,7 +988,11 @@ impl ModelManager for ModelService {
         let Some(model) = model else {
             return Ok(None);
         };
-        if model.variants.get(active.precision).precision != active.precision {
+        if !model
+            .variants
+            .get(active.precision)
+            .is_some_and(|v| v.precision == active.precision)
+        {
             return Ok(None);
         }
         match self.resolve(&active.model_id, active.precision) {

@@ -25,12 +25,13 @@ export interface ToastItem {
 export interface Preferences {
   defaultPrecision: Precision;
   asrThreads: number;
+  playbackSpeedX100: number;
 }
 
 const PREFS_KEY = "localscribe.preferences";
 
 function loadPreferences(): Preferences {
-  const fallback: Preferences = { defaultPrecision: "int8", asrThreads: 2 };
+  const fallback: Preferences = { defaultPrecision: "int8", asrThreads: 4, playbackSpeedX100: 100 };
   if (typeof localStorage === "undefined") return fallback;
   const raw = localStorage.getItem(PREFS_KEY);
   if (!raw) return fallback;
@@ -42,6 +43,10 @@ function loadPreferences(): Preferences {
         typeof parsed.asrThreads === "number" && Number.isFinite(parsed.asrThreads)
           ? Math.min(8, Math.max(1, Math.round(parsed.asrThreads)))
           : fallback.asrThreads,
+      playbackSpeedX100:
+        typeof parsed.playbackSpeedX100 === "number" && Number.isFinite(parsed.playbackSpeedX100)
+          ? Math.min(250, Math.max(100, Math.round(parsed.playbackSpeedX100)))
+          : fallback.playbackSpeedX100,
     };
   } catch {
     // Corrupted local preference blob: fall back to documented defaults.
@@ -68,7 +73,11 @@ export const useAppStore = defineStore("app", () => {
   const runtimeError = ref<AppError | null>(null);
   const modelsError = ref<AppError | null>(null);
   const devicesError = ref<AppError | null>(null);
-  const preferences = ref<Preferences>({ defaultPrecision: "int8", asrThreads: 2 });
+  const preferences = ref<Preferences>({
+    defaultPrecision: "int8",
+    asrThreads: 4,
+    playbackSpeedX100: 100,
+  });
   const firstRun = ref(false);
 
   let toastSeq = 0;
@@ -175,6 +184,9 @@ export const useAppStore = defineStore("app", () => {
     }
     if (patch.asrThreads !== undefined && Number.isFinite(patch.asrThreads)) {
       next.asrThreads = Math.min(8, Math.max(1, Math.round(patch.asrThreads)));
+    }
+    if (patch.playbackSpeedX100 !== undefined && Number.isFinite(patch.playbackSpeedX100)) {
+      next.playbackSpeedX100 = Math.min(250, Math.max(100, Math.round(patch.playbackSpeedX100)));
     }
     preferences.value = next;
     savePreferences(next);

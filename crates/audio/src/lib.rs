@@ -1,6 +1,10 @@
+pub mod agc;
 mod decode;
+pub mod wsola;
 
 use std::collections::VecDeque;
+
+use agc::AudioAgc;
 
 use localscribe_protocol::{
     AppError, AppResult, AudioFormat, AudioFrame16k, AudioLevel, CutReason,
@@ -29,6 +33,7 @@ pub struct AudioPipelineConfig {
     pub hard_split_samples: u64,
     pub no_signal_timeout_ms: u64,
     pub level_decay_ms: u64,
+    pub enable_agc: bool,
 }
 
 impl Default for AudioPipelineConfig {
@@ -44,7 +49,28 @@ impl Default for AudioPipelineConfig {
             hard_split_samples: 20 * 16_000, // 20s
             no_signal_timeout_ms: 3_000,
             level_decay_ms: 100,
+            enable_agc: false,
         }
+    }
+}
+
+impl AudioPipelineConfig {
+    /// Tuned live/replay configuration with real-time AGC for low system volume
+    /// and playback-speed-scaled VAD silence windows so 1.25x..2.0x video still
+    /// segments cleanly at natural pauses.
+    pub fn for_live_session(playback_speed_x100: u16) -> Self {
+        let speed = f64::from(playback_speed_x100.clamp(100, 250)) / 100.0;
+        let mut cfg = Self {
+            enable_agc: true,
+            ..Self::default()
+        };
+        cfg.tail_silence_windows = ((19.0 / speed).round() as usize).clamp(8, 19);
+        cfg.soft_split_pause_windows = ((4.0 / speed).round() as usize).clamp(2, 4);
+        // Slightly shorter soft/hard wall-clock split when playing sped-up audio
+        // so stretched utterances stay under ~20s for optimal offline/SenseVoice accuracy.
+        cfg.soft_split_samples = ((15.0 / speed).round() as u64).clamp(7, 18) * 16_000;
+        cfg.hard_split_samples = ((18.0 / speed).round() as u64).clamp(9, 20) * 16_000;
+        cfg
     }
 }
 
@@ -194,6 +220,7 @@ pub struct AudioPipeline<V: VadScorer> {
     closed_feed_end: u64,
     next_segment_counter: u64,
     last_voice_qpc_100ns: Option<u64>,
+    agc: AudioAgc,
 }
 
 impl<V: VadScorer> AudioPipeline<V> {
@@ -247,6 +274,7 @@ impl<V: VadScorer> AudioPipeline<V> {
         let ring_capacity = cfg
             .pre_roll_samples
             .saturating_add(4096 + VAD_WINDOW_SAMPLES);
+        let agc = AudioAgc::new(cfg.enable_agc);
 
         Ok(Self {
             cfg,
@@ -293,6 +321,7 @@ impl<V: VadScorer> AudioPipeline<V> {
             closed_feed_end: 0,
             next_segment_counter: 0,
             last_voice_qpc_100ns: None,
+            agc,
         })
     }
 
@@ -405,12 +434,11 @@ impl<V: VadScorer> AudioPipeline<V> {
                 relation,
                 PositionRelation::Jump(_) | PositionRelation::BackJump
             );
-        // Realtek/Windows WASAPI loopback frequently resets device_pos backwards (BackJump)
-        // or sets DATA_DISCONTINUITY with 0 dropped frames and 0ms actual QPC gap during
-        // continuous playback. Only treat that as spurious jitter when relation is NOT a
-        // forward Jump(dropped > 0) AND trusted QPC proves < 50ms wall-clock gap.
+        // Realtek/Windows WASAPI loopback frequently sets DATA_DISCONTINUITY together with
+        // a forward or backward device_pos cursor resync while trusted QPC proves < 50ms
+        // elapsed (0ms audio lost). Smoothly re-anchor instead of cutting speech mid-word.
         let spurious_zero_ms_jitter = raw_gap
-            && !matches!(relation, PositionRelation::Jump(dropped) if dropped > 0)
+            && (discontinuity || !matches!(relation, PositionRelation::Jump(dropped) if dropped > 0))
             && match (packet_qpc, self.prev_qpc_end_100ns) {
                 (Some(qpc), Some(prev_end)) => {
                     qpc.saturating_sub(prev_end) < 50 * HUNDRED_NS_PER_MS as u64
@@ -689,6 +717,7 @@ impl<V: VadScorer> AudioPipeline<V> {
         self.onset_start = None;
         self.last_voice_qpc_100ns = None;
         self.last_speech_prob = 0.0;
+        self.agc.reset();
         if self.next_sample_index > self.closed_feed_end {
             self.closed_feed_end = self.next_sample_index;
         }
@@ -731,9 +760,18 @@ impl<V: VadScorer> AudioPipeline<V> {
     }
 
     fn push_16k(&mut self, samples: &[f32]) {
-        for &sample in samples {
-            self.ring.push_back(sample);
-            self.next_sample_index += 1;
+        if self.cfg.enable_agc {
+            let mut buf = samples.to_vec();
+            self.agc.process_in_place(&mut buf);
+            for sample in buf {
+                self.ring.push_back(sample);
+                self.next_sample_index += 1;
+            }
+        } else {
+            for &sample in samples {
+                self.ring.push_back(sample);
+                self.next_sample_index += 1;
+            }
         }
     }
 
@@ -801,8 +839,10 @@ impl<V: VadScorer> AudioPipeline<V> {
                 next_sample_index,
                 resample_out,
                 resampler_emitted,
+                agc,
                 ..
             } = self;
+            agc.process_in_place(&mut resample_out[start..end]);
             for &sample in &resample_out[start..end] {
                 ring.push_back(sample);
                 *next_sample_index += 1;

@@ -56,6 +56,28 @@ pub trait StreamingAsrEngine {
     fn push(&mut self, samples: &[f32]) -> AppResult<Option<String>>;
     fn finish(&mut self) -> AppResult<Option<String>>;
     fn abort(&mut self);
+
+    /// Maximum 20ms audio frames buffered in the ASR queue before backpressure isolation.
+    /// Streaming engines default to 25 (500ms); bidirectional offline engines override higher
+    /// so full-utterance finalization does not drop the start of the next sentence.
+    fn max_queue_frames(&self) -> usize {
+        25
+    }
+
+    /// Optional whole-utterance finalization hook used when speed compensation stretches
+    /// the entire utterance in a single seamless WSOLA pass instead of chunk boundaries.
+    fn finish_with_audio(&mut self, _samples: &[f32]) -> Option<AppResult<Option<String>>> {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelArch {
+    #[default]
+    StreamingParaformer,
+    SenseVoice,
+    Whisper,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +85,7 @@ pub trait StreamingAsrEngine {
 pub enum ModelFileRole {
     Encoder,
     Decoder,
+    Model,
     Tokens,
 }
 
@@ -100,6 +123,8 @@ pub struct ModelPrecisionInfo {
 #[serde(rename_all = "snake_case")]
 pub struct ModelInfo {
     pub id: String,
+    #[serde(default)]
+    pub arch: ModelArch,
     pub name: String,
     pub version: String,
     pub languages: Vec<String>,
@@ -114,6 +139,8 @@ pub struct ModelInfo {
 #[serde(rename_all = "snake_case")]
 pub struct ModelSet {
     pub id: String,
+    #[serde(default)]
+    pub arch: ModelArch,
     pub version: String,
     pub precision: Precision,
     pub encoder: PathBuf,

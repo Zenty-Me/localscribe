@@ -27,6 +27,10 @@ pub struct RunKey {
     pub generation: u64,
 }
 
+fn default_playback_speed_x100() -> u16 {
+    100
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct StartSessionConfig {
@@ -34,6 +38,8 @@ pub struct StartSessionConfig {
     pub model_id: String,
     pub precision: Precision,
     pub asr_threads: u16,
+    #[serde(default = "default_playback_speed_x100")]
+    pub playback_speed_x100: u16,
     pub title: Option<String>,
 }
 

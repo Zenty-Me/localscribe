@@ -16,6 +16,7 @@ fn start_session_request_round_trips_default_and_endpoint_devices() {
         model_id: "paraformer-zh".into(),
         precision: Precision::Int8,
         asr_threads: Some(4),
+        playback_speed_x100: Some(150),
         title: None,
     };
     let value = serde_json::to_value(&default_device).expect("serialize");

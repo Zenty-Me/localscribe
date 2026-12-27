@@ -219,6 +219,7 @@ impl Harness {
                     model_id: MODEL_ID.into(),
                     precision: Precision::Int8,
                     asr_threads: 2,
+                    playback_speed_x100: 100,
                     title: Some("测试".into()),
                 },
             )
@@ -415,6 +416,7 @@ fn stale_client_and_generation_are_rejected() {
                 model_id: MODEL_ID.into(),
                 precision: Precision::Int8,
                 asr_threads: 1,
+                playback_speed_x100: 100,
                 title: None,
             },
         )
@@ -431,6 +433,7 @@ fn stale_client_and_generation_are_rejected() {
                 model_id: MODEL_ID.into(),
                 precision: Precision::Int8,
                 asr_threads: 1,
+                playback_speed_x100: 100,
                 title: None,
             },
         )
@@ -448,6 +451,7 @@ fn stale_client_and_generation_are_rejected() {
                 model_id: MODEL_ID.into(),
                 precision: Precision::Int8,
                 asr_threads: 1,
+                playback_speed_x100: 100,
                 title: None,
             },
         )

@@ -38,6 +38,7 @@ export interface StartSessionOptions {
   modelId: string;
   precision: Precision;
   asrThreads?: number;
+  playbackSpeedX100?: number;
   title?: string | null;
 }
 
@@ -756,6 +757,7 @@ export const useSessionStore = defineStore("session", () => {
       model_id: options.modelId,
       precision: options.precision,
       asr_threads: options.asrThreads,
+      playback_speed_x100: options.playbackSpeedX100 ?? 100,
       title: options.title ?? null,
     };
     const receipt = await ipc().startSession(req);

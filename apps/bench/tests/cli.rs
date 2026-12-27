@@ -54,19 +54,25 @@ fn models_list_json_contains_embedded_model() {
     let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
     let value: Value = serde_json::from_str(&stdout).expect("valid models JSON");
     let catalog = value.as_array().expect("catalog array");
-    assert!(
-        catalog.iter().any(|model| {
+    let paraformer = catalog
+        .iter()
+        .find(|model| {
             model.get("id").and_then(|id| id.as_str())
                 == Some("sherpa-onnx-streaming-paraformer-bilingual-zh-en")
-        }),
-        "embedded model id missing from {stdout}"
-    );
-    let model = &catalog[0];
-    let variants = model
+        })
+        .expect("embedded paraformer model missing");
+    let variants = paraformer
         .get("variants")
         .and_then(|v| v.as_array())
         .expect("variants array");
     assert_eq!(variants.len(), 2);
+    assert!(
+        catalog.iter().any(|model| {
+            model.get("id").and_then(|id| id.as_str())
+                == Some("sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17")
+        }),
+        "sense-voice model missing from {stdout}"
+    );
 }
 
 #[test]

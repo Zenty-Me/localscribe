@@ -124,8 +124,10 @@ pub struct LoopbackArgs {
     pub common: CommonModelArgs,
     #[arg(long, default_value_t = 10)]
     pub seconds: u64,
-    #[arg(long, default_value_t = 2)]
+    #[arg(long, default_value_t = 4)]
     pub threads: u16,
+    #[arg(long, default_value_t = 1.0)]
+    pub speed: f32,
     #[arg(long)]
     pub export_md: Option<PathBuf>,
 }
@@ -136,8 +138,10 @@ pub struct ReplayArgs {
     pub input: PathBuf,
     #[command(flatten)]
     pub common: CommonModelArgs,
-    #[arg(long, default_value_t = 2)]
+    #[arg(long, default_value_t = 4)]
     pub threads: u16,
+    #[arg(long, default_value_t = 1.0)]
+    pub speed: f32,
     #[arg(long)]
     pub realtime: bool,
     #[arg(long)]

@@ -169,6 +169,49 @@ impl NativeRuntime {
         )
     }
 
+    /// Create the appropriate real ASR engine for `model_set.arch` (SenseVoice, Whisper, or Paraformer).
+    pub fn create_asr_engine(
+        &self,
+        model_set: &ModelSet,
+        num_threads: u16,
+    ) -> AppResult<Box<dyn localscribe_protocol::StreamingAsrEngine + Send>> {
+        match model_set.arch {
+            localscribe_protocol::ModelArch::StreamingParaformer => {
+                struct SendParaformer(ParaformerEngine);
+                unsafe impl Send for SendParaformer {}
+                impl localscribe_protocol::StreamingAsrEngine for SendParaformer {
+                    fn warmup(&mut self) -> AppResult<()> {
+                        self.0.warmup()
+                    }
+                    fn begin(&mut self) -> AppResult<()> {
+                        self.0.begin()
+                    }
+                    fn push(&mut self, samples: &[f32]) -> AppResult<Option<String>> {
+                        self.0.push(samples)
+                    }
+                    fn finish(&mut self) -> AppResult<Option<String>> {
+                        self.0.finish()
+                    }
+                    fn abort(&mut self) {
+                        self.0.abort()
+                    }
+                }
+                let engine = self.create_paraformer(model_set, num_threads)?;
+                Ok(Box::new(SendParaformer(engine)))
+            }
+            localscribe_protocol::ModelArch::SenseVoice
+            | localscribe_protocol::ModelArch::Whisper => {
+                let engine = crate::offline::OfflineAsrEngine::new(
+                    self.api,
+                    &self.env,
+                    model_set,
+                    num_threads,
+                )?;
+                Ok(Box::new(engine))
+            }
+        }
+    }
+
     fn load(dir: &Path) -> AppResult<NativeRuntime> {
         let mut missing = Vec::new();
         let mut mismatched = Vec::new();
@@ -413,6 +456,38 @@ unsafe fn resolve_api(lib: &Library, path: &Path) -> AppResult<SherpaApi> {
         destroy_online_recognizer_result: fn_ptr!(
             b"SherpaOnnxDestroyOnlineRecognizerResult\0",
             crate::ffi::FnDestroyOnlineRecognizerResult
+        ),
+        create_offline_recognizer: fn_ptr!(
+            b"SherpaOnnxCreateOfflineRecognizer\0",
+            crate::ffi::FnCreateOfflineRecognizer
+        ),
+        destroy_offline_recognizer: fn_ptr!(
+            b"SherpaOnnxDestroyOfflineRecognizer\0",
+            crate::ffi::FnDestroyOfflineRecognizer
+        ),
+        create_offline_stream: fn_ptr!(
+            b"SherpaOnnxCreateOfflineStream\0",
+            crate::ffi::FnCreateOfflineStream
+        ),
+        destroy_offline_stream: fn_ptr!(
+            b"SherpaOnnxDestroyOfflineStream\0",
+            crate::ffi::FnDestroyOfflineStream
+        ),
+        accept_waveform_offline: fn_ptr!(
+            b"SherpaOnnxAcceptWaveformOffline\0",
+            crate::ffi::FnAcceptWaveformOffline
+        ),
+        decode_offline_stream: fn_ptr!(
+            b"SherpaOnnxDecodeOfflineStream\0",
+            crate::ffi::FnDecodeOfflineStream
+        ),
+        get_offline_stream_result: fn_ptr!(
+            b"SherpaOnnxGetOfflineStreamResult\0",
+            crate::ffi::FnGetOfflineStreamResult
+        ),
+        destroy_offline_recognizer_result: fn_ptr!(
+            b"SherpaOnnxDestroyOfflineRecognizerResult\0",
+            crate::ffi::FnDestroyOfflineRecognizerResult
         ),
     })
 }

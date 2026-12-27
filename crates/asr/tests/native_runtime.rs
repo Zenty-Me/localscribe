@@ -61,6 +61,7 @@ fn real_runtime_loads_and_silero_vad_scores_windows() {
 
     let missing_model = ModelSet {
         id: "test".into(),
+        arch: localscribe_protocol::ModelArch::StreamingParaformer,
         version: "1".into(),
         precision: Precision::Int8,
         encoder: dir.join("missing-encoder.onnx"),

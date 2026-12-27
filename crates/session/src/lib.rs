@@ -49,7 +49,6 @@ pub struct Subscription {
 const RAW_QUEUE_CAPACITY: usize = 100;
 const CTRL_QUEUE_CAPACITY: usize = 256;
 const SUB_QUEUE_CAPACITY: usize = 512;
-const ASR_QUEUE_MAX_AUDIO: usize = 25;
 const ASR_PARTIAL_INTERVAL: Duration = Duration::from_millis(100);
 const METRICS_INTERVAL: Duration = Duration::from_secs(1);
 const METER_INTERVAL: Duration = Duration::from_millis(100);
@@ -1213,13 +1212,15 @@ struct AsrState {
 }
 
 struct AsrQueue {
+    max_audio: usize,
     state: Mutex<AsrState>,
     cv: Condvar,
 }
 
 impl AsrQueue {
-    fn new() -> Self {
+    fn new(max_audio: usize) -> Self {
         Self {
+            max_audio: max_audio.max(1),
             state: Mutex::new(AsrState {
                 events: VecDeque::new(),
                 audio_count: 0,
@@ -1235,7 +1236,7 @@ impl AsrQueue {
         if state.closed {
             return true;
         }
-        if state.isolating || state.audio_count >= ASR_QUEUE_MAX_AUDIO {
+        if state.isolating || state.audio_count >= self.max_audio {
             return false;
         }
         state.events.push_back(ev);
@@ -1283,6 +1284,10 @@ impl AsrQueue {
         self.state.lock().isolating
     }
 
+    fn max_audio(&self) -> usize {
+        self.max_audio
+    }
+
     fn set_isolating(&self, value: bool) {
         self.state.lock().isolating = value;
     }
@@ -1297,6 +1302,87 @@ impl VadScorer for DynVad {
 
     fn reset(&mut self) {
         self.0.reset();
+    }
+}
+
+/// Wraps any `StreamingAsrEngine` with pitch-preserving WSOLA time-stretching
+/// when playback speed compensation (1.25x..2.0x) is enabled.
+struct SpeedCompensatedAsr {
+    inner: Box<dyn StreamingAsrEngine + Send>,
+    speed_x100: u16,
+    pending: Vec<f32>,
+    raw_utterance: Vec<f32>,
+}
+
+impl SpeedCompensatedAsr {
+    fn new(inner: Box<dyn StreamingAsrEngine + Send>, speed_x100: u16) -> Self {
+        Self {
+            inner,
+            speed_x100,
+            pending: Vec::with_capacity(16_000),
+            raw_utterance: Vec::with_capacity(16_000 * 16),
+        }
+    }
+}
+
+impl StreamingAsrEngine for SpeedCompensatedAsr {
+    fn warmup(&mut self) -> AppResult<()> {
+        self.inner.warmup()
+    }
+
+    fn begin(&mut self) -> AppResult<()> {
+        self.pending.clear();
+        self.raw_utterance.clear();
+        self.inner.begin()
+    }
+
+    fn push(&mut self, samples: &[f32]) -> AppResult<Option<String>> {
+        // Retain raw utterance (capped at 25s pre-stretch) for seamless whole-utterance finalization.
+        const MAX_RAW_SAMPLES: usize = 25 * 16_000;
+        let rem = MAX_RAW_SAMPLES.saturating_sub(self.raw_utterance.len());
+        self.raw_utterance
+            .extend_from_slice(&samples[..samples.len().min(rem)]);
+
+        self.pending.extend_from_slice(samples);
+        const CHUNK: usize = 12_800; // 0.8s @ 16kHz for fewer partial seam boundaries
+        let mut latest = None;
+        while self.pending.len() >= CHUNK {
+            let block: Vec<f32> = self.pending.drain(..CHUNK).collect();
+            let stretched =
+                localscribe_audio::wsola::stretch_for_playback_speed(&block, self.speed_x100);
+            if let Some(text) = self.inner.push(&stretched)? {
+                latest = Some(text);
+            }
+        }
+        Ok(latest)
+    }
+
+    fn finish(&mut self) -> AppResult<Option<String>> {
+        let raw = std::mem::take(&mut self.raw_utterance);
+        let tail = std::mem::take(&mut self.pending);
+        if !raw.is_empty() {
+            let full_stretched =
+                localscribe_audio::wsola::stretch_for_playback_speed(&raw, self.speed_x100);
+            if let Some(res) = self.inner.finish_with_audio(&full_stretched) {
+                return res;
+            }
+        }
+        if !tail.is_empty() {
+            let stretched =
+                localscribe_audio::wsola::stretch_for_playback_speed(&tail, self.speed_x100);
+            let _ = self.inner.push(&stretched)?;
+        }
+        self.inner.finish()
+    }
+
+    fn abort(&mut self) {
+        self.pending.clear();
+        self.raw_utterance.clear();
+        self.inner.abort();
+    }
+
+    fn max_queue_frames(&self) -> usize {
+        self.inner.max_queue_frames()
     }
 }
 
@@ -1457,7 +1543,13 @@ fn load_and_run_epoch(shared: &Arc<Shared>, session_id: &str) {
                     ));
                 }
                 let model_set = models.resolve(&config.model_id, config.precision)?;
-                let (mut asr, backend) = create_asr(&model_set, config.asr_threads)?;
+                let (asr_raw, backend) = create_asr(&model_set, config.asr_threads)?;
+                let mut asr: Box<dyn StreamingAsrEngine + Send> =
+                    if config.playback_speed_x100 > 105 {
+                        Box::new(SpeedCompensatedAsr::new(asr_raw, config.playback_speed_x100))
+                    } else {
+                        asr_raw
+                    };
                 let vad = create_vad(&model_set)?;
                 asr.warmup()?;
                 Ok(Prepared {
@@ -1616,7 +1708,7 @@ fn load_and_run_epoch(shared: &Arc<Shared>, session_id: &str) {
     let source_format = opened.format;
     let (raw_tx, raw_rx) = bounded::<OwnedPacket>(RAW_QUEUE_CAPACITY);
     let (ctrl_tx, ctrl_rx) = bounded::<ControlMsg>(CTRL_QUEUE_CAPACITY);
-    let asr_queue = Arc::new(AsrQueue::new());
+    let asr_queue = Arc::new(AsrQueue::new(prepared.asr.max_queue_frames()));
     let run_capture = run.clone();
     let ctrl_tx_capture = ctrl_tx.clone();
     let capture_handle = thread::spawn(move || {
@@ -1629,6 +1721,7 @@ fn load_and_run_epoch(shared: &Arc<Shared>, session_id: &str) {
         epoch,
         source_format,
         timeline_ms,
+        config.playback_speed_x100,
         DynVad(prepared.vad),
         asr_queue.clone(),
     );
@@ -1967,6 +2060,7 @@ struct DspState {
     epoch: u32,
     format: AudioFormat,
     epoch_offset_ms: u64,
+    playback_speed_x100: u16,
     vad: Option<DynVad>,
     pipeline: Option<AudioPipeline<DynVad>>,
     last_processed_seq: u64,
@@ -1986,6 +2080,7 @@ impl DspState {
         epoch: u32,
         format: AudioFormat,
         epoch_offset_ms: u64,
+        playback_speed_x100: u16,
         vad: DynVad,
         asr_queue: Arc<AsrQueue>,
     ) -> Self {
@@ -1996,6 +2091,7 @@ impl DspState {
             epoch,
             format,
             epoch_offset_ms,
+            playback_speed_x100,
             vad: Some(vad),
             pipeline: None,
             last_processed_seq: 0,
@@ -2026,7 +2122,7 @@ impl DspState {
             self.epoch_offset_ms,
             qpc_100ns,
             vad,
-            AudioPipelineConfig::default(),
+            AudioPipelineConfig::for_live_session(self.playback_speed_x100),
         ) {
             Ok(pipeline) => {
                 self.pipeline = Some(pipeline);
@@ -2129,7 +2225,7 @@ impl DspState {
         if !self.asr_queue.is_isolating() {
             return;
         }
-        if self.asr_queue.audio_count() > ASR_QUEUE_MAX_AUDIO / 2 {
+        if self.asr_queue.audio_count() > self.asr_queue.max_audio() / 2 {
             return;
         }
         let dropped = self.isolation_dropped;

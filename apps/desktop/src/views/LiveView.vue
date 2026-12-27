@@ -271,6 +271,14 @@ async function refreshDevices(): Promise<void> {
   }
 }
 
+const SPEED_OPTIONS = [
+  { label: "1.0× 原速", value: 100 },
+  { label: "1.25×", value: 125 },
+  { label: "1.5×", value: 150 },
+  { label: "1.75×", value: 175 },
+  { label: "2.0×", value: 200 },
+] as const;
+
 async function start(): Promise<void> {
   if (!canStart.value) return;
   const active = app.activeModel;
@@ -282,6 +290,7 @@ async function start(): Promise<void> {
       modelId: active.model.id,
       precision: active.variant.precision,
       asrThreads: app.preferences.asrThreads,
+      playbackSpeedX100: app.preferences.playbackSpeedX100,
     });
   } catch (e) {
     app.pushToast(`开始转写失败：${toAppError(e).message}`, "error");
@@ -498,6 +507,20 @@ function dismissConflict(): void {
           >
             前往运行诊断
           </button>
+          <div style="margin-top: 8px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+            <span class="field-hint" style="margin: 0; font-weight: 600;">倍速补偿：</span>
+            <button
+              v-for="opt in SPEED_OPTIONS"
+              :key="opt.value"
+              type="button"
+              class="btn btn-small"
+              :class="app.preferences.playbackSpeedX100 === opt.value ? 'btn-primary' : 'btn-ghost'"
+              :disabled="session.isLive || session.state === 'loading'"
+              @click="app.updatePreferences({ playbackSpeedX100: opt.value })"
+            >
+              {{ opt.label }}
+            </button>
+          </div>
         </div>
 
         <div class="control-block transport-block">

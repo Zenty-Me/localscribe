@@ -29,34 +29,6 @@ struct SubscriptionEntry {
     channel: Channel<WireEvent>,
 }
 
-struct SendEngine(localscribe_asr::ParaformerEngine);
-
-// SAFETY: the engine owns its raw sherpa pointers exclusively; the controller moves it
-// once to a single ASR worker thread and never accesses it from two threads at once.
-unsafe impl Send for SendEngine {}
-
-impl StreamingAsrEngine for SendEngine {
-    fn warmup(&mut self) -> AppResult<()> {
-        self.0.warmup()
-    }
-
-    fn begin(&mut self) -> AppResult<()> {
-        self.0.begin()
-    }
-
-    fn push(&mut self, samples: &[f32]) -> AppResult<Option<String>> {
-        self.0.push(samples)
-    }
-
-    fn finish(&mut self) -> AppResult<Option<String>> {
-        self.0.finish()
-    }
-
-    fn abort(&mut self) {
-        self.0.abort()
-    }
-}
-
 pub struct AppState {
     pub paths: AppPaths,
     pub storage: Arc<dyn StorageHandle>,
@@ -106,8 +78,8 @@ impl AppState {
             let runtime_dir = runtime_dir.clone();
             Arc::new(move |set: &ModelSet, threads: u16| {
                 let runtime = NativeRuntime::init_or_get(&runtime_dir)?;
-                let engine = runtime.create_paraformer(set, threads)?;
-                Ok((Box::new(SendEngine(engine)), InferenceBackend::Cpu))
+                let engine = runtime.create_asr_engine(set, threads)?;
+                Ok((engine, InferenceBackend::Cpu))
             })
         };
 

@@ -108,7 +108,8 @@ export interface RuntimeStatus {
   error: string | null;
 }
 
-export type ModelFileRole = "encoder" | "decoder" | "tokens";
+export type ModelArch = "streaming_paraformer" | "sense_voice" | "whisper";
+export type ModelFileRole = "encoder" | "decoder" | "model" | "tokens";
 
 export interface ModelFileSpec {
   role: ModelFileRole;
@@ -135,6 +136,7 @@ export interface ModelPrecisionInfo {
 
 export interface ModelInfo {
   id: string;
+  arch?: ModelArch;
   name: string;
   version: string;
   languages: string[];
@@ -528,6 +530,7 @@ export interface StartSessionReq {
   model_id: string;
   precision: Precision;
   asr_threads?: number;
+  playback_speed_x100?: number;
   title?: string | null;
 }
 

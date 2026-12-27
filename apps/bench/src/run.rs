@@ -12,7 +12,7 @@ use std::{
 
 use localscribe_asr::{
     EXPECTED_ORT_VERSION, EXPECTED_SHERPA_VERSION, MockAsrEngine, MockVadScorer, NativeRuntime,
-    ParaformerEngine, SileroVadScorer,
+    SileroVadScorer,
 };
 use localscribe_capture::WavAudioSource;
 use localscribe_models::{EMBEDDED_MANIFEST_JSON, ModelService};
@@ -93,33 +93,6 @@ impl VadScorer for SendVad {
 
     fn reset(&mut self) {
         self.0.reset();
-    }
-}
-
-struct SendAsr(ParaformerEngine);
-
-// shortcut: see SendVad; single-threaded engine ownership only.
-unsafe impl Send for SendAsr {}
-
-impl StreamingAsrEngine for SendAsr {
-    fn warmup(&mut self) -> AppResult<()> {
-        self.0.warmup()
-    }
-
-    fn begin(&mut self) -> AppResult<()> {
-        self.0.begin()
-    }
-
-    fn push(&mut self, samples: &[f32]) -> AppResult<Option<String>> {
-        self.0.push(samples)
-    }
-
-    fn finish(&mut self) -> AppResult<Option<String>> {
-        self.0.finish()
-    }
-
-    fn abort(&mut self) {
-        self.0.abort()
     }
 }
 
@@ -864,19 +837,18 @@ pub fn cmd_loopback(cli: &Cli, args: &LoopbackArgs) -> AppResult<i32> {
         }),
         create_asr: Arc::new(move |set: &ModelSet, threads: u16| {
             let runtime = NativeRuntime::init_or_get(&asr_runtime_dir)?;
-            let engine = runtime.create_paraformer(set, threads)?;
-            Ok((
-                Box::new(SendAsr(engine)) as Box<dyn StreamingAsrEngine + Send>,
-                InferenceBackend::Cpu,
-            ))
+            let engine = runtime.create_asr_engine(set, threads)?;
+            Ok((engine, InferenceBackend::Cpu))
         }),
     };
     let controller = SessionController::new(deps)?;
+    let speed_x100 = (args.speed * 100.0).round().clamp(100.0, 250.0) as u16;
     let config = StartSessionConfig {
         device: device_choice(&args.device),
         model_id: args.common.model_id.clone(),
         precision: args.common.precision.precision(),
         asr_threads: args.threads,
+        playback_speed_x100: speed_x100,
         title: Some("localscribe-bench loopback".to_string()),
     };
     let base = BaseInfo {
@@ -986,11 +958,8 @@ pub fn cmd_replay(cli: &Cli, args: &ReplayArgs) -> AppResult<i32> {
                     + Sync,
             > = Arc::new(move |set: &ModelSet, threads: u16| {
                 let runtime = NativeRuntime::init_or_get(&asr_runtime_dir)?;
-                let engine = runtime.create_paraformer(set, threads)?;
-                Ok((
-                    Box::new(SendAsr(engine)) as Box<dyn StreamingAsrEngine + Send>,
-                    InferenceBackend::Cpu,
-                ))
+                let engine = runtime.create_asr_engine(set, threads)?;
+                Ok((engine, InferenceBackend::Cpu))
             });
             (
                 service,
@@ -1025,11 +994,13 @@ pub fn cmd_replay(cli: &Cli, args: &ReplayArgs) -> AppResult<i32> {
         create_asr,
     };
     let controller = SessionController::new(deps)?;
+    let speed_x100 = (args.speed * 100.0).round().clamp(100.0, 250.0) as u16;
     let config = StartSessionConfig {
         device: localscribe_protocol::DeviceChoice::DefaultMultimedia,
         model_id: resolved_model_id.clone(),
         precision,
         asr_threads: args.threads,
+        playback_speed_x100: speed_x100,
         title: Some(if args.mock {
             "localscribe-bench replay (mock)".to_string()
         } else {

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use localscribe_asr::NativeRuntime;
 use localscribe_models::ModelProbeFn;
-use localscribe_protocol::{AppError, AppResult, ErrorCode, ModelSet, Precision, Stage};
+use localscribe_protocol::{AppError, AppResult, ErrorCode, ModelArch, ModelSet, Precision, Stage};
 
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -48,8 +48,15 @@ pub fn run_probe_subprocess(
             format!("cannot locate current executable for model probe: {e}"),
         )
     })?;
+    let arch_str = match set.arch {
+        ModelArch::StreamingParaformer => "streaming_paraformer",
+        ModelArch::SenseVoice => "sense_voice",
+        ModelArch::Whisper => "whisper",
+    };
     let mut child = Command::new(&exe)
         .arg("--probe-model")
+        .arg("--arch")
+        .arg(arch_str)
         .arg("--runtime-dir")
         .arg(runtime_dir)
         .arg("--encoder")
@@ -150,6 +157,7 @@ pub fn run_probe_cli_if_requested() -> Option<i32> {
 }
 
 struct ProbeArgs {
+    arch: ModelArch,
     runtime_dir: PathBuf,
     encoder: PathBuf,
     decoder: PathBuf,
@@ -161,6 +169,7 @@ fn parse_and_run_probe(args: &[String]) -> Result<(), String> {
     let parsed = parse_probe_args(args)?;
     let set = ModelSet {
         id: "probe".to_string(),
+        arch: parsed.arch,
         version: "probe".to_string(),
         precision: Precision::Int8,
         encoder: parsed.encoder,
@@ -172,6 +181,7 @@ fn parse_and_run_probe(args: &[String]) -> Result<(), String> {
 }
 
 fn parse_probe_args(args: &[String]) -> Result<ProbeArgs, String> {
+    let mut arch = ModelArch::StreamingParaformer;
     let mut runtime_dir = None;
     let mut encoder = None;
     let mut decoder = None;
@@ -185,6 +195,18 @@ fn parse_probe_args(args: &[String]) -> Result<ProbeArgs, String> {
             "--probe-model" => {
                 saw_probe_flag = true;
                 index += 1;
+            }
+            "--arch" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "missing value for --arch".to_string())?;
+                arch = match value.as_str() {
+                    "streaming_paraformer" => ModelArch::StreamingParaformer,
+                    "sense_voice" => ModelArch::SenseVoice,
+                    "whisper" => ModelArch::Whisper,
+                    other => return Err(format!("unknown --arch: {other}")),
+                };
+                index += 2;
             }
             key @ ("--runtime-dir" | "--encoder" | "--decoder" | "--tokens" | "--vad") => {
                 let value = args
@@ -209,9 +231,10 @@ fn parse_probe_args(args: &[String]) -> Result<ProbeArgs, String> {
         return Err("missing --probe-model".to_string());
     }
     Ok(ProbeArgs {
+        arch,
         runtime_dir: runtime_dir.ok_or("missing --runtime-dir")?,
         encoder: encoder.ok_or("missing --encoder")?,
-        decoder: decoder.ok_or("missing --decoder")?,
+        decoder: decoder.unwrap_or_default(),
         tokens: tokens.ok_or("missing --tokens")?,
         vad: vad.ok_or("missing --vad")?,
     })

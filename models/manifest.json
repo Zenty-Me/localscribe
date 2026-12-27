@@ -14,13 +14,109 @@
   },
   "models": [
     {
+      "id": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
+      "arch": "sense_voice",
+      "name": "SenseVoice-Small 高精度多语种（推荐·自带标点）",
+      "version": "2024-07-17-2365baea",
+      "languages": ["zh", "en", "yue", "ja", "ko"],
+      "sample_rate": 16000,
+      "license": "MIT",
+      "description": "阿里通义官方 FunAudioLLM SenseVoice-Small，双向全句上下文 + 内置中英标点与 ITN，中英混说与快语速/倍速表现远超流式 Paraformer，CPU 极速推理。",
+      "mirrors": {
+        "official": "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/2365baeacb507f821a0c8120fcee3d484dba7a07",
+        "hf_mirror": "https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/2365baeacb507f821a0c8120fcee3d484dba7a07"
+      },
+      "variants": {
+        "int8": {
+          "precision": "int8",
+          "recommended": true,
+          "total_bytes": 239549735,
+          "files": [
+            {
+              "role": "model",
+              "name": "model.int8.onnx",
+              "size_bytes": 239233841,
+              "sha256": "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51"
+            },
+            {
+              "role": "tokens",
+              "name": "tokens.txt",
+              "size_bytes": 315894,
+              "sha256": "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc"
+            }
+          ]
+        },
+        "fp32": {
+          "precision": "fp32",
+          "recommended": false,
+          "total_bytes": 937933072,
+          "files": [
+            {
+              "role": "model",
+              "name": "model.onnx",
+              "size_bytes": 937617178,
+              "sha256": "977016bd9c79f9eb343430b5cc305e07ab64d5212dff41b0dcfa1694bee9a8cb"
+            },
+            {
+              "role": "tokens",
+              "name": "tokens.txt",
+              "size_bytes": 315894,
+              "sha256": "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "sherpa-onnx-whisper-turbo",
+      "arch": "whisper",
+      "name": "Whisper Large-v3-Turbo（英文技术术语旗舰）",
+      "version": "2024-10-2ca6ff69",
+      "languages": ["zh", "en"],
+      "sample_rate": 16000,
+      "license": "MIT",
+      "description": "OpenAI Whisper Large-v3-Turbo，对英文技术词（Claude / Agent / Docker / API）与复杂中英混说理解最强、自带标点，CPU 推理较重适合高精度场景。",
+      "mirrors": {
+        "official": "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-turbo/resolve/2ca6ff69fc878651b770880507669577ac41c2ff",
+        "hf_mirror": "https://hf-mirror.com/csukuangfj/sherpa-onnx-whisper-turbo/resolve/2ca6ff69fc878651b770880507669577ac41c2ff"
+      },
+      "variants": {
+        "int8": {
+          "precision": "int8",
+          "recommended": false,
+          "total_bytes": 1036613791,
+          "files": [
+            {
+              "role": "encoder",
+              "name": "turbo-encoder.int8.onnx",
+              "size_bytes": 674716297,
+              "sha256": "b02dcdf54f3487341e93fe732b67d933c8dcb6735655f710640143081db38878b"
+            },
+            {
+              "role": "decoder",
+              "name": "turbo-decoder.int8.onnx",
+              "size_bytes": 361080764,
+              "sha256": "20accd02388482eb3a46bd615631adfdc85e1eb2c7db9ea3f02a40ffe6b81547"
+            },
+            {
+              "role": "tokens",
+              "name": "turbo-tokens.txt",
+              "size_bytes": 816730,
+              "sha256": "b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126"
+            }
+          ]
+        }
+      }
+    },
+    {
       "id": "sherpa-onnx-streaming-paraformer-bilingual-zh-en",
-      "name": "Paraformer 流式中英双语",
+      "arch": "streaming_paraformer",
+      "name": "Paraformer 流式中英双语（极速无标点）",
       "version": "2024-03-09-8e40c432",
       "languages": ["zh", "en"],
       "sample_rate": 16000,
       "license": "Apache-2.0",
-      "description": "阿里达摩院流式中英双语 Paraformer（sherpa-onnx 导出），低延迟 CPU 实时转写首选。",
+      "description": "纯因果流式 Paraformer，首字延迟最低（~300ms），但无标点且在快语速/英文术语场景弱于 SenseVoice 与 Whisper Turbo。",
       "official_archive_url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-paraformer-bilingual-zh-en.tar.bz2",
       "mirrors": {
         "official": "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-paraformer-bilingual-zh-en/resolve/8e40c43232a1c5c66c82111efc5820d3accca11b",
@@ -29,7 +125,7 @@
       "variants": {
         "int8": {
           "precision": "int8",
-          "recommended": true,
+          "recommended": false,
           "total_bytes": 237202501,
           "files": [
             {

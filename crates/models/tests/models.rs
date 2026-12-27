@@ -217,19 +217,26 @@ fn embedded_manifest_parses_expected_sizes() {
     let fx = Fixture::new();
     let service = ModelService::new(fx.models_dir.clone(), fx.vad_path.clone(), None).unwrap();
     let catalog = service.list_models().unwrap();
-    assert_eq!(catalog.len(), 1);
-    let model = &catalog[0];
-    assert_eq!(model.id, "sherpa-onnx-streaming-paraformer-bilingual-zh-en");
+    assert_eq!(catalog.len(), 3);
+    assert_eq!(
+        catalog[0].id,
+        "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+    );
+    assert_eq!(catalog[1].id, "sherpa-onnx-whisper-turbo");
+    let model = catalog
+        .iter()
+        .find(|m| m.id == "sherpa-onnx-streaming-paraformer-bilingual-zh-en")
+        .expect("paraformer in catalog");
     assert_eq!(model.version, "2024-03-09-8e40c432");
     assert_eq!(model.sample_rate, 16000);
     assert_eq!(model.variants.len(), 2);
 
+    assert!(catalog[0].variants[0].recommended);
     let int8 = model
         .variants
         .iter()
         .find(|v| v.precision == Precision::Int8)
         .unwrap();
-    assert!(int8.recommended);
     assert_eq!(int8.total_bytes, 237_202_501);
     assert!(!int8.installed);
     assert!(!int8.active);
