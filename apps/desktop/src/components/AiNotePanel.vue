@@ -393,7 +393,11 @@ defineExpose({ startGenerate, currentNote });
 </script>
 
 <template>
-  <section class="ai-note-surface" aria-label="AI 结构化笔记">
+  <section
+    class="ai-note-panel ai-note-surface"
+    :class="{ 'is-source-mode': noteViewMode === 'source' && !!currentNote }"
+    aria-label="AI 结构化笔记"
+  >
     <div v-if="ai.generateError && !isGeneratingHere" class="banner banner-danger ai-banner" role="alert">
       <span class="banner-message">
         <AppIcon name="triangle-alert" :size="16" />

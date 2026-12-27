@@ -572,6 +572,7 @@ describe("AI note and config components", () => {
     await flushPromises();
     expect(wrapper.findAll("button").some((b) => b.text().includes("补图"))).toBe(true);
     await wrapper.findAll("button").find((b) => b.text() === "源码")!.trigger("click");
+    expect(wrapper.find(".ai-note-panel").classes()).toContain("is-source-mode");
     const textarea = wrapper.find(".ai-source-textarea");
     await textarea.setValue("# 未保存源码");
     const labels = wrapper.findAll(".ai-note-actions button").map((b) => b.text());
