@@ -217,6 +217,17 @@ impl StreamingAsrEngine for ParaformerEngine {
             return Ok(None);
         };
 
+        // Inference-only tail silence padding (0.5s @ 16kHz) flushes Paraformer's
+        // right-context lookahead frames for the final syllable without altering timestamps.
+        let tail_pad = [0.0f32; 8_000];
+        unsafe {
+            (self.api.online_stream_accept_waveform)(
+                stream,
+                16_000,
+                tail_pad.as_ptr(),
+                tail_pad.len() as i32,
+            );
+        }
         self.drain(stream);
         let key = CString::new("is_final").expect("static string");
         let value = CString::new("1").expect("static string");

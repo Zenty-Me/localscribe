@@ -551,9 +551,11 @@ impl<V: VadScorer> AudioPipeline<V> {
             (dropped_frames as u128 * HUNDRED_NS_PER_SEC / self.format.rate as u128)
                 .min(u64::MAX as u128) as u64;
         let new_time = old_end_time.saturating_add(dropped_duration);
+        let start_ms = old_end_time / HUNDRED_NS_PER_MS as u64;
+        let end_ms = (new_time / HUNDRED_NS_PER_MS as u64).max(start_ms);
         out.events.push(VadEvent::Gap(GapEvent {
-            start_ms: old_end_time / HUNDRED_NS_PER_MS as u64,
-            end_ms: new_time / HUNDRED_NS_PER_MS as u64,
+            start_ms,
+            end_ms,
             dropped_frames,
             reason: if reason.is_empty() {
                 "dropped_frames".to_string()
@@ -692,9 +694,11 @@ impl<V: VadScorer> AudioPipeline<V> {
             Some(qpc) => self.qpc_to_timeline_100ns(qpc),
             None => fallback_time,
         };
+        let start_ms = old_end_time / HUNDRED_NS_PER_MS as u64;
+        let end_ms = (new_time / HUNDRED_NS_PER_MS as u64).max(start_ms);
         out.events.push(VadEvent::Gap(GapEvent {
-            start_ms: old_end_time / HUNDRED_NS_PER_MS as u64,
-            end_ms: new_time / HUNDRED_NS_PER_MS as u64,
+            start_ms,
+            end_ms,
             dropped_frames,
             reason: if reason.is_empty() {
                 "gap".to_string()

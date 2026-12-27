@@ -3,7 +3,10 @@ use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -25,6 +28,57 @@ use serde_json::json;
 
 use crate::cli::{Cli, LoopbackArgs, ReplayArgs, device_choice, path_display};
 use crate::commands::{MOCK_VAD_THRESHOLD, emit_json, now_nanos, open_model_service};
+
+struct ReplayPacedSink<'a> {
+    inner: &'a mut dyn localscribe_protocol::CaptureSink,
+    pace_delay: Option<Duration>,
+}
+
+impl localscribe_protocol::CaptureSink for ReplayPacedSink<'_> {
+    fn packet(&mut self, packet: localscribe_protocol::RawAudioPacket<'_>) {
+        self.inner.packet(packet);
+        if let Some(delay) = self.pace_delay {
+            std::thread::sleep(delay);
+        }
+    }
+
+    fn heartbeat(&mut self, now_100ns: u64, through_seq: u64) {
+        self.inner.heartbeat(now_100ns, through_seq);
+    }
+
+    fn device_event(&mut self, reason: localscribe_protocol::CaptureEndReason, message: &str) {
+        self.inner.device_event(reason, message);
+    }
+}
+
+struct ReplayWavSource {
+    inner: WavAudioSource,
+    pace_delay: Option<Duration>,
+    eof: Arc<AtomicBool>,
+}
+
+impl AudioSource for ReplayWavSource {
+    fn open(
+        &mut self,
+        choice: &localscribe_protocol::DeviceChoice,
+    ) -> AppResult<localscribe_protocol::OpenedEndpoint> {
+        self.inner.open(choice)
+    }
+
+    fn run(
+        &mut self,
+        sink: &mut dyn localscribe_protocol::CaptureSink,
+        stop: &localscribe_protocol::StopSignal,
+    ) -> AppResult<localscribe_protocol::CaptureEndReason> {
+        let mut paced = ReplayPacedSink {
+            inner: sink,
+            pace_delay: self.pace_delay,
+        };
+        let res = self.inner.run(&mut paced, stop);
+        self.eof.store(true, Ordering::Release);
+        res
+    }
+}
 
 struct SendVad(SileroVadScorer);
 
@@ -443,7 +497,7 @@ struct BaseInfo {
 
 enum WaitMode {
     Loopback { stop_after: Duration },
-    Replay { timeout: Duration },
+    Replay { timeout: Duration, eof: Arc<AtomicBool> },
 }
 
 fn run_session(
@@ -509,11 +563,16 @@ fn run_session(
                 }
             }
         }
-        WaitMode::Replay { timeout } => {
+        WaitMode::Replay { timeout, eof } => {
             let deadline = Instant::now() + *timeout;
             let mut timed_out = false;
+            let mut reached_eof = false;
             loop {
                 if collector.stopped.is_some() || collector.error.is_some() {
+                    break;
+                }
+                if eof.load(Ordering::Acquire) {
+                    reached_eof = true;
                     break;
                 }
                 if Instant::now() >= deadline {
@@ -529,8 +588,8 @@ fn run_session(
                 }
             }
             if collector.error.is_none() && collector.stopped.is_none() {
-                if timed_out {
-                    if let Some(summary) = controller.shutdown_gracefully(5_000)? {
+                if reached_eof || timed_out {
+                    if let Some(summary) = controller.shutdown_gracefully(15_000)? {
                         collector.stopped = Some(summary);
                     }
                     while let Ok(event) = receiver.try_recv() {
@@ -544,7 +603,7 @@ fn run_session(
                         ));
                     }
                 } else {
-                    let summary = controller.wait_until_stopped(&session_id, 5_000)?;
+                    let summary = controller.wait_until_stopped(&session_id, 15_000)?;
                     while let Ok(event) = receiver.try_recv() {
                         collector.on_event(event);
                     }
@@ -943,13 +1002,24 @@ pub fn cmd_replay(cli: &Cli, args: &ReplayArgs) -> AppResult<i32> {
             )
         };
 
+    let eof = Arc::new(AtomicBool::new(false));
+    let eof_source = eof.clone();
+    let pace_delay = if realtime {
+        None
+    } else {
+        Some(Duration::from_millis(2))
+    };
     let deps = SessionDeps {
         storage,
         models: service,
         runtime_status,
         list_devices,
         open_audio_source: Arc::new(move |_choice| {
-            Ok(Box::new(WavAudioSource::new(input_path.clone(), realtime)) as Box<dyn AudioSource>)
+            Ok(Box::new(ReplayWavSource {
+                inner: WavAudioSource::new(input_path.clone(), realtime),
+                pace_delay,
+                eof: eof_source.clone(),
+            }) as Box<dyn AudioSource>)
         }),
         create_vad,
         create_asr,
@@ -980,7 +1050,7 @@ pub fn cmd_replay(cli: &Cli, args: &ReplayArgs) -> AppResult<i32> {
     let report = run_session(
         &controller,
         config,
-        WaitMode::Replay { timeout },
+        WaitMode::Replay { timeout, eof },
         base,
         args.export_md.clone(),
     )?;
