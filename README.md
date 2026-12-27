@@ -27,8 +27,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\prepare-runtime.ps
   ```powershell
   pnpm --dir apps/desktop tauri dev
   ```
-- **发布版直接运行**：
-  构建完成后可直接运行 `target\release\localscribe-desktop.exe`（同目录 `native\win-x64` 已就位时双击即可启动，或使用 `target\release\bundle\nsis\` 下的安装包）。
+- **发布版构建与运行**：
+  ```powershell
+  pnpm --dir apps/desktop tauri build --no-bundle
+  ```
+  构建完成后可直接双击运行 `target\release\localscribe-desktop.exe`（同目录 `native\win-x64` 已就位，前端静态资源已嵌入；如需 NSIS 安装包可去掉 `--no-bundle`）。
 - 首次打开界面后，在「模型管理」页面点击一键下载（默认 `HF Mirror` 国内加速，约 237 MB INT8）或导入本地模型目录/`.tar.bz2`，完成后即可断网使用全部实时转写、历史查阅、编辑与导出功能。
 
 ### 3. 命令行工具 `localscribe-bench`
