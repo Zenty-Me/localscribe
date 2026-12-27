@@ -6,13 +6,14 @@ import { useHistoryStore } from "@/stores/history";
 import { useSessionStore } from "@/stores/session";
 import { useAiStore } from "@/stores/ai";
 import { summarizeError, toAppError } from "@/services/errors";
+import { preferredScrollBehavior } from "@/services/motion";
 import {
   formatDateTime,
   formatDurationShort,
   formatTimestamp,
   recordDisplayTitle,
 } from "@/services/format";
-import type { ExportFormat, SegmentRow, SessionRow } from "@/types/protocol";
+import type { ExportFormat, SegmentRow, SessionNoteRow, SessionRow } from "@/types/protocol";
 import AiNotePanel from "@/components/AiNotePanel.vue";
 import AppIcon from "@/components/AppIcon.vue";
 import ConfirmDialog from "@/components/ConfirmDialog.vue";
@@ -45,6 +46,7 @@ const highlightedSegmentId = ref<string | null>(null);
 
 const showListMenu = ref(false);
 const showExportMenu = ref(false);
+const exportButtonEl = ref<HTMLButtonElement | null>(null);
 const showExportOriginal = ref(false);
 const showMoreMenu = ref(false);
 
@@ -210,7 +212,12 @@ watch(
   () => [history.selectedSessionId, history.snapshotSession?.id ?? null, history.loadingDetail] as const,
   async ([id, snapshotId, loading]) => {
     if (!id || loading || snapshotId !== id) return;
-    const loaded = await ai.loadNotes(id);
+    let loaded: SessionNoteRow[] = [];
+    try {
+      loaded = await ai.loadNotes(id);
+    } catch {
+      loaded = ai.notesForSession(id);
+    }
     if (history.selectedSessionId !== id || history.snapshotSession?.id !== id) return;
     if (pendingTargetMode !== null && pendingTargetSessionId === id) {
       detailMode.value = pendingTargetMode;
@@ -220,7 +227,8 @@ watch(
     }
     // Smart default: show AI Note straight away if this recording already has one!
     if (detailMode.value !== "split") {
-      detailMode.value = loaded.length > 0 || isGeneratingSelected.value ? "ai" : "transcript";
+      const notesFailed = Boolean(ai.notesErrorBySession[id]);
+      detailMode.value = !notesFailed && (loaded.length > 0 || isGeneratingSelected.value) ? "ai" : "transcript";
     }
   },
 );
@@ -231,7 +239,9 @@ watch(
     if (open && unregisterMenuEscape === null) {
       unregisterMenuEscape = registerOverlayEscape(() => {
         if (document.querySelector('[aria-modal="true"]')) return false;
+        const exportWasOpen = showExportMenu.value;
         closeAllMenus();
+        if (exportWasOpen) void nextTick(() => exportButtonEl.value?.focus());
         return true;
       });
     } else if (!open && unregisterMenuEscape !== null) {
@@ -512,6 +522,22 @@ function copySingleSegment(segment: SegmentRow): void {
   void copyText(segment.text, "已复制该段文字");
 }
 
+const selectedNotesLoaded = computed(() => {
+  const id = history.selectedSessionId;
+  return id ? Object.prototype.hasOwnProperty.call(ai.notesBySession, id) : false;
+});
+const selectedNotesLoading = computed(() => {
+  const id = history.selectedSessionId;
+  return id ? Boolean(ai.loadingNotesBySession[id]) : false;
+});
+const firstGenerateReady = computed(
+  () =>
+    selectedNotesLoaded.value &&
+    !selectedNotesLoading.value &&
+    !ai.notesErrorBySession[history.selectedSessionId ?? ""] &&
+    ai.notesForSession(history.selectedSessionId).length === 0,
+);
+
 function handleTopPrimaryAction(): void {
   if (activeNote.value || detailMode.value !== "transcript") return;
   if (isGeneratingSelected.value) {
@@ -519,6 +545,7 @@ function handleTopPrimaryAction(): void {
     return;
   }
   if (ai.generating) return;
+  if (!firstGenerateReady.value) return;
   if (!ai.hasConfiguredProvider) {
     ai.openConfigModal();
     return;
@@ -623,7 +650,7 @@ async function jumpToTimestamp(ms: number): Promise<void> {
   const el = document.querySelector<HTMLElement>(
     `[data-segment-id="${CSS.escape(target.segment_id)}"]`,
   );
-  el?.scrollIntoView({ behavior: "smooth", block: "center" });
+  el?.scrollIntoView({ behavior: preferredScrollBehavior(), block: "center" });
 }
 
 async function syncTitleFromAi(title: string): Promise<void> {
@@ -873,9 +900,12 @@ async function confirmDelete(): Promise<void> {
 
         <div
           v-else-if="history.loadingList && history.sessions.length === 0"
-          class="state-inline"
+          class="state-inline notes-loading"
+          aria-busy="true"
+          aria-label="正在加载记录列表…"
         >
-          加载中…
+          <span class="notes-skeleton-line" aria-hidden="true"></span>
+          <span class="notes-skeleton-line notes-skeleton-line-short" aria-hidden="true"></span>
         </div>
 
         <div
@@ -900,6 +930,7 @@ async function confirmDelete(): Promise<void> {
               }"
               role="button"
               tabindex="0"
+              :aria-current="!batchMode && entry.id === history.selectedSessionId ? 'true' : undefined"
               @click="onCardClick(entry)"
               @keydown.enter.prevent="onCardClick(entry)"
               @keydown.space.prevent="onCardClick(entry)"
@@ -953,8 +984,14 @@ async function confirmDelete(): Promise<void> {
         <p class="empty-text">查看原文或一键生成 AI 笔记。</p>
       </div>
 
-      <div v-else-if="history.loadingDetail" class="notes-empty-stage">
-        <p class="muted">正在加载…</p>
+      <div
+        v-else-if="history.loadingDetail"
+        class="notes-empty-stage notes-loading notes-detail-loading"
+        aria-busy="true"
+        aria-label="正在加载记录详情…"
+      >
+        <span class="notes-skeleton-line" aria-hidden="true"></span>
+        <span class="notes-skeleton-line notes-skeleton-line-short" aria-hidden="true"></span>
       </div>
 
       <div
@@ -1064,7 +1101,7 @@ async function confirmDelete(): Promise<void> {
 
           <div class="detail-topbar-actions">
             <button
-              v-if="!activeNote && detailMode === 'transcript'"
+              v-if="!activeNote && detailMode === 'transcript' && (isGeneratingSelected || firstGenerateReady)"
               class="btn btn-primary btn-small"
               type="button"
               :disabled="history.segments.length === 0 || (ai.generating && !isGeneratingSelected)"
@@ -1075,6 +1112,7 @@ async function confirmDelete(): Promise<void> {
 
             <div class="menu-anchor" @click.stop>
               <button
+                ref="exportButtonEl"
                 class="btn btn-ghost btn-small"
                 type="button"
                 :disabled="exportingFormat !== null || ai.exportingNote"

@@ -209,7 +209,9 @@ function variantNote(variant: ModelPrecisionInfo): string {
           <div
             class="progress-fill"
             :class="{ indeterminate: jobIndeterminate }"
-            :style="{ width: jobIndeterminate ? undefined : `${jobPercent}%` }"
+            :style="{
+              transform: jobIndeterminate ? undefined : `scaleX(${(jobPercent / 100).toFixed(4)})`,
+            }"
           ></div>
         </div>
         <div class="progress-meta">

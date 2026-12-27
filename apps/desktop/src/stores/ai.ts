@@ -1,7 +1,7 @@
 import { computed, ref } from "vue";
 import { defineStore } from "pinia";
 import { ipc } from "@/services/ipc";
-import { toAppError } from "@/services/errors";
+import { summarizeError, toAppError } from "@/services/errors";
 import { toggleMarkdownTask } from "@/services/markdown";
 import { useAppStore } from "@/stores/app";
 import { useHistoryStore } from "@/stores/history";
@@ -226,7 +226,9 @@ export const useAiStore = defineStore("ai", () => {
 
   const notesBySession = ref<Record<string, SessionNoteRow[]>>({});
   const notesErrorBySession = ref<Record<string, AppError | null>>({});
-  const loadingNotes = ref(false);
+  const loadingNotesBySession = ref<Record<string, boolean>>({});
+  const notesLoadSeqBySession = ref<Record<string, number>>({});
+  const loadingNotes = computed(() => Object.values(loadingNotesBySession.value).some(Boolean));
   const selectedNoteId = ref<string | null>(null);
 
   const generating = ref(false);
@@ -347,7 +349,7 @@ export const useAiStore = defineStore("ai", () => {
       useAppStore().pushToast("AI 模型配置已保存", "success");
       return saved;
     } catch (e) {
-      useAppStore().pushToast(`保存 AI 配置失败：${toAppError(e).message}`, "error");
+      useAppStore().pushToast(summarizeError(toAppError(e)).title, "error");
       throw e;
     } finally {
       configSaving.value = false;
@@ -399,20 +401,31 @@ export const useAiStore = defineStore("ai", () => {
   }
 
   async function loadNotes(sessionId: string): Promise<SessionNoteRow[]> {
-    loadingNotes.value = true;
+    const seq = (notesLoadSeqBySession.value[sessionId] ?? 0) + 1;
+    notesLoadSeqBySession.value = { ...notesLoadSeqBySession.value, [sessionId]: seq };
+    loadingNotesBySession.value = { ...loadingNotesBySession.value, [sessionId]: true };
     try {
       const list = await ipc().listNotes({ session_id: sessionId });
+      if (notesLoadSeqBySession.value[sessionId] !== seq) return list;
       notesBySession.value = { ...notesBySession.value, [sessionId]: list };
       notesErrorBySession.value = { ...notesErrorBySession.value, [sessionId]: null };
-      if (!selectedNoteId.value || !list.some((n) => n.note_id === selectedNoteId.value)) {
+      const activeSession = useHistoryStore().selectedSessionId;
+      if (
+        (activeSession === null || activeSession === sessionId) &&
+        (!selectedNoteId.value || !list.some((n) => n.note_id === selectedNoteId.value))
+      ) {
         selectedNoteId.value = list[0]?.note_id ?? null;
       }
       return list;
     } catch (e) {
-      notesErrorBySession.value = { ...notesErrorBySession.value, [sessionId]: toAppError(e) };
+      if (notesLoadSeqBySession.value[sessionId] === seq) {
+        notesErrorBySession.value = { ...notesErrorBySession.value, [sessionId]: toAppError(e) };
+      }
       throw e;
     } finally {
-      loadingNotes.value = false;
+      if (notesLoadSeqBySession.value[sessionId] === seq) {
+        loadingNotesBySession.value = { ...loadingNotesBySession.value, [sessionId]: false };
+      }
     }
   }
 
@@ -431,7 +444,14 @@ export const useAiStore = defineStore("ai", () => {
       return;
     }
     if (!configLoaded.value) {
-      await loadConfig();
+      try {
+        await loadConfig();
+      } catch (e) {
+        const err = toAppError(e);
+        useAppStore().pushToast(summarizeError(err).title, "error");
+        params.onFinished?.();
+        return;
+      }
     }
     if (!hasConfiguredProvider.value) {
       configModalOpen.value = true;
@@ -526,7 +546,7 @@ export const useAiStore = defineStore("ai", () => {
               progressMessage.value = null;
               generateError.value = ev.error;
               generateErrorSessionId.value = params.sessionId;
-              useAppStore().pushToast(`AI 整理失败：${ev.error.message}`, "error");
+              useAppStore().pushToast(summarizeError(ev.error).title, "error");
               params.onFinished?.();
               break;
           }
@@ -541,7 +561,7 @@ export const useAiStore = defineStore("ai", () => {
       progressMessage.value = null;
       generateError.value = toAppError(e);
       generateErrorSessionId.value = params.sessionId;
-      useAppStore().pushToast(`启动 AI 整理失败：${generateError.value.message}`, "error");
+      useAppStore().pushToast(summarizeError(generateError.value).title, "error");
       params.onFinished?.();
     }
   }
@@ -981,7 +1001,7 @@ export const useAiStore = defineStore("ai", () => {
       await appendAssetToLatestNote(sessionId, noteId, asset, "AI 配图已生成并插入笔记");
       return asset;
     } catch (e) {
-      useAppStore().pushToast(`AI 生图失败：${toAppError(e).message}`, "error");
+      useAppStore().pushToast(summarizeError(toAppError(e)).title, "error");
       throw e;
     } finally {
       capturingAssetTask.value = null;
@@ -1004,6 +1024,7 @@ export const useAiStore = defineStore("ai", () => {
     configModalInitialProfileId,
     notesBySession,
     notesErrorBySession,
+    loadingNotesBySession,
     loadingNotes,
     selectedNoteId,
     generating,

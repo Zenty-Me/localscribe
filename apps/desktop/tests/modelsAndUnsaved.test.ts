@@ -233,7 +233,7 @@ describe("live view unsaved captions warning bar", () => {
 
     const bar = wrapper.find(".unsaved-bar");
     expect(bar.exists()).toBe(true);
-    expect(bar.text()).toContain("已保存 1 段，另有 2 段未入库");
+    expect(bar.text()).toContain("已保存 1 段，另有 2 段未保存");
     expect(bar.text()).toContain("磁盘写入失败，请检查可用空间与目录权限");
     expect(bar.text()).toContain("磁盘只读 [storage_io_failed]");
     const labels = bar.findAll("button").map((b) => b.text());
@@ -246,7 +246,7 @@ describe("live view unsaved captions warning bar", () => {
     await flushPromises();
     expect(transport.retrySaveCalls).toBe(1);
     expect(wrapper.find(".unsaved-bar").exists()).toBe(true);
-    expect(wrapper.find(".unsaved-bar").text()).toContain("已保存 1 段，另有 2 段未入库");
+    expect(wrapper.find(".unsaved-bar").text()).toContain("已保存 1 段，另有 2 段未保存");
     expect(wrapper.find(".unsaved-bar").text()).not.toContain("磁盘只读 [storage_io_failed]");
 
     const discardButton = wrapper

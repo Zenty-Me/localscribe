@@ -9,6 +9,7 @@ import { parseStrictTimestampMs, renderMarkdown } from "@/services/markdown";
 import { trapFocus } from "@/services/focusTrap";
 import { formatDateTime, formatTimestamp } from "@/services/format";
 import { summarizeError, toAppError } from "@/services/errors";
+import { preferredScrollBehavior } from "@/services/motion";
 import ConfirmDialog from "@/components/ConfirmDialog.vue";
 import type { AiNoteTemplate, SessionNoteRow } from "@/types/protocol";
 
@@ -196,6 +197,17 @@ const isGeneratingHere = computed(
   () => ai.generating && ai.generatingSessionId === props.sessionId,
 );
 const notesError = computed(() => ai.notesErrorBySession[props.sessionId] ?? null);
+const loadingNotesHere = computed(() => Boolean(ai.loadingNotesBySession[props.sessionId]));
+const notesLoadedHere = computed(() =>
+  Object.prototype.hasOwnProperty.call(ai.notesBySession, props.sessionId),
+);
+const notesEmptyConfirmed = computed(
+  () =>
+    notesLoadedHere.value &&
+    !loadingNotesHere.value &&
+    !notesError.value &&
+    notes.value.length === 0,
+);
 const notesErrorSummary = computed(() =>
   notesError.value ? summarizeError(notesError.value) : null,
 );
@@ -346,12 +358,20 @@ function onAiImagesToggle(event: Event): void {
   ai.setVisualOptions({ include_ai_images: checked });
 }
 
+function ensureNotesLoaded(): void {
+  if (notesLoadedHere.value || loadingNotesHere.value || notesError.value) return;
+  void ai.loadNotes(props.sessionId).catch(() => {});
+}
+
 onMounted(() => {
   articleEl.value?.querySelectorAll<HTMLImageElement>("img.md-img").forEach((img) => {
     if (img.complete && img.naturalWidth > 0) markImageLoaded(img);
   });
   void renderMermaidDiagrams();
+  ensureNotesLoaded();
 });
+
+watch(() => props.sessionId, ensureNotesLoaded);
 
 function templateLabel(t: AiNoteTemplate): string {
   return AI_TEMPLATE_OPTIONS.find((o) => o.value === t)?.label ?? t;
@@ -369,6 +389,15 @@ async function startGenerate(): Promise<void> {
     return;
   }
   const isRegenerate = Boolean(currentNote.value);
+  if (!isRegenerate && !notesEmptyConfirmed.value) return;
+  if (!ai.configLoaded) {
+    try {
+      await ai.loadConfig();
+    } catch (e) {
+      app.pushToast(summarizeError(toAppError(e)).title, "error");
+      return;
+    }
+  }
   showRegenerateDrawer.value = false;
   await ai.generateNote({
     sessionId: props.sessionId,
@@ -625,7 +654,7 @@ async function toggleStructuredAction(index: number): Promise<void> {
 
 function scrollToHeading(id: string): void {
   const el = document.getElementById(id);
-  el?.scrollIntoView({ behavior: "smooth", block: "start" });
+  el?.scrollIntoView({ behavior: preferredScrollBehavior(), block: "start" });
 }
 
 async function confirmDeleteNote(): Promise<void> {
@@ -687,10 +716,10 @@ defineExpose({ startGenerate, currentNote });
       <button
         class="btn btn-ghost btn-small"
         type="button"
-        :disabled="ai.loadingNotes"
+        :disabled="loadingNotesHere"
         @click="retryLoadNotes"
       >
-        {{ ai.loadingNotes ? "正在读取…" : "重新读取" }}
+        {{ loadingNotesHere ? "正在读取…" : "重新读取" }}
       </button>
     </div>
 
@@ -721,16 +750,32 @@ defineExpose({ startGenerate, currentNote });
     </div>
 
     <!-- Loading -->
-    <div v-else-if="ai.loadingNotes && notes.length === 0" class="state-inline">
-      正在读取笔记…
+    <div
+      v-else-if="loadingNotesHere && notes.length === 0"
+      class="state-inline notes-loading"
+      aria-busy="true"
+      aria-label="正在读取笔记…"
+    >
+      <span class="notes-skeleton-line" aria-hidden="true"></span>
+      <span class="notes-skeleton-line notes-skeleton-line-short" aria-hidden="true"></span>
     </div>
 
     <div v-else-if="!currentNote && notesError" class="state-inline">
       等待重新读取这条记录的 AI 笔记
     </div>
 
+    <div
+      v-else-if="!currentNote && notesLoadedHere === false"
+      class="state-inline notes-loading"
+      aria-busy="true"
+      aria-label="正在确认笔记列表…"
+    >
+      <span class="notes-skeleton-line" aria-hidden="true"></span>
+      <span class="notes-skeleton-line notes-skeleton-line-short" aria-hidden="true"></span>
+    </div>
+
     <!-- Clean Centered Generator (when no note exists yet) -->
-    <div v-else-if="!currentNote" class="ai-empty-composer">
+    <div v-else-if="notesEmptyConfirmed" class="ai-empty-composer">
       <div class="ai-composer-card">
         <h3 class="empty-title">把这段记录整理成结构化 Markdown 笔记</h3>
         <p class="empty-text">
@@ -828,7 +873,7 @@ defineExpose({ startGenerate, currentNote });
     </div>
 
     <!-- Finished Note: Pure Reading Surface -->
-    <div v-else class="ai-note-content">
+    <div v-else-if="currentNote" class="ai-note-content">
       <!-- Quiet 1-line subbar -->
       <div class="ai-note-subbar">
         <div class="ai-version-group">
@@ -1190,6 +1235,11 @@ defineExpose({ startGenerate, currentNote });
           aria-label="编辑 Markdown 源码"
         ></textarea>
       </div>
+    </div>
+
+    <div v-else class="state-inline notes-loading" aria-busy="true" aria-label="正在确认笔记列表…">
+      <span class="notes-skeleton-line" aria-hidden="true"></span>
+      <span class="notes-skeleton-line notes-skeleton-line-short" aria-hidden="true"></span>
     </div>
 
     <ConfirmDialog

@@ -126,7 +126,7 @@ describe("round 5 polish regressions", () => {
       .find((button) => button.text().includes("开始录音"));
     expect(startButton).toBeTruthy();
     expect(startButton!.attributes("disabled")).toBeDefined();
-    expect(wrapper.find(".unsaved-bar").text()).toContain("已保存 1 段，另有 2 段未入库");
+    expect(wrapper.find(".unsaved-bar").text()).toContain("已保存 1 段，另有 2 段未保存");
 
     transport.statusPayload = makeStatus({
       state: "idle",
@@ -138,7 +138,7 @@ describe("round 5 polish regressions", () => {
       .find((button) => button.text().includes("重试保存"))!
       .trigger("click");
     await flushPromises();
-    expect(wrapper.find(".unsaved-bar").text()).toContain("已保存 2 段，另有 1 段未入库");
+    expect(wrapper.find(".unsaved-bar").text()).toContain("已保存 2 段，另有 1 段未保存");
     expect(wrapper.find(".complete-bridge").exists()).toBe(false);
     expect(wrapper.find(".recorder-blocked").text()).toContain("1 段文字");
 

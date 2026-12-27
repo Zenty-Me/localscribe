@@ -21,6 +21,7 @@ import ConfirmOverwriteDialog from "@/components/ConfirmOverwriteDialog.vue";
 import EditConflictDialog from "@/components/EditConflictDialog.vue";
 import AppIcon from "@/components/AppIcon.vue";
 import { registerOverlayEscape } from "@/services/overlayEscape";
+import { preferredScrollBehavior } from "@/services/motion";
 
 type StreamItem =
   | { key: string; kind: "segment"; segment: SegmentRow; seqValue: bigint }
@@ -49,6 +50,7 @@ const selectedDeviceValue = ref<string>("default");
 const sessionTitleInput = ref("");
 const showOptions = ref(false);
 const showExportMenu = ref(false);
+const exportButtonEl = ref<HTMLButtonElement | null>(null);
 const starting = ref(false);
 const actionKind = ref<"pause" | "resume" | "stop" | null>(null);
 const refreshingDevices = ref(false);
@@ -149,6 +151,9 @@ const meterPercent = computed(() => {
   const rms = session.level?.rms ?? 0;
   return Math.min(100, Math.round(Math.pow(Math.max(0, Math.min(1, rms)), 0.55) * 140));
 });
+const meterScale = computed(() =>
+  `scaleX(${((session.isLive ? meterPercent.value : 0) / 100).toFixed(4)})`,
+);
 const speechActive = computed(() => session.level?.speech_active === true);
 const meterActive = computed(() => session.isLive && speechActive.value);
 const meterStatus = computed(() => {
@@ -252,7 +257,7 @@ function scrollToBottom(smooth = false): void {
   const el = streamScroll.value;
   if (!el) return;
   if (typeof el.scrollTo === "function") {
-    el.scrollTo({ top: el.scrollHeight, behavior: smooth ? "smooth" : "auto" });
+    el.scrollTo({ top: el.scrollHeight, behavior: smooth ? preferredScrollBehavior() : "auto" });
   } else {
     el.scrollTop = el.scrollHeight;
   }
@@ -352,6 +357,7 @@ onMounted(async () => {
     if (document.querySelector('[aria-modal="true"]')) return false;
     if (showExportMenu.value) {
       showExportMenu.value = false;
+      void nextTick(() => exportButtonEl.value?.focus());
       return true;
     }
     return false;
@@ -673,7 +679,7 @@ function dismissConflict(): void {
               <div class="mini-meter-track" aria-hidden="true">
                 <div
                   class="mini-meter-fill"
-                  :style="{ width: session.isLive ? `${meterPercent}%` : '0%' }"
+                  :style="{ transform: meterScale }"
                 ></div>
               </div>
               <span class="mini-meter-status">{{ meterStatus }}</span>
@@ -823,7 +829,7 @@ function dismissConflict(): void {
     <div v-if="session.unsavedCount > 0" class="banner banner-danger unsaved-bar" role="alert">
       <div>
         <strong>
-          已保存 {{ session.savedCount }} 段，另有 {{ session.unsavedCount }} 段未入库
+          已保存 {{ session.savedCount }} 段，另有 {{ session.unsavedCount }} 段未保存
         </strong>
         <p v-if="session.saveError">
           {{ saveErrorSummary?.title ?? session.saveError.message }}
@@ -947,6 +953,7 @@ function dismissConflict(): void {
 
         <div v-if="hasExportContent && session.sessionId" class="menu-anchor" @click.stop>
           <button
+            ref="exportButtonEl"
             class="btn btn-ghost btn-small"
             type="button"
             :disabled="exportingFormat !== null"

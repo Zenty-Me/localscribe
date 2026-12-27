@@ -65,11 +65,16 @@ const backgroundTaskTitle = computed(() => {
   return ai.backgroundOrganizingSessionId ? "正在后台整理 AI 笔记" : "正在整理 AI 笔记";
 });
 
-const backgroundTaskMessage = computed(() =>
-  ai.importingVideo
-    ? (ai.importProgressMessage ?? "正在解析视频…")
-    : (ai.progressMessage ?? "正在生成笔记…"),
-);
+const backgroundTaskMessage = computed(() => {
+  if (ai.importingVideo) {
+    if (ai.cancelImportError) return ai.cancelImportError;
+    if (ai.cancellingVideoImport) return "正在取消…";
+    return ai.importProgressMessage ?? "正在解析视频…";
+  }
+  return ai.progressMessage ?? "正在生成笔记…";
+});
+const importCancelFailed = computed(() => ai.importingVideo && Boolean(ai.cancelImportError));
+const importCancelling = computed(() => ai.importingVideo && ai.cancellingVideoImport);
 
 function cancelBackgroundTask(): void {
   if (ai.importingVideo) {
@@ -281,8 +286,10 @@ onUnmounted(() => {
                 class="progress-fill"
                 :class="{ indeterminate: backgroundTaskPercent === null }"
                 :style="{
-                  width:
-                    backgroundTaskPercent !== null ? `${backgroundTaskPercent}%` : undefined,
+                  transform:
+                    backgroundTaskPercent !== null
+                      ? `scaleX(${(backgroundTaskPercent / 100).toFixed(4)})`
+                      : undefined,
                 }"
               ></div>
             </div>
@@ -291,10 +298,11 @@ onUnmounted(() => {
               <button
                 class="btn-link-inline"
                 type="button"
+                :disabled="importCancelling"
                 :aria-label="`取消${backgroundTaskTitle}`"
                 @click="cancelBackgroundTask"
               >
-                取消
+                {{ importCancelling ? "正在取消…" : importCancelFailed ? "重试取消" : "取消" }}
               </button>
             </div>
           </template>

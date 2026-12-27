@@ -6,13 +6,13 @@ const props = defineProps<{
   level: AudioLevel | null;
 }>();
 
-function visualPercent(value: number): string {
+function visualScale(value: number): string {
   const clamped = Math.min(1, Math.max(0, value));
-  return `${Math.round(Math.sqrt(clamped) * 100)}%`;
+  return `scaleX(${Math.sqrt(clamped).toFixed(4)})`;
 }
 
-const rmsWidth = computed(() => (props.level ? visualPercent(props.level.rms) : "0%"));
-const peakWidth = computed(() => (props.level ? visualPercent(props.level.peak) : "0%"));
+const rmsScale = computed(() => (props.level ? visualScale(props.level.rms) : "scaleX(0)"));
+const peakScale = computed(() => (props.level ? visualScale(props.level.peak) : "scaleX(0)"));
 const rmsText = computed(() => (props.level ? props.level.rms.toFixed(3) : "—"));
 const peakText = computed(() => (props.level ? props.level.peak.toFixed(3) : "—"));
 const vadLabel = computed(() => {
@@ -27,14 +27,14 @@ const vadLabel = computed(() => {
     <div class="meter-row">
       <span class="meter-label">RMS</span>
       <div class="meter-track" aria-hidden="true">
-        <div class="meter-fill" :style="{ width: rmsWidth }"></div>
+        <div class="meter-fill" :style="{ transform: rmsScale }"></div>
       </div>
       <span class="meter-value num">{{ rmsText }}</span>
     </div>
     <div class="meter-row">
       <span class="meter-label">Peak</span>
       <div class="meter-track" aria-hidden="true">
-        <div class="meter-fill meter-fill-peak" :style="{ width: peakWidth }"></div>
+        <div class="meter-fill meter-fill-peak" :style="{ transform: peakScale }"></div>
       </div>
       <span class="meter-value num">{{ peakText }}</span>
     </div>

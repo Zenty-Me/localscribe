@@ -194,6 +194,16 @@ textarea {
   outline-offset: 2px;
 }
 
+::selection {
+  background: var(--teal);
+  color: var(--btn-solid-fg);
+}
+
+html {
+  caret-color: var(--teal-ring);
+  scrollbar-color: var(--line-strong) transparent;
+}
+
 .num {
   font-variant-numeric: tabular-nums;
   font-feature-settings: "tnum" 1;
@@ -252,11 +262,17 @@ textarea {
   height: 100vh;
   overflow: hidden;
   background: var(--bg);
-  transition: grid-template-columns var(--dur-base) var(--ease-apple);
 }
 
 .app-shell.sidebar-collapsed {
   grid-template-columns: 64px minmax(0, 1fr);
+}
+
+.app-shell:not(.sidebar-collapsed) .nav-text,
+.app-shell:not(.sidebar-collapsed) .brand-text,
+.app-shell:not(.sidebar-collapsed) .sidebar-section-label,
+.app-shell:not(.sidebar-collapsed) .sidebar-meta-text {
+  animation: sidebar-text-in 140ms ease both;
 }
 
 /* Functional layer: Liquid Glass frosted sidebar */
@@ -1013,6 +1029,13 @@ textarea {
   outline: none;
 }
 
+.input:focus-visible,
+.select:focus-visible,
+.textarea:focus-visible {
+  outline: 2.5px solid var(--teal-ring);
+  outline-offset: 1px;
+}
+
 .input:disabled,
 .select:disabled,
 .textarea:disabled {
@@ -1438,10 +1461,12 @@ textarea {
 }
 
 .meter-fill {
+  width: 100%;
   height: 100%;
   border-radius: inherit;
   background: linear-gradient(90deg, var(--teal) 0%, #26b8a8 100%);
-  transition: width 0.1s linear;
+  transform-origin: left center;
+  transition: transform 0.1s linear;
 }
 
 .meter-fill-peak {
@@ -2325,15 +2350,22 @@ textarea {
   color: var(--muted);
 }
 
-.intel-pill:hover,
-.intel-pill.active {
-  border-color: var(--teal-line);
-  background: var(--teal-soft);
-  color: var(--teal-strong);
+.intel-pill:hover:not(.active) {
+  border-color: var(--line-strong);
+  background: var(--fill-2);
+  color: var(--ink);
 }
 
-.intel-pill:hover .num,
-.intel-pill.active .num {
+.intel-pill.active,
+.intel-pill[aria-selected="true"] {
+  border-color: var(--teal-ring);
+  background: var(--teal-soft);
+  color: var(--teal-strong);
+  box-shadow: inset 0 0 0 0.5px var(--teal-ring);
+}
+
+.intel-pill.active .num,
+.intel-pill[aria-selected="true"] .num {
   color: var(--teal-strong);
 }
 
@@ -2708,13 +2740,16 @@ textarea {
   line-height: 1.65;
   cursor: pointer;
   vertical-align: baseline;
-  transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease;
+  transition:
+    background-color var(--dur-fast) ease,
+    color var(--dur-fast) ease,
+    border-color var(--dur-fast) ease;
 }
 
 .md-ts-pill:hover {
-  background: var(--teal);
-  color: var(--btn-solid-fg);
-  border-color: transparent;
+  background: var(--teal-soft);
+  color: var(--teal-strong);
+  border-color: var(--teal-ring);
 }
 
 .ai-disclaimer {
@@ -3004,10 +3039,12 @@ textarea {
 }
 
 .progress-fill {
+  width: 100%;
   height: 100%;
   border-radius: inherit;
   background: var(--teal);
-  transition: width 0.2s ease;
+  transform-origin: left center;
+  transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 .progress-fill.indeterminate {
@@ -3141,11 +3178,13 @@ textarea {
   background: var(--backdrop-scrim);
   -webkit-backdrop-filter: blur(8px);
   backdrop-filter: blur(8px);
+  animation: scrim-in 160ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
 .drawer-backdrop {
   justify-content: flex-end;
   padding: 0;
+  animation-duration: 180ms;
 }
 
 .modal {
@@ -3160,6 +3199,7 @@ textarea {
   border: none;
   border-radius: 16px;
   box-shadow: var(--shadow-modal);
+  animation: modal-in 160ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
 .modal-wide,
@@ -3540,6 +3580,7 @@ textarea {
   box-shadow: var(--shadow-modal);
   display: flex;
   flex-direction: column;
+  animation: drawer-in 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
 .drawer-header {
@@ -3724,6 +3765,7 @@ textarea {
   box-shadow: var(--shadow-modal);
   font-size: 0.8125rem;
   line-height: 1.55;
+  animation: pop-in 140ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
 .toast-icon {
@@ -3802,13 +3844,62 @@ textarea {
 
 @keyframes indeterminate {
   0% {
-    margin-left: 0;
+    transform: translateX(0);
   }
   50% {
-    margin-left: 65%;
+    transform: translateX(186%);
   }
   100% {
-    margin-left: 0;
+    transform: translateX(0);
+  }
+}
+
+@keyframes scrim-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes modal-in {
+  from {
+    opacity: 0;
+    transform: scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes drawer-in {
+  from {
+    opacity: 0;
+    transform: translateX(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes pop-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes sidebar-text-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
   }
 }
 
@@ -3820,6 +3911,30 @@ textarea {
     animation-iteration-count: 1 !important;
     transition-duration: 0.001ms !important;
     scroll-behavior: auto !important;
+  }
+
+  .modal-backdrop,
+  .drawer-backdrop,
+  .modal,
+  .drawer,
+  .dropdown-menu,
+  .toast,
+  .app-shell:not(.sidebar-collapsed) .nav-text,
+  .app-shell:not(.sidebar-collapsed) .brand-text,
+  .app-shell:not(.sidebar-collapsed) .sidebar-section-label,
+  .app-shell:not(.sidebar-collapsed) .sidebar-meta-text {
+    animation: none !important;
+  }
+
+  .modal,
+  .drawer,
+  .dropdown-menu,
+  .toast {
+    transform: none !important;
+  }
+
+  .progress-fill.indeterminate {
+    display: none;
   }
 }
 
@@ -4004,6 +4119,7 @@ textarea {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  animation: pop-in 140ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
 .dropdown-menu.dropdown-right {
@@ -4028,8 +4144,13 @@ textarea {
 }
 
 .dropdown-item:hover:not(:disabled) {
-  background: var(--teal);
-  color: var(--btn-solid-fg);
+  background: var(--fill-2);
+  color: var(--ink);
+  box-shadow: inset 0 0 0 0.5px var(--line-strong);
+}
+
+.dropdown-item:active:not(:disabled) {
+  background: var(--fill);
 }
 
 .dropdown-item:disabled {
@@ -4047,8 +4168,9 @@ textarea {
 }
 
 .dropdown-item-danger:hover:not(:disabled) {
-  background: var(--red-fill);
-  color: var(--btn-solid-fg);
+  background: var(--red-soft);
+  color: var(--red);
+  box-shadow: inset 0 0 0 0.5px var(--red-line);
 }
 
 .dropdown-sep {
@@ -4065,6 +4187,7 @@ textarea {
   font-size: 0.78125rem;
   font-weight: 600;
   cursor: pointer;
+  text-underline-offset: 2px;
 }
 
 .btn-link-inline:hover {
@@ -4153,15 +4276,19 @@ textarea {
 }
 
 .mini-meter-fill {
+  width: 100%;
   height: 100%;
   border-radius: inherit;
   background: var(--teal-ring);
-  transition: width 0.1s linear;
+  transform-origin: left center;
+  transition: transform 0.1s linear;
 }
 
 .mini-meter-status {
+  min-width: 8em;
   font-size: 0.75rem;
   color: var(--muted);
+  white-space: nowrap;
 }
 
 .recorder-right {
@@ -4478,6 +4605,34 @@ textarea {
   gap: 10px;
   padding: 32px;
   text-align: center;
+}
+
+.notes-loading {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 10px;
+  width: 100%;
+  padding: 16px;
+  text-align: left;
+}
+
+.notes-detail-loading {
+  width: min(520px, 100%);
+  padding: 28px 16px;
+}
+
+.notes-skeleton-line {
+  display: block;
+  width: 100%;
+  height: 12px;
+  border-radius: 6px;
+  background: var(--fill-2);
+}
+
+.notes-skeleton-line-short {
+  width: 62%;
 }
 
 /* Single Unified Slim Topbar (Liquid Glass Functional Layer) */
@@ -4947,6 +5102,18 @@ textarea {
   border-color: var(--teal-line);
   color: var(--teal-strong);
   font-weight: 600;
+}
+
+.visual-chip:hover:not(:has(input:disabled)),
+.visual-chip:focus-within {
+  border-color: var(--line-strong);
+  background: var(--fill-2);
+}
+
+.visual-chip.active:hover,
+.visual-chip.active:focus-within {
+  border-color: var(--teal-ring);
+  background: var(--teal-soft);
 }
 
 .import-progress-box {
@@ -5421,4 +5588,33 @@ textarea {
 
 .ai-insert-error {
   margin-top: 8px;
+}
+
+@media (forced-colors: active) {
+  ::selection {
+    background: Highlight;
+    color: HighlightText;
+  }
+
+  html {
+    caret-color: auto;
+    scrollbar-color: auto;
+  }
+
+  .input:focus-visible,
+  .select:focus-visible,
+  .textarea:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 1px;
+  }
+
+  .nav-item.active,
+  .nav-item[aria-current="page"],
+  .note-list-item[aria-current="true"],
+  .segmented-item.active,
+  .segmented-item[aria-selected="true"],
+  .segmented-item[aria-pressed="true"] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
 }

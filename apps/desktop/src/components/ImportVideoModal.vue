@@ -229,9 +229,9 @@ function onModalTab(event: KeyboardEvent): void {
                 class="progress-fill"
                 :class="{ indeterminate: ai.importProgressPercent === null }"
                 :style="{
-                  width:
+                  transform:
                     ai.importProgressPercent !== null
-                      ? `${ai.importProgressPercent}%`
+                      ? `scaleX(${(ai.importProgressPercent / 100).toFixed(4)})`
                       : undefined,
                 }"
               ></div>
@@ -252,6 +252,7 @@ function onModalTab(event: KeyboardEvent): void {
           <footer class="modal-actions">
             <button class="btn btn-ghost" type="button" @click="close">关闭，后台继续</button>
             <button
+              v-if="!ai.cancelImportError"
               class="btn btn-danger"
               type="button"
               :disabled="ai.cancellingVideoImport"

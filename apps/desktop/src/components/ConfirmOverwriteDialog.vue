@@ -9,7 +9,6 @@ import type { ExportFormat } from "@/types/protocol";
 const session = useSessionStore();
 const busy = ref(false);
 const activeTarget = computed(() => session.pendingOverwrite ?? session.exportFailure);
-const FAILURE_MESSAGE = "未能写入文件。请关闭占用文件的程序，或换个位置保存";
 const FORMAT_LABELS: Record<ExportFormat, string> = {
   markdown: "Markdown (.md)",
   txt: "纯文本 (.txt)",
@@ -20,6 +19,21 @@ const dialogEl = ref<HTMLElement | null>(null);
 const cancelButtonEl = ref<HTMLButtonElement | null>(null);
 let previouslyFocused: HTMLElement | null = null;
 let unregisterOverlay: (() => void) | null = null;
+
+function focusDialogPrimary(): void {
+  void nextTick(() => {
+    if (busy.value) {
+      dialogEl.value?.focus();
+      return;
+    }
+    const target = cancelButtonEl.value;
+    if (target) {
+      target.focus();
+      return;
+    }
+    dialogEl.value?.focus();
+  });
+}
 
 function requestCancel(): void {
   if (busy.value) return;
@@ -37,7 +51,7 @@ watch(
           return true;
         });
       }
-      void nextTick(() => cancelButtonEl.value?.focus());
+      focusDialogPrimary();
     } else {
       if (unregisterOverlay !== null) {
         unregisterOverlay();
@@ -48,6 +62,15 @@ watch(
     }
   },
   { immediate: true },
+);
+
+watch(
+  () => [Boolean(session.pendingOverwrite), Boolean(session.exportFailure), busy.value] as const,
+  () => {
+    if (!activeTarget.value) return;
+    focusDialogPrimary();
+  },
+  { flush: "post" },
 );
 
 onUnmounted(() => {
@@ -102,6 +125,7 @@ function onTab(event: KeyboardEvent): void {
       role="alertdialog"
       aria-modal="true"
       :aria-label="session.exportFailure ? '写入文件失败' : '确认覆盖导出文件'"
+      tabindex="-1"
       @keydown.tab="onTab"
     >
       <template v-if="session.pendingOverwrite">
@@ -138,7 +162,6 @@ function onTab(event: KeyboardEvent): void {
           未能写入「{{ session.exportFailure.fileName }}」。请关闭占用文件的程序，或换个位置保存
         </p>
         <p class="modal-hint">导出格式：{{ FORMAT_LABELS[session.exportFailure.format] }}</p>
-        <p v-if="failureDetail" class="modal-hint">{{ FAILURE_MESSAGE }}</p>
         <details class="error-details">
           <summary>查看详情</summary>
           <p>{{ failureDetail }}</p>

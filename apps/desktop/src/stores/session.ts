@@ -753,7 +753,7 @@ export const useSessionStore = defineStore("session", () => {
     }
   }
 
-  async function refreshStatus(): Promise<StatusPayload | null> {
+  async function refreshStatus(quiet = false): Promise<StatusPayload | null> {
     const id = sessionId.value;
     if (!id) return null;
     try {
@@ -790,7 +790,7 @@ export const useSessionStore = defineStore("session", () => {
       }
       return status;
     } catch (e) {
-      lastError.value = toAppError(e);
+      if (!quiet) lastError.value = toAppError(e);
       return null;
     }
   }
@@ -888,8 +888,9 @@ export const useSessionStore = defineStore("session", () => {
     try {
       await ipc().retrySave();
       saveError.value = null;
-      const status = await refreshStatus();
+      const status = await refreshStatus(true);
       if (!status) {
+        saveError.value = null;
         retrySaveNotice.value = "暂时无法确认保存结果";
         return;
       }
@@ -912,11 +913,13 @@ export const useSessionStore = defineStore("session", () => {
   }
 
   async function refreshSaveStatus(): Promise<void> {
-    const status = await refreshStatus();
+    const status = await refreshStatus(true);
     if (!status) {
+      saveError.value = null;
       retrySaveNotice.value = "暂时无法确认保存结果";
       return;
     }
+    saveError.value = null;
     if (status.unsaved_count === 0) {
       retrySaveNotice.value = null;
       useAppStore().pushToast(`转写文字已保存，共 ${savedCount.value} 段`, "success");
