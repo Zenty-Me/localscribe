@@ -404,7 +404,9 @@ export const useAiStore = defineStore("ai", () => {
 
   async function toggleTaskInNote(note: SessionNoteRow, taskIndex: number): Promise<SessionNoteRow> {
     const nextMarkdown = toggleMarkdownTask(note.markdown, taskIndex);
-    const nextStructured = note.structured ? structuredClone(note.structured) : null;
+    const nextStructured = note.structured
+      ? (JSON.parse(JSON.stringify(note.structured)) as SessionNoteRow["structured"])
+      : null;
     if (nextStructured && nextStructured.action_items[taskIndex]) {
       nextStructured.action_items[taskIndex].done = !nextStructured.action_items[taskIndex].done;
     }

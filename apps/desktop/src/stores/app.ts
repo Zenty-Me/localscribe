@@ -13,8 +13,14 @@ import type {
   RuntimeStatus,
 } from "@/types/protocol";
 
-export type ViewId = "live" | "history" | "models" | "diagnostics";
+export type ViewId = "live" | "history" | "models" | "diagnostics" | "settings";
+export type SettingsTab = "ai" | "models" | "diagnostics";
 export type ToastKind = "info" | "success" | "warning" | "error";
+
+export interface PendingOrganizeTarget {
+  sessionId: string;
+  autoGenerate: boolean;
+}
 
 export interface ToastItem {
   id: number;
@@ -66,6 +72,8 @@ export const useAppStore = defineStore("app", () => {
   const models = ref<ModelInfo[]>([]);
   const devices = ref<DeviceInfo[]>([]);
   const view = ref<ViewId>("live");
+  const settingsTab = ref<SettingsTab>("ai");
+  const pendingOrganize = ref<PendingOrganizeTarget | null>(null);
   const toasts = ref<ToastItem[]>([]);
   const initialized = ref(false);
   const loading = ref(false);
@@ -115,7 +123,33 @@ export const useAppStore = defineStore("app", () => {
   }
 
   function setView(next: ViewId): void {
+    if (next === "models") {
+      settingsTab.value = "models";
+      view.value = "settings";
+      return;
+    }
+    if (next === "diagnostics") {
+      settingsTab.value = "diagnostics";
+      view.value = "settings";
+      return;
+    }
     view.value = next;
+  }
+
+  function openSettings(tab: SettingsTab = "ai"): void {
+    settingsTab.value = tab;
+    view.value = "settings";
+  }
+
+  function openSessionForOrganize(sessionId: string, autoGenerate = true): void {
+    pendingOrganize.value = { sessionId, autoGenerate };
+    view.value = "history";
+  }
+
+  function consumePendingOrganize(): PendingOrganizeTarget | null {
+    const val = pendingOrganize.value;
+    pendingOrganize.value = null;
+    return val;
   }
 
   async function initialize(): Promise<void> {
@@ -129,7 +163,12 @@ export const useAppStore = defineStore("app", () => {
       models.value = payload.models;
       preferences.value = loadPreferences();
       firstRun.value = !hasInstalledModel.value;
-      view.value = firstRun.value ? "models" : "live";
+      if (firstRun.value) {
+        settingsTab.value = "models";
+        view.value = "settings";
+      } else {
+        view.value = "live";
+      }
       initialized.value = true;
       await refreshDevices();
       if (payload.recovered_sessions.length > 0) {
@@ -203,6 +242,8 @@ export const useAppStore = defineStore("app", () => {
     models,
     devices,
     view,
+    settingsTab,
+    pendingOrganize,
     toasts,
     initialized,
     loading,
@@ -219,6 +260,9 @@ export const useAppStore = defineStore("app", () => {
     dismissToast,
     pushToast,
     setView,
+    openSettings,
+    openSessionForOrganize,
+    consumePendingOrganize,
     initialize,
     refreshRuntime,
     refreshModels,

@@ -12,13 +12,12 @@ const props = defineProps<{
   sessionId: string;
   sessionTitle: string;
   segmentCount: number;
-  splitMode?: boolean;
+  autoStartTrigger?: number;
 }>();
 
 const emit = defineEmits<{
   (e: "jump-timestamp", ms: number): void;
   (e: "sync-title", title: string): void;
-  (e: "toggle-split"): void;
 }>();
 
 const ai = useAiStore();
@@ -27,13 +26,13 @@ const app = useAppStore();
 const selectedTemplate = ref<AiNoteTemplate>(ai.config.default_template ?? "auto");
 const selectedProfileId = ref<string>(ai.activeProfile?.id ?? "");
 const customInstruction = ref("");
-const showInstruction = ref(false);
+const showRegenerateDrawer = ref(false);
 
 const noteViewMode = ref<"smart" | "source">("smart");
 const sourceDraft = ref("");
 const sourceDirty = ref(false);
 const deleteNoteConfirm = ref<SessionNoteRow | null>(null);
-const termsExpanded = ref(true);
+const termsExpanded = ref(false);
 
 const notes = computed(() => ai.notesForSession(props.sessionId));
 const currentNote = computed<SessionNoteRow | null>(() => {
@@ -57,6 +56,11 @@ const structured = computed(() => currentNote.value?.structured ?? null);
 const doneTaskCount = computed(
   () => structured.value?.action_items.filter((item) => item.done).length ?? 0,
 );
+const activeProfileDisplay = computed(() => {
+  const chosen =
+    ai.config.profiles.find((p) => p.id === selectedProfileId.value) ?? ai.activeProfile;
+  return chosen ? `${chosen.name}（${chosen.model}）` : "未配置 AI 模型";
+});
 
 watch(
   () => ai.activeProfile?.id,
@@ -72,6 +76,7 @@ watch(
     sourceDraft.value = currentNote.value?.markdown ?? "";
     sourceDirty.value = false;
     noteViewMode.value = "smart";
+    showRegenerateDrawer.value = false;
   },
   { immediate: true },
 );
@@ -85,15 +90,25 @@ watch(
   },
 );
 
+watch(
+  () => props.autoStartTrigger,
+  (val, prev) => {
+    if (val && val !== prev && !ai.generating) {
+      void startGenerate();
+    }
+  },
+);
+
 function templateLabel(t: AiNoteTemplate): string {
   return AI_TEMPLATE_OPTIONS.find((o) => o.value === t)?.label ?? t;
 }
 
 async function startGenerate(): Promise<void> {
   if (props.segmentCount === 0) {
-    app.pushToast("当前会话暂无转写字幕，无法整理", "info");
+    app.pushToast("当前记录暂无转写文字，无法整理", "info");
     return;
   }
+  showRegenerateDrawer.value = false;
   await ai.generateNote({
     sessionId: props.sessionId,
     profileId: selectedProfileId.value || ai.activeProfile?.id || null,
@@ -105,17 +120,6 @@ async function startGenerate(): Promise<void> {
       }
     },
   });
-}
-
-async function copyMarkdown(): Promise<void> {
-  const md = currentNote.value?.markdown;
-  if (!md) return;
-  try {
-    await navigator.clipboard.writeText(md);
-    app.pushToast("已复制纯净 Markdown 笔记（可直接粘贴至 Notion / Obsidian / 飞书）", "success");
-  } catch {
-    app.pushToast("复制失败，请切换到源码视图手动复制", "error");
-  }
 }
 
 async function saveSourceEdits(): Promise<void> {
@@ -130,7 +134,7 @@ async function saveSourceEdits(): Promise<void> {
     await ai.updateNote(note, { markdown: sourceDraft.value });
     sourceDirty.value = false;
     noteViewMode.value = "smart";
-    app.pushToast("Markdown 笔记修改已保存", "success");
+    app.pushToast("笔记修改已保存", "success");
   } catch (e) {
     app.pushToast(`保存失败：${toAppError(e).message}`, "error");
   }
@@ -162,7 +166,7 @@ async function onMarkdownChange(event: Event): Promise<void> {
   try {
     await ai.toggleTaskInNote(currentNote.value, idx);
   } catch (e) {
-    app.pushToast(`更新待办状态失败：${toAppError(e).message}`, "error");
+    app.pushToast(`更新待办失败：${toAppError(e).message}`, "error");
   }
 }
 
@@ -171,7 +175,7 @@ async function toggleStructuredAction(index: number): Promise<void> {
   try {
     await ai.toggleTaskInNote(currentNote.value, index);
   } catch (e) {
-    app.pushToast(`更新待办状态失败：${toAppError(e).message}`, "error");
+    app.pushToast(`更新待办失败：${toAppError(e).message}`, "error");
   }
 }
 
@@ -190,138 +194,29 @@ async function confirmDeleteNote(): Promise<void> {
     app.pushToast(`删除笔记失败：${toAppError(e).message}`, "error");
   }
 }
+
+defineExpose({ startGenerate, currentNote });
 </script>
 
 <template>
-  <section class="panel ai-note-panel" aria-label="AI 结构化笔记">
-    <header class="ai-generator-bar">
-      <div class="ai-gen-controls">
-        <div class="ai-control-group">
-          <label class="ai-mini-label" for="ai-tpl-select">整理模板</label>
-          <select
-            id="ai-tpl-select"
-            v-model="selectedTemplate"
-            class="select select-compact"
-            :disabled="isGeneratingHere"
-          >
-            <option
-              v-for="opt in AI_TEMPLATE_OPTIONS"
-              :key="opt.value"
-              :value="opt.value"
-            >
-              {{ opt.label }}
-            </option>
-          </select>
-        </div>
-
-        <div class="ai-control-group">
-          <label class="ai-mini-label" for="ai-model-select">AI 模型</label>
-          <select
-            v-if="ai.config.profiles.length > 0"
-            id="ai-model-select"
-            v-model="selectedProfileId"
-            class="select select-compact"
-            :disabled="isGeneratingHere"
-          >
-            <option
-              v-for="p in ai.config.profiles"
-              :key="p.id"
-              :value="p.id"
-            >
-              {{ p.name }}（{{ p.model }}）
-            </option>
-          </select>
-          <button
-            v-else
-            class="btn btn-ghost btn-small"
-            type="button"
-            @click="ai.openConfigModal()"
-          >
-            未配置，点此设置模型
-          </button>
-        </div>
-
-        <button
-          class="btn btn-ghost btn-small"
-          type="button"
-          :disabled="isGeneratingHere"
-          @click="showInstruction = !showInstruction"
-        >
-          {{ showInstruction ? "收起补充要求" : "+ 补充要求" }}
-        </button>
-
-        <button
-          class="btn btn-ghost btn-small"
-          type="button"
-          @click="ai.openConfigModal()"
-        >
-          配置 AI 模型
-        </button>
-      </div>
-
-      <div class="ai-gen-primary">
-        <button
-          class="btn btn-ghost btn-small"
-          type="button"
-          :title="props.splitMode ? '切回单栏 AI 笔记' : '左原文 + 右 AI 笔记对照'"
-          @click="emit('toggle-split')"
-        >
-          {{ props.splitMode ? "退出分栏对照" : "分栏对照" }}
-        </button>
-        <button
-          v-if="isGeneratingHere"
-          class="btn btn-danger btn-small"
-          type="button"
-          @click="ai.cancelGeneration()"
-        >
-          停止生成
-        </button>
-        <button
-          v-else
-          class="btn btn-tinted btn-small"
-          type="button"
-          :disabled="props.segmentCount === 0 || ai.generating"
-          @click="startGenerate"
-        >
-          <svg
-            class="icon-svg"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.8"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"
-          >
-            <path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2L12 3z" />
-          </svg>
-          {{ notes.length > 0 ? "重新整理新版本" : "生成 Markdown 笔记" }}
-        </button>
-      </div>
-    </header>
-
-    <div v-if="showInstruction" class="ai-instruction-row">
-      <input
-        v-model="customInstruction"
-        class="input"
-        type="text"
-        placeholder="可选补充要求，例如：重点提炼命令行与报错排查、用表格对比优缺点、保留英文技术术语…"
-        :disabled="isGeneratingHere"
-      />
-    </div>
-
+  <section class="ai-note-surface" aria-label="AI 结构化笔记">
     <div v-if="ai.generateError && !isGeneratingHere" class="banner banner-danger ai-banner" role="alert">
       <span>{{ ai.generateError.message }}</span>
       <button class="btn btn-ghost btn-small" type="button" @click="ai.openConfigModal()">
-        检查 AI 配置
+        检查模型配置
       </button>
     </div>
 
     <!-- Streaming live output -->
     <div v-if="isGeneratingHere" class="ai-streaming-area">
-      <div class="ai-streaming-status">
-        <span class="status-dot dot-live" aria-hidden="true"></span>
-        <span>{{ ai.progressMessage || "AI 正在流式整理结构化笔记…" }}</span>
+      <div class="ai-streaming-head">
+        <div class="ai-streaming-status">
+          <span class="status-dot dot-live" aria-hidden="true"></span>
+          <span>{{ ai.progressMessage || "AI 正在整理结构化笔记…" }}</span>
+        </div>
+        <button class="btn btn-danger btn-small" type="button" @click="ai.cancelGeneration()">
+          停止生成
+        </button>
       </div>
       <div
         v-if="ai.streamingMarkdown"
@@ -330,49 +225,91 @@ async function confirmDeleteNote(): Promise<void> {
       ></div>
     </div>
 
-    <!-- Loading existing notes -->
+    <!-- Loading -->
     <div v-else-if="ai.loadingNotes && notes.length === 0" class="state-inline">
-      正在读取该会话的 AI 笔记…
+      正在读取笔记…
     </div>
 
-    <!-- Empty state -->
-    <div v-else-if="!currentNote" class="ai-empty-state">
-      <h3 class="empty-title">把口语转写稿整理成一篇结构化 Markdown 笔记</h3>
-      <p class="empty-text">
-        支持 DeepSeek、OpenAI、Claude、Gemini、通义千问、Kimi、智谱 GLM、豆包、OpenRouter、本地 Ollama 等全部主流模型。
-        自动提炼核心摘要、章节大纲、术语速查、可勾选行动项，并保留可点击直跳原文的
-        <code class="code-inline">[mm:ss]</code> 时间戳。
-      </p>
-      <div class="ai-empty-actions">
-        <button
-          v-if="!ai.hasConfiguredProvider"
-          class="btn btn-primary"
-          type="button"
-          @click="ai.openConfigModal()"
-        >
-          先配置 AI 模型（30 秒完成）
-        </button>
-        <button
-          v-else
-          class="btn btn-primary"
-          type="button"
-          :disabled="props.segmentCount === 0"
-          @click="startGenerate"
-        >
-          立即生成 AI 结构化笔记
-        </button>
+    <!-- Clean Centered Generator (when no note exists yet) -->
+    <div v-else-if="!currentNote" class="ai-empty-composer">
+      <div class="ai-composer-card">
+        <h3 class="empty-title">把这段录音整理成结构化 Markdown 笔记</h3>
+        <p class="empty-text">
+          自动提炼摘要、章节结构、可勾选待办，并保留可点击直跳原文的时间戳。
+        </p>
+
+        <div class="segmented" role="group" aria-label="整理风格">
+          <button
+            v-for="opt in AI_TEMPLATE_OPTIONS"
+            :key="opt.value"
+            type="button"
+            class="segmented-item"
+            :class="{ active: selectedTemplate === opt.value }"
+            :aria-pressed="selectedTemplate === opt.value"
+            @click="selectedTemplate = opt.value"
+          >
+            {{ opt.label }}
+          </button>
+        </div>
+
+        <input
+          v-model="customInstruction"
+          class="input ai-composer-input"
+          type="text"
+          placeholder="可选补充要求（如：提炼关键命令、对比优缺点、保留英文术语）"
+        />
+
+        <div class="ai-composer-actions">
+          <button
+            v-if="!ai.hasConfiguredProvider"
+            class="btn btn-primary btn-large"
+            type="button"
+            @click="ai.openConfigModal()"
+          >
+            先配置 AI 模型
+          </button>
+          <button
+            v-else
+            class="btn btn-primary btn-large"
+            type="button"
+            :disabled="props.segmentCount === 0 || ai.generating"
+            @click="startGenerate"
+          >
+            <svg
+              class="icon-svg"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2L12 3z" />
+            </svg>
+            开始 AI 整理
+          </button>
+        </div>
+
+        <div class="ai-composer-model-line">
+          <span class="field-hint">当前模型：{{ activeProfileDisplay }}</span>
+          <button class="btn-link-inline" type="button" @click="ai.openConfigModal()">
+            切换模型
+          </button>
+        </div>
       </div>
     </div>
 
-    <!-- Loaded note: Markdown + Intelligent UI -->
+    <!-- Finished Note: Pure Reading Surface -->
     <div v-else class="ai-note-content">
-      <div class="ai-note-toolbar">
+      <!-- Quiet 1-line subbar -->
+      <div class="ai-note-subbar">
         <div class="ai-version-group">
           <select
             v-if="notes.length > 1"
             class="select select-compact"
             :value="currentNote.note_id"
-            aria-label="切换 AI 笔记版本"
+            aria-label="切换笔记版本"
             @change="ai.selectedNoteId = ($event.target as HTMLSelectElement).value"
           >
             <option
@@ -380,18 +317,16 @@ async function confirmDeleteNote(): Promise<void> {
               :key="item.note_id"
               :value="item.note_id"
             >
-              版本 {{ notes.length - idx }} · {{ templateLabel(item.template) }} · {{ item.model }} ·
-              {{ formatDateTime(item.updated_utc) }}
+              版本 {{ notes.length - idx }} · {{ templateLabel(item.template) }} · {{ formatDateTime(item.updated_utc) }}
             </option>
           </select>
-          <span v-else class="badge badge-neutral">
-            {{ templateLabel(currentNote.template) }} · {{ currentNote.model }}
+          <span v-else class="field-hint num">
+            {{ templateLabel(currentNote.template) }} · {{ currentNote.model }} · {{ formatDateTime(currentNote.updated_utc) }}
           </span>
-          <span class="ai-note-time num">更新于 {{ formatDateTime(currentNote.updated_utc) }}</span>
         </div>
 
         <div class="ai-note-actions">
-          <div class="segmented" role="group" aria-label="笔记视图模式">
+          <div class="segmented" role="group" aria-label="阅读模式">
             <button
               type="button"
               class="segmented-item"
@@ -399,7 +334,7 @@ async function confirmDeleteNote(): Promise<void> {
               :aria-pressed="noteViewMode === 'smart'"
               @click="noteViewMode = 'smart'"
             >
-              智能视图
+              阅读
             </button>
             <button
               type="button"
@@ -408,54 +343,64 @@ async function confirmDeleteNote(): Promise<void> {
               :aria-pressed="noteViewMode === 'source'"
               @click="noteViewMode = 'source'"
             >
-              Markdown 源码
+              源码
             </button>
           </div>
           <button
             class="btn btn-ghost btn-small"
             type="button"
-            title="将此 AI 笔记标题同步为当前会话标题"
-            @click="emit('sync-title', currentNote.title)"
+            @click="showRegenerateDrawer = !showRegenerateDrawer"
           >
-            同步标题
-          </button>
-          <button
-            class="btn btn-primary btn-small"
-            type="button"
-            @click="copyMarkdown"
-          >
-            复制 Markdown
+            {{ showRegenerateDrawer ? "收起" : "重新整理" }}
           </button>
           <button
             class="btn btn-ghost btn-small"
             type="button"
-            :disabled="ai.exportingNote"
-            @click="ai.exportNote(currentNote)"
-          >
-            {{ ai.exportingNote ? "导出中…" : "导出 .md" }}
-          </button>
-          <button
-            class="btn btn-danger btn-small"
-            type="button"
             @click="deleteNoteConfirm = currentNote"
           >
-            删除笔记
+            删除
           </button>
         </div>
       </div>
 
-      <!-- Intelligent UI Cards + Rendered Markdown -->
+      <!-- Optional Regenerate Shelf (hidden unless clicked) -->
+      <div v-if="showRegenerateDrawer" class="ai-regen-shelf">
+        <select v-model="selectedTemplate" class="select select-compact" aria-label="整理模板">
+          <option v-for="opt in AI_TEMPLATE_OPTIONS" :key="opt.value" :value="opt.value">
+            {{ opt.label }}
+          </option>
+        </select>
+        <select
+          v-if="ai.config.profiles.length > 0"
+          v-model="selectedProfileId"
+          class="select select-compact"
+          aria-label="选择 AI 模型"
+        >
+          <option v-for="p in ai.config.profiles" :key="p.id" :value="p.id">
+            {{ p.name }}（{{ p.model }}）
+          </option>
+        </select>
+        <input
+          v-model="customInstruction"
+          class="input ai-regen-input"
+          type="text"
+          placeholder="补充要求（可选）"
+        />
+        <button
+          class="btn btn-primary btn-small"
+          type="button"
+          :disabled="ai.generating"
+          @click="startGenerate"
+        >
+          生成新版本
+        </button>
+      </div>
+
+      <!-- Smart Editorial Reading View -->
       <template v-if="noteViewMode === 'smart'">
         <div class="intel-dashboard">
-          <div v-if="structured?.scene || (structured?.tags?.length ?? 0) > 0" class="intel-tag-bar">
-            <span v-if="structured?.scene" class="badge badge-teal">{{ structured.scene }}</span>
-            <span v-for="tag in structured?.tags ?? []" :key="tag" class="intel-tag">
-              #{{ tag }}
-            </span>
-          </div>
-
           <div v-if="currentNote.summary" class="intel-tldr">
-            <span class="intel-card-label">核心摘要 · TL;DR</span>
+            <span class="intel-card-label">摘要</span>
             <p class="intel-tldr-text">{{ currentNote.summary }}</p>
           </div>
 
@@ -465,8 +410,8 @@ async function confirmDeleteNote(): Promise<void> {
           >
             <div v-if="(structured?.highlights?.length ?? 0) > 0" class="intel-card">
               <div class="intel-card-head">
-                <span class="intel-card-label">关键要点</span>
-                <span class="badge badge-neutral num">{{ structured!.highlights.length }}</span>
+                <span class="intel-card-label">要点</span>
+                <span class="field-hint num">{{ structured!.highlights.length }}</span>
               </div>
               <ul class="intel-bullets">
                 <li v-for="(hl, idx) in structured!.highlights" :key="idx">{{ hl }}</li>
@@ -475,8 +420,8 @@ async function confirmDeleteNote(): Promise<void> {
 
             <div v-if="(structured?.action_items?.length ?? 0) > 0" class="intel-card">
               <div class="intel-card-head">
-                <span class="intel-card-label">行动项与待办</span>
-                <span class="badge badge-teal num">
+                <span class="intel-card-label">待办</span>
+                <span class="field-hint num">
                   {{ doneTaskCount }} / {{ structured!.action_items.length }}
                 </span>
               </div>
@@ -511,7 +456,7 @@ async function confirmDeleteNote(): Promise<void> {
           <div v-if="(structured?.terms?.length ?? 0) > 0" class="intel-card intel-terms-card">
             <div class="intel-card-head">
               <span class="intel-card-label">
-                关键术语速查（{{ structured!.terms.length }}）
+                术语速查（{{ structured!.terms.length }}）
               </span>
               <button
                 class="btn btn-ghost btn-small"
@@ -532,7 +477,7 @@ async function confirmDeleteNote(): Promise<void> {
           <nav
             v-if="rendered.outline.length >= 2"
             class="intel-outline"
-            aria-label="笔记章节大纲"
+            aria-label="目录"
           >
             <span class="intel-outline-label">目录</span>
             <button
@@ -556,23 +501,29 @@ async function confirmDeleteNote(): Promise<void> {
         ></article>
 
         <footer class="ai-disclaimer">
-          <span>内容由 AI 基于转写文本整理生成，可能存在遗漏或偏差；点击正文中的时间戳可快速定位原文核对。</span>
-          <span class="num">{{ currentNote.model }}</span>
+          <span>AI 基于录音转写整理，点击正文中的时间戳可直跳原文核对。</span>
+          <button
+            class="btn-link-inline"
+            type="button"
+            @click="emit('sync-title', currentNote.title)"
+          >
+            用笔记标题命名记录
+          </button>
         </footer>
       </template>
 
-      <!-- Editable Markdown Source Mode -->
+      <!-- Editable Markdown Source -->
       <div v-else class="ai-source-editor">
         <textarea
           v-model="sourceDraft"
           class="textarea ai-source-textarea"
           rows="22"
-          aria-label="编辑 Markdown 笔记源码"
+          aria-label="编辑 Markdown 源码"
           @input="sourceDirty = true"
         ></textarea>
         <div class="ai-source-foot">
           <span class="field-hint">
-            {{ sourceDirty ? "有未保存的修改" : "支持标准 GFM Markdown 及 [mm:ss] 跳转时间戳" }}
+            {{ sourceDirty ? "有未保存修改" : "支持标准 Markdown 与 [mm:ss] 时间戳" }}
           </span>
           <div class="ai-source-actions">
             <button
@@ -599,7 +550,7 @@ async function confirmDeleteNote(): Promise<void> {
     <ConfirmDialog
       v-if="deleteNoteConfirm"
       title="删除 AI 笔记"
-      :message="`确定删除 AI 笔记「${deleteNoteConfirm.title}」？原转写字幕不会受影响。`"
+      :message="`确定删除 AI 笔记「${deleteNoteConfirm.title}」？原录音文字不会受影响。`"
       confirm-label="删除笔记"
       danger
       @confirm="confirmDeleteNote"
@@ -607,8 +558,8 @@ async function confirmDeleteNote(): Promise<void> {
     />
     <ConfirmDialog
       v-if="ai.pendingNoteOverwrite"
-      title="目标文件已存在"
-      :message="`文件 ${ai.pendingNoteOverwrite.path} 已存在，是否覆盖写入？`"
+      title="文件已存在"
+      :message="`文件 ${ai.pendingNoteOverwrite.path} 已存在，是否覆盖？`"
       confirm-label="覆盖导出"
       danger
       :busy="ai.exportingNote"

@@ -6,11 +6,9 @@ import type { ViewId } from "@/stores/app";
 import { useSessionStore } from "@/stores/session";
 import { useModelsStore } from "@/stores/models";
 import { useAiStore } from "@/stores/ai";
-import { backendDisplayLabel } from "@/services/format";
 import LiveView from "@/views/LiveView.vue";
 import HistoryView from "@/views/HistoryView.vue";
-import ModelsView from "@/views/ModelsView.vue";
-import DiagnosticsView from "@/views/DiagnosticsView.vue";
+import SettingsView from "@/views/SettingsView.vue";
 import AppToastStack from "@/components/AppToastStack.vue";
 import AiConfigModal from "@/components/AiConfigModal.vue";
 
@@ -22,54 +20,50 @@ const ai = useAiStore();
 const booting = ref(true);
 const sidebarCollapsed = ref(false);
 
-const NAV_ITEMS: ReadonlyArray<{
-  id: ViewId;
+const PRIMARY_NAV: ReadonlyArray<{
+  id: "live" | "history";
   label: string;
-  hint: string;
   icon: string;
 }> = [
   {
     id: "live",
-    label: "实时转写",
-    hint: "捕获系统播放音频",
+    label: "录音转写",
     icon: "M12 15a3 3 0 0 0 3-3V6a3 3 0 1 0-6 0v6a3 3 0 0 0 3 3ZM5 11a7 7 0 0 0 14 0M12 18v3M8 21h8",
   },
   {
     id: "history",
-    label: "历史记录",
-    hint: "回看、编辑与导出",
-    icon: "M12 8v4l3 2M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5",
-  },
-  {
-    id: "models",
-    label: "模型管理",
-    hint: "下载、导入与激活",
-    icon: "M12 3 3 7.5 12 12l9-4.5L12 3ZM3 12l9 4.5 9-4.5M3 16.5 12 21l9-4.5",
-  },
-  {
-    id: "diagnostics",
-    label: "运行诊断",
-    hint: "文件校验与偏好",
-    icon: "M3 12h4l3-7 4 14 3-7h4",
+    label: "笔记与记录",
+    icon: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8ZM14 2v6h6M8 13h8M8 17h5",
   },
 ];
 
 const views: Record<ViewId, Component> = {
   live: LiveView,
   history: HistoryView,
-  models: ModelsView,
-  diagnostics: DiagnosticsView,
+  models: SettingsView,
+  diagnostics: SettingsView,
+  settings: SettingsView,
 };
 
 const currentView = computed<Component>(() => views[app.view]);
+const isSettingsActive = computed(
+  () => app.view === "settings" || app.view === "models" || app.view === "diagnostics",
+);
 
 const transcribingLabel = computed<string | null>(() => {
-  if (session.isLive) return "正在转写";
-  if (session.isPaused) return "转写已暂停";
+  if (session.isLive) return "正在录音转写";
+  if (session.isPaused) return "录音已暂停";
   if (session.state === "pausing") return "正在暂停…";
-  if (session.state === "stopping") return "正在停止…";
-  if (session.state === "loading") return "正在连接会话…";
+  if (session.state === "stopping") return "正在保存…";
+  if (session.state === "loading") return "正在准备引擎…";
   return null;
+});
+
+const engineBrief = computed(() => {
+  if (!app.runtimeReady) return "引擎需检查";
+  if (!app.activeModel) return "未安装语音模型";
+  const isGpu = (app.runtime?.backend ?? "").toLowerCase().includes("cuda");
+  return isGpu ? "GPU 就绪" : "CPU 就绪";
 });
 
 async function boot(): Promise<void> {
@@ -101,12 +95,9 @@ function handleGlobalKeydown(event: KeyboardEvent): void {
     } else if (event.key === "2") {
       event.preventDefault();
       app.setView("history");
-    } else if (event.key === "3") {
+    } else if (event.key === ",") {
       event.preventDefault();
-      app.setView("models");
-    } else if (event.key === "4") {
-      event.preventDefault();
-      app.setView("diagnostics");
+      app.openSettings("ai");
     }
   }
 }
@@ -127,7 +118,7 @@ onUnmounted(() => {
       <div class="brand-mark" aria-hidden="true">
         <span></span><span></span><span></span><span></span>
       </div>
-      <p class="boot-text">正在初始化本地转写工作台…</p>
+      <p class="boot-text">正在启动 LocalScribe…</p>
     </div>
   </div>
 
@@ -148,7 +139,6 @@ onUnmounted(() => {
           </div>
           <div class="brand-text">
             <div class="brand-name">LocalScribe</div>
-            <div class="brand-tag">本地转写工作台</div>
           </div>
         </div>
         <button
@@ -176,16 +166,14 @@ onUnmounted(() => {
         </button>
       </div>
 
-      <span class="sidebar-section-label">工作区</span>
-
       <nav class="nav" aria-label="主导航">
         <button
-          v-for="item in NAV_ITEMS"
+          v-for="item in PRIMARY_NAV"
           :key="item.id"
           class="nav-item"
           :class="{ active: app.view === item.id }"
           type="button"
-          :title="sidebarCollapsed ? `${item.label} · ${item.hint}` : undefined"
+          :title="sidebarCollapsed ? item.label : undefined"
           :aria-label="sidebarCollapsed ? item.label : undefined"
           :aria-current="app.view === item.id ? 'page' : undefined"
           @click="app.setView(item.id)"
@@ -204,7 +192,6 @@ onUnmounted(() => {
           </svg>
           <span class="nav-text">
             <span class="nav-label">{{ item.label }}</span>
-            <span class="nav-hint">{{ item.hint }}</span>
           </span>
           <span
             v-if="item.id === 'live' && (session.isLive || session.isPaused)"
@@ -216,30 +203,44 @@ onUnmounted(() => {
 
       <footer class="sidebar-footer">
         <button
-          class="sidebar-engine"
+          class="nav-item sidebar-settings-btn"
+          :class="{ active: isSettingsActive }"
           type="button"
-          :title="`${app.runtimeReady ? '引擎就绪' : '引擎未就绪'} · ${backendDisplayLabel(app.runtime?.backend)}`"
-          @click="app.setView('diagnostics')"
+          :title="`设置 · ${engineBrief} (Ctrl+,)`"
+          :aria-current="isSettingsActive ? 'page' : undefined"
+          @click="app.openSettings(app.runtimeReady && app.activeModel ? 'ai' : 'models')"
         >
-          <span class="engine-row">
-            <span
-              class="status-dot"
-              :class="app.runtimeReady ? 'dot-ok' : 'dot-danger'"
-              aria-hidden="true"
-            ></span>
-            <span class="sidebar-meta-text">{{ app.runtimeReady ? "引擎就绪" : "引擎未就绪" }}</span>
+          <svg
+            class="nav-icon"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <circle cx="12" cy="12" r="3" />
+            <path
+              d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"
+            />
+          </svg>
+          <span class="nav-text">
+            <span class="nav-label">设置</span>
+            <span class="nav-hint settings-status-hint">
+              <span
+                class="status-dot"
+                :class="app.runtimeReady && app.activeModel ? 'dot-ok' : 'dot-danger'"
+                aria-hidden="true"
+              ></span>
+              {{ engineBrief }}
+            </span>
           </span>
-          <span class="engine-hint sidebar-meta-text">{{ backendDisplayLabel(app.runtime?.backend) }}</span>
         </button>
-
-        <div class="sidebar-model sidebar-meta-text">
-          <span class="sidebar-label">当前模型</span>
-          <span class="sidebar-model-name">{{ app.activeModelLabel }}</span>
-        </div>
       </footer>
     </aside>
 
-    <main class="workspace">
+    <main class="workspace" :class="{ 'workspace-flush': app.view === 'history' }">
       <div
         v-if="session.unsavedCount > 0 || (transcribingLabel && app.view !== 'live')"
         class="workspace-alert-strip"
@@ -250,7 +251,7 @@ onUnmounted(() => {
           role="alert"
         >
           <span>
-            <strong>有 {{ session.unsavedCount }} 段转写文字尚未保存</strong>，请前往「实时转写」重试保存或另存为文件。
+            <strong>有 {{ session.unsavedCount }} 段文字尚未保存</strong>，请前往「录音转写」重试保存或另存为文件。
           </span>
           <button
             v-if="app.view !== 'live'"
@@ -268,14 +269,14 @@ onUnmounted(() => {
         >
           <span class="engine-row">
             <span class="status-dot dot-live" aria-hidden="true"></span>
-            <span>{{ transcribingLabel }}（后台持续录制中）</span>
+            <span>{{ transcribingLabel }}</span>
           </span>
           <button
             class="btn btn-tinted btn-small"
             type="button"
             @click="app.setView('live')"
           >
-            返回实时转写
+            返回录音
           </button>
         </div>
       </div>

@@ -1,0 +1,98 @@
+<script setup lang="ts">
+import { onMounted } from "vue";
+import { useAppStore } from "@/stores/app";
+import type { SettingsTab } from "@/stores/app";
+import { useAiStore } from "@/stores/ai";
+import ModelsView from "@/views/ModelsView.vue";
+import DiagnosticsView from "@/views/DiagnosticsView.vue";
+
+const app = useAppStore();
+const ai = useAiStore();
+
+const TABS: ReadonlyArray<{ id: SettingsTab; label: string }> = [
+  { id: "ai", label: "AI 整理模型" },
+  { id: "models", label: "语音识别模型" },
+  { id: "diagnostics", label: "引擎与偏好" },
+];
+
+onMounted(() => {
+  if (!ai.configLoaded) {
+    void ai.loadConfig().catch(() => {});
+  }
+});
+</script>
+
+<template>
+  <section class="view settings-view">
+    <header class="view-header">
+      <div>
+        <h1 class="view-title">设置</h1>
+        <p class="view-subtitle">管理 AI 笔记模型、本地语音识别模型与运行环境。</p>
+      </div>
+      <div class="segmented" role="tablist" aria-label="设置分类">
+        <button
+          v-for="tab in TABS"
+          :key="tab.id"
+          type="button"
+          role="tab"
+          class="segmented-item"
+          :class="{ active: app.settingsTab === tab.id }"
+          :aria-selected="app.settingsTab === tab.id"
+          @click="app.settingsTab = tab.id"
+        >
+          {{ tab.label }}
+        </button>
+      </div>
+    </header>
+
+    <section v-if="app.settingsTab === 'ai'" class="panel">
+      <header class="panel-header">
+        <div>
+          <h2 class="panel-title">AI 笔记大模型</h2>
+          <p class="panel-subtitle">
+            用于将录音转写稿一键整理为结构化 Markdown 笔记，支持全部主流云端与本地 Ollama 模型。
+          </p>
+        </div>
+        <button class="btn btn-primary btn-small" type="button" @click="ai.openConfigModal()">
+          管理模型配置
+        </button>
+      </header>
+      <div class="panel-body">
+        <div v-if="ai.config.profiles.length > 0" class="settings-profile-list">
+          <div
+            v-for="profile in ai.config.profiles"
+            :key="profile.id"
+            class="settings-profile-row"
+            :class="{ active: ai.activeProfile?.id === profile.id }"
+          >
+            <div class="settings-profile-info">
+              <div class="settings-profile-name">
+                <span>{{ profile.name }}</span>
+                <span v-if="ai.activeProfile?.id === profile.id" class="badge badge-teal">默认</span>
+              </div>
+              <span class="field-hint num">{{ profile.model }} · {{ profile.base_url }}</span>
+            </div>
+            <button
+              class="btn btn-ghost btn-small"
+              type="button"
+              @click="ai.openConfigModal()"
+            >
+              编辑
+            </button>
+          </div>
+        </div>
+        <div v-else class="empty-inline">
+          尚未配置 AI 整理模型，点击右上角「管理模型配置」可一键选择 DeepSeek、OpenAI、Claude、Gemini 或本地 Ollama。
+        </div>
+      </div>
+    </section>
+
+    <div v-else-if="app.settingsTab === 'models'" class="settings-subview">
+      <ModelsView />
+    </div>
+
+    <div v-else class="settings-subview">
+      <DiagnosticsView />
+    </div>
+  </section>
+</template>

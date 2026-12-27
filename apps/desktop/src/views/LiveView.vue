@@ -4,14 +4,11 @@ import { useAppStore } from "@/stores/app";
 import { useSessionStore } from "@/stores/session";
 import { toAppError } from "@/services/errors";
 import {
-  backendDisplayLabel,
-  cutReasonLabel,
   formatElapsed,
   formatTimestamp,
   isStreamMarker,
-  precisionLabel,
-  sessionStateBadgeClass,
   sessionStateLabel,
+  shortModelName,
   timelineMarkerLabel,
 } from "@/services/format";
 import type {
@@ -20,7 +17,6 @@ import type {
   SegmentRow,
   TimelineEntry,
 } from "@/types/protocol";
-import AudioLevelMeter from "@/components/AudioLevelMeter.vue";
 import ConfirmOverwriteDialog from "@/components/ConfirmOverwriteDialog.vue";
 import EditConflictDialog from "@/components/EditConflictDialog.vue";
 
@@ -30,16 +26,26 @@ type StreamItem =
 
 const PAGE_SIZE = 80;
 const EXPORT_FORMATS: ReadonlyArray<{ format: ExportFormat; label: string }> = [
-  { format: "markdown", label: "Markdown" },
-  { format: "txt", label: "TXT" },
-  { format: "json", label: "JSON" },
-  { format: "srt", label: "SRT" },
+  { format: "markdown", label: "Markdown (.md)" },
+  { format: "txt", label: "纯文本 (.txt)" },
+  { format: "srt", label: "字幕 (.srt)" },
+  { format: "json", label: "JSON (.json)" },
 ];
+const SPEED_OPTIONS = [
+  { label: "1×", value: 100 },
+  { label: "1.25×", value: 125 },
+  { label: "1.5×", value: 150 },
+  { label: "1.75×", value: 175 },
+  { label: "2×", value: 200 },
+] as const;
 
 const app = useAppStore();
 const session = useSessionStore();
 
 const selectedDeviceValue = ref<string>("default");
+const sessionTitleInput = ref("");
+const showOptions = ref(false);
+const showExportMenu = ref(false);
 const starting = ref(false);
 const actionKind = ref<"pause" | "resume" | "stop" | null>(null);
 const refreshingDevices = ref(false);
@@ -59,23 +65,15 @@ const startedAt = ref<number | null>(null);
 let ticker: number | null = null;
 
 const defaultDevice = computed(() => app.devices.find((d) => d.is_default) ?? null);
-const defaultDeviceLabel = computed(() => defaultDevice.value?.name ?? "系统当前默认输出");
+const defaultDeviceLabel = computed(() => defaultDevice.value?.name ?? "系统默认输出");
 const currentModel = computed(() => app.activeModel);
-const precisionText = computed(() =>
-  precisionLabel(
-    session.active?.precision ??
-      app.activeModel?.variant.precision ??
-      app.preferences.defaultPrecision,
-  ),
-);
-const backendLabel = computed(() =>
-  backendDisplayLabel(session.active?.backend ?? app.runtime?.backend),
-);
+
 const startBlockedReason = computed<string | null>(() => {
-  if (!app.activeModel) return "尚未激活模型，请先前往模型管理安装并激活模型";
-  if (!app.runtimeReady) return "运行时尚未就绪，请先前往运行诊断修复";
+  if (!app.activeModel) return "尚未安装语音模型，请先在「设置」中下载或导入";
+  if (!app.runtimeReady) return "识别引擎未就绪，请先在「设置」中检查";
   return null;
 });
+
 const captureLocked = computed(
   () =>
     session.isLive ||
@@ -98,32 +96,15 @@ const canStart = computed(
 const showNoSignal = computed(
   () => session.isLive && session.level?.no_signal === true,
 );
-const showStalled = computed(
-  () =>
-    session.isLive &&
-    session.level !== null &&
-    !session.level.no_signal &&
-    session.segments.length === 0 &&
-    session.partial === null,
-);
-const vadsStatus = computed(() => {
-  const level = session.level;
-  if (!level) return "无音频数据";
-  return level.speech_active
-    ? `检测到语音（概率 ${level.speech_prob.toFixed(2)}）`
-    : `未检测到语音（概率 ${level.speech_prob.toFixed(2)}）`;
-});
-const queueBacklog = computed(() => {
-  const metrics = session.metrics;
-  if (!metrics) return "等待指标上报";
-  return `原始队列 ${metrics.raw_queue_ms} ms / PCM 队列 ${metrics.pcm_queue_ms} ms / 丢弃帧 ${metrics.dropped_frames}`;
-});
 const listeningDeviceName = computed(
-  () =>
-    session.active?.device_name ??
-    defaultDevice.value?.name ??
-    "默认输出设备",
+  () => session.active?.device_name ?? defaultDevice.value?.name ?? "默认输出设备",
 );
+const meterPercent = computed(() => {
+  const rms = session.level?.rms ?? 0;
+  return Math.min(100, Math.round(Math.pow(Math.max(0, Math.min(1, rms)), 0.55) * 140));
+});
+const speechActive = computed(() => session.level?.speech_active === true);
+
 const visibleSegments = computed(() => session.segments.slice(-visibleCount.value));
 const hiddenSegmentCount = computed(() =>
   Math.max(0, session.segments.length - visibleSegments.value.length),
@@ -151,6 +132,7 @@ const elapsedMs = computed(() => {
   }
   return metrics?.elapsed_ms ?? 0;
 });
+
 const streamItems = computed<StreamItem[]>(() => {
   const items: StreamItem[] = [];
   const firstVisible = visibleSegments.value[0];
@@ -211,6 +193,10 @@ async function jumpToLatest(): Promise<void> {
   scrollToBottom(true);
 }
 
+function closeMenusOnOutside(): void {
+  showExportMenu.value = false;
+}
+
 watch(
   () => session.isLive,
   (live) => {
@@ -254,10 +240,12 @@ onMounted(() => {
   ticker = window.setInterval(() => {
     now.value = Date.now();
   }, 250);
+  window.addEventListener("click", closeMenusOnOutside);
 });
 
 onUnmounted(() => {
   if (ticker !== null) window.clearInterval(ticker);
+  window.removeEventListener("click", closeMenusOnOutside);
 });
 
 async function refreshDevices(): Promise<void> {
@@ -271,16 +259,6 @@ async function refreshDevices(): Promise<void> {
     refreshingDevices.value = false;
   }
 }
-
-const SPEED_OPTIONS = [
-  { label: "1.0×", value: 100 },
-  { label: "1.25×", value: 125 },
-  { label: "1.5×", value: 150 },
-  { label: "1.75×", value: 175 },
-  { label: "2.0×", value: 200 },
-] as const;
-
-const sessionTitleInput = ref("");
 
 async function start(): Promise<void> {
   if (!canStart.value) return;
@@ -298,8 +276,9 @@ async function start(): Promise<void> {
       title: customTitle || null,
     });
     sessionTitleInput.value = "";
+    showOptions.value = false;
   } catch (e) {
-    app.pushToast(`开始转写失败：${toAppError(e).message}`, "error");
+    app.pushToast(`开始录音失败：${toAppError(e).message}`, "error");
   } finally {
     starting.value = false;
   }
@@ -323,7 +302,7 @@ async function resume(): Promise<void> {
   try {
     await session.resumeSession(deviceChoice());
   } catch (e) {
-    app.pushToast(`继续转写失败：${toAppError(e).message}`, "error");
+    app.pushToast(`继续录音失败：${toAppError(e).message}`, "error");
   } finally {
     actionKind.value = null;
   }
@@ -335,10 +314,28 @@ async function stop(): Promise<void> {
   try {
     await session.stopSession();
   } catch (e) {
-    app.pushToast(`停止转写失败：${toAppError(e).message}`, "error");
+    app.pushToast(`停止录音失败：${toAppError(e).message}`, "error");
   } finally {
     actionKind.value = null;
   }
+}
+
+function organizeRecordedSession(): void {
+  const id = session.sessionId;
+  if (!id) {
+    app.setView("history");
+    return;
+  }
+  app.openSessionForOrganize(id, true);
+}
+
+function viewRecordedSession(): void {
+  const id = session.sessionId;
+  if (!id) {
+    app.setView("history");
+    return;
+  }
+  app.openSessionForOrganize(id, false);
 }
 
 async function loadEarlier(): Promise<void> {
@@ -351,13 +348,14 @@ async function loadEarlier(): Promise<void> {
   try {
     await session.loadOlderHistory();
   } catch (e) {
-    app.pushToast(`加载更早字幕失败：${toAppError(e).message}`, "error");
+    app.pushToast(`加载更早内容失败：${toAppError(e).message}`, "error");
   } finally {
     earlierBusy.value = false;
   }
 }
 
 async function exportLive(format: ExportFormat): Promise<void> {
+  showExportMenu.value = false;
   const id = session.sessionId;
   if (!id) return;
   exportingFormat.value = format;
@@ -397,7 +395,7 @@ function cancelEdit(): void {
 async function saveEdit(segment: SegmentRow): Promise<void> {
   const text = editText.value.trim();
   if (!text) {
-    editError.value = "字幕内容不能为空";
+    editError.value = "内容不能为空";
     return;
   }
   editError.value = null;
@@ -429,7 +427,7 @@ function adoptLatestEdit(): void {
   const draft = session.editDraft;
   session.adoptLatestEdit();
   if (draft && editingId.value === draft.segment.segment_id) cancelEdit();
-  app.pushToast("已采用最新版本，草稿已丢弃", "info");
+  app.pushToast("已采用最新版本", "info");
 }
 
 function dismissConflict(): void {
@@ -438,95 +436,74 @@ function dismissConflict(): void {
 </script>
 
 <template>
-  <section class="view live-view">
-    <header class="view-header">
-      <div>
-        <h1 class="view-title">实时转写</h1>
-        <p class="view-subtitle">
-          捕获系统播放音频 · 无需麦克风；本地离线识别，仅在本机保存文字。
-        </p>
-      </div>
-    </header>
-
-    <section class="panel control-panel" aria-label="转写控制条">
-      <div class="control-grid">
-        <div class="control-block device-block">
-          <label class="field-label" for="live-device">输出设备（系统播放）</label>
-          <div class="device-row">
-            <select
-              id="live-device"
-              v-model="selectedDeviceValue"
-              class="select"
-              :disabled="captureLocked"
-            >
-              <option value="default">
-                默认输出设备（{{ defaultDeviceLabel }}）
-              </option>
-              <option
-                v-for="device in app.devices"
-                :key="device.id"
-                :value="device.id"
-              >
-                {{ device.name }}{{ device.is_default ? " · 系统默认" : "" }}
-              </option>
-            </select>
+  <section class="view live-view-clean">
+    <!-- Hero Recorder Bar: ONE primary focus -->
+    <section class="panel recorder-bar" aria-label="录音控制">
+      <div class="recorder-main-row">
+        <div class="recorder-left">
+          <template
+            v-if="
+              session.state === 'idle' ||
+              session.state === 'error' ||
+              session.state === 'loading'
+            "
+          >
             <button
-              class="btn btn-ghost btn-small"
+              class="btn btn-primary btn-record"
               type="button"
-              :disabled="refreshingDevices"
-              @click="refreshDevices"
+              :disabled="!canStart"
+              @click="start"
             >
-              {{ refreshingDevices ? "刷新中…" : "刷新设备" }}
+              <span class="record-dot" aria-hidden="true"></span>
+              {{ starting || session.state === "loading" ? "准备中…" : "开始录音" }}
             </button>
-          </div>
-          <p class="field-hint">捕获系统播放音频 · 无需麦克风</p>
-          <p v-if="app.devicesError" class="field-hint field-hint-error">
-            设备列表刷新失败：{{ app.devicesError.message }}
-          </p>
-          <div class="live-title-row">
-            <label class="field-label" for="live-title">会话标题（可选）</label>
-            <input
-              id="live-title"
-              v-model="sessionTitleInput"
-              class="input live-title-input"
-              type="text"
-              maxlength="120"
-              :disabled="captureLocked"
-              placeholder="留空则按第一句字幕自动命名"
-            />
+          </template>
+          <template v-else>
+            <button
+              v-if="session.isLive"
+              class="btn btn-tinted btn-large"
+              type="button"
+              :disabled="controlsLocked"
+              @click="pause"
+            >
+              {{ actionKind === "pause" ? "暂停中…" : "暂停" }}
+            </button>
+            <button
+              v-if="session.isPaused"
+              class="btn btn-primary btn-large"
+              type="button"
+              :disabled="controlsLocked"
+              @click="resume"
+            >
+              {{ actionKind === "resume" ? "继续中…" : "继续" }}
+            </button>
+            <button
+              class="btn btn-danger btn-large"
+              type="button"
+              :disabled="controlsLocked"
+              @click="stop"
+            >
+              {{ actionKind === "stop" || session.state === "stopping" ? "保存中…" : "停止" }}
+            </button>
+          </template>
+
+          <div class="recorder-clock-group">
+            <span class="timer num" aria-label="录音时长">{{ formatElapsed(elapsedMs) }}</span>
+            <div class="mini-meter" :class="{ active: speechActive }">
+              <span class="mini-meter-dot" aria-hidden="true"></span>
+              <div class="mini-meter-track" aria-hidden="true">
+                <div class="mini-meter-fill" :style="{ width: `${meterPercent}%` }"></div>
+              </div>
+              <span class="mini-meter-status">
+                {{ session.isLive ? (speechActive ? "正在收音" : "等待声音") : sessionStateLabel(session.state) }}
+              </span>
+            </div>
           </div>
         </div>
 
-        <div class="control-block model-block">
-          <span class="field-label">当前模型与精度</span>
-          <div class="model-line">
-            <span class="model-name">
-              {{ currentModel ? currentModel.model.name : "未激活模型" }}
-            </span>
-            <span class="badge badge-teal num">精度 {{ precisionText }}</span>
-          </div>
-          <div class="badge-row">
-            <span class="badge badge-neutral">{{ backendLabel }}</span>
-            <span v-if="!app.runtimeReady" class="badge badge-danger">运行时未就绪</span>
-          </div>
-          <button
-            v-if="!currentModel"
-            class="btn btn-ghost btn-small"
-            type="button"
-            @click="app.setView('models')"
-          >
-            前往模型管理
-          </button>
-          <button
-            v-else-if="!app.runtimeReady"
-            class="btn btn-ghost btn-small"
-            type="button"
-            @click="app.setView('diagnostics')"
-          >
-            前往运行诊断
-          </button>
-          <div class="speed-control-row">
-            <span class="field-label">倍速播放补偿</span>
+        <div class="recorder-right">
+          <div class="speed-inline">
+            <span class="ai-mini-label">倍速</span>
             <div class="segmented speed-segmented" role="group" aria-label="倍速播放补偿">
               <button
                 v-for="opt in SPEED_OPTIONS"
@@ -542,108 +519,98 @@ function dismissConflict(): void {
               </button>
             </div>
           </div>
-        </div>
 
-        <div class="control-block transport-block">
-          <div class="transport-buttons">
-            <template
-              v-if="
-                session.state === 'idle' ||
-                session.state === 'error' ||
-                session.state === 'loading'
-              "
+          <button
+            class="btn btn-ghost btn-small"
+            type="button"
+            :aria-expanded="showOptions"
+            @click="showOptions = !showOptions"
+          >
+            {{ showOptions ? "收起选项" : "设备与标题" }}
+          </button>
+        </div>
+      </div>
+
+      <!-- Quiet collapsible options drawer -->
+      <div v-if="showOptions" class="recorder-options-shelf">
+        <div class="field">
+          <label class="field-label" for="live-device">系统音频输出设备（无需麦克风）</label>
+          <div class="device-row">
+            <select
+              id="live-device"
+              v-model="selectedDeviceValue"
+              class="select"
+              :disabled="captureLocked"
             >
-              <button
-                class="btn btn-primary btn-large"
-                type="button"
-                :disabled="!canStart"
-                @click="start"
+              <option value="default">默认输出（{{ defaultDeviceLabel }}）</option>
+              <option
+                v-for="device in app.devices"
+                :key="device.id"
+                :value="device.id"
               >
-                {{ starting || session.state === "loading" ? "正在开始…" : "开始转写" }}
-              </button>
-            </template>
-            <template v-else>
-              <button
-                v-if="session.isLive"
-                class="btn btn-primary"
-                type="button"
-                :disabled="controlsLocked"
-                @click="pause"
-              >
-                {{ actionKind === "pause" ? "正在暂停…" : "暂停" }}
-              </button>
-              <button
-                v-if="session.isPaused"
-                class="btn btn-primary"
-                type="button"
-                :disabled="controlsLocked"
-                @click="resume"
-              >
-                {{ actionKind === "resume" ? "正在继续…" : "继续" }}
-              </button>
-              <button
-                class="btn btn-danger"
-                type="button"
-                :disabled="controlsLocked"
-                @click="stop"
-              >
-                {{ actionKind === "stop" || session.state === "stopping" ? "正在停止…" : "停止" }}
-              </button>
-            </template>
+                {{ device.name }}{{ device.is_default ? " · 默认" : "" }}
+              </option>
+            </select>
+            <button
+              class="btn btn-ghost btn-small"
+              type="button"
+              :disabled="refreshingDevices"
+              @click="refreshDevices"
+            >
+              {{ refreshingDevices ? "刷新中…" : "刷新" }}
+            </button>
           </div>
-          <div class="status-line">
-            <span class="badge" :class="sessionStateBadgeClass(session.state)">
-              {{ sessionStateLabel(session.state) }}
-            </span>
-            <span class="timer num" aria-label="实时运行时长">{{ formatElapsed(elapsedMs) }}</span>
-          </div>
-          <p v-if="startBlockedReason" class="field-hint field-hint-error">
-            {{ startBlockedReason }}
-          </p>
+        </div>
+
+        <div class="field">
+          <label class="field-label" for="live-title">录音标题（可选）</label>
+          <input
+            id="live-title"
+            v-model="sessionTitleInput"
+            class="input"
+            type="text"
+            maxlength="120"
+            :disabled="captureLocked"
+            placeholder="留空则按首句或 AI 整理自动命名"
+          />
+        </div>
+
+        <div class="recorder-model-foot">
+          <span class="field-hint">
+            当前语音模型：{{ currentModel ? shortModelName(currentModel.model.id) : "未安装" }}
+          </span>
+          <button
+            class="btn btn-ghost btn-small"
+            type="button"
+            @click="app.openSettings('models')"
+          >
+            切换模型
+          </button>
         </div>
       </div>
 
-      <div class="meter-row-wrap">
-        <AudioLevelMeter :level="session.level" />
-        <div class="stat-chips num">
-          <span class="stat-chip">已保存 {{ session.savedCount }} 段</span>
-          <span class="stat-chip">缺口 {{ session.gapCount }}</span>
-          <span class="stat-chip">{{ backendLabel }}</span>
-        </div>
-      </div>
+      <p v-if="startBlockedReason" class="field-hint field-hint-error recorder-blocked">
+        {{ startBlockedReason }}
+        <button
+          class="btn btn-tinted btn-small"
+          type="button"
+          @click="app.openSettings(app.activeModel ? 'diagnostics' : 'models')"
+        >
+          前往设置
+        </button>
+      </p>
     </section>
 
+    <!-- Contextual alerts only when needed -->
     <div v-if="showNoSignal" class="banner banner-warn" role="status">
-      <div>
-        <strong>未检测到音频信号</strong>
-        <p>
-          当前正在监听设备：<span class="device-name">{{ listeningDeviceName }}</span>。
-          请核对播放器是否正在播放，并确认它没有输出到另一副耳机或扬声器。
-        </p>
-      </div>
-    </div>
-
-    <div v-if="showStalled" class="banner banner-info stall-banner" role="status">
-      <div>
-        <strong>电平正常但尚未产生字幕</strong>
-        <p>可查看以下指标判断是 VAD 未触发，还是模型未就绪或队列积压：</p>
-        <div class="stall-metrics">
-          <span class="stat-chip">语音检测 (VAD) 状态：{{ vadsStatus }}</span>
-          <span class="stat-chip">
-            模型就绪：{{ session.metrics?.model_ready ? "已就绪" : "未就绪" }}
-          </span>
-          <span class="stat-chip">队列积压：{{ queueBacklog }}</span>
-        </div>
-      </div>
+      <span>
+        未检测到声音信号（监听中：<strong>{{ listeningDeviceName }}</strong>），请确认音视频正在播放。
+      </span>
     </div>
 
     <div v-if="session.lastError" class="banner banner-danger" role="alert">
-      <span>会话错误：{{ session.lastError.message }} [{{ session.lastError.code }}]</span>
-      <button
-        class="btn btn-ghost btn-small"
-        type="button"
-        @click="session.clearLastError()"
-      >
+      <span>{{ session.lastError.message }}</span>
+      <button class="btn btn-ghost btn-small" type="button" @click="session.clearLastError()">
         关闭
       </button>
     </div>
@@ -654,7 +621,6 @@ function dismissConflict(): void {
         <p v-if="session.saveError">
           保存错误：{{ session.saveError.message }} [{{ session.saveError.code }}]
         </p>
-        <p v-else>请先重试保存，或另存为本地文件；内容保存完成前请勿直接退出应用。</p>
       </div>
       <div class="unsaved-actions">
         <button
@@ -684,63 +650,77 @@ function dismissConflict(): void {
       </div>
     </div>
 
-    <section
-      v-if="session.state === 'idle' && session.stoppedSummary"
-      class="panel summary-panel"
+    <!-- Direct Bridge: Stop -> One-click AI Organize -->
+    <div
+      v-if="session.state === 'idle' && session.stoppedSummary && session.stoppedSummary.saved_count > 0"
+      class="banner banner-ok complete-bridge"
+      role="status"
     >
-      <header class="panel-header">
-        <h2 class="panel-title">本次转写已保存</h2>
-        <span class="badge badge-ok">已完成</span>
-      </header>
-      <div class="panel-body">
-        <div class="summary-stats num">
-          <span class="stat-chip">已保存 {{ session.stoppedSummary.saved_count }} 段</span>
-          <span class="stat-chip">
-            缺口 {{ session.stoppedSummary.gap_count }} 处 ·
-            {{ session.stoppedSummary.gap_ms }} ms
-          </span>
-          <span class="stat-chip">未保存 {{ session.stoppedSummary.unsaved_count }} 段</span>
-          <span class="stat-chip">最后序号 {{ session.stoppedSummary.last_seq }}</span>
-        </div>
-        <div class="summary-actions">
-          <button class="btn btn-primary" type="button" @click="app.setView('history')">
-            查看历史记录
-          </button>
-        </div>
+      <div>
+        <strong>录音已保存（共 {{ session.stoppedSummary.saved_count }} 段）</strong>
+        <p>可立即用 AI 整理成结构化 Markdown 笔记。</p>
       </div>
-    </section>
+      <div class="unsaved-actions">
+        <button class="btn btn-primary" type="button" @click="organizeRecordedSession">
+          <svg
+            class="icon-svg"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2L12 3z" />
+          </svg>
+          AI 整理为笔记
+        </button>
+        <button class="btn btn-ghost btn-small" type="button" @click="viewRecordedSession">
+          查看原文
+        </button>
+      </div>
+    </div>
 
-    <section class="panel stream-panel">
+    <!-- Clean Full-Height Reading Surface -->
+    <section class="panel stream-panel stream-panel-hero">
       <header class="stream-toolbar">
         <div class="toolbar-left">
-          <h2 class="panel-title">字幕流</h2>
-          <span v-if="session.syncing" class="badge badge-warn">正在补齐同步…</span>
-          <span v-if="session.loadingOlder" class="badge badge-neutral">加载更早字幕…</span>
+          <h2 class="panel-title">实时文字</h2>
+          <span v-if="session.savedCount > 0" class="field-hint num">
+            {{ session.savedCount }} 段
+          </span>
+          <span v-if="session.syncing" class="badge badge-warn">同步中…</span>
         </div>
-        <div
-          v-if="hasExportContent && session.sessionId"
-          class="export-bar"
-          role="group"
-          aria-label="快捷导出"
-        >
-          <span class="export-label">快捷导出</span>
+
+        <div v-if="hasExportContent && session.sessionId" class="menu-anchor" @click.stop>
           <button
-            v-for="item in EXPORT_FORMATS"
-            :key="item.format"
             class="btn btn-ghost btn-small"
             type="button"
             :disabled="exportingFormat !== null"
-            @click="exportLive(item.format)"
+            @click="showExportMenu = !showExportMenu"
           >
-            {{ exportingFormat === item.format ? "导出中…" : item.label }}
+            {{ exportingFormat ? "导出中…" : "导出 ▾" }}
           </button>
+          <div v-if="showExportMenu" class="dropdown-menu" role="menu">
+            <button
+              v-for="item in EXPORT_FORMATS"
+              :key="item.format"
+              class="dropdown-item"
+              type="button"
+              role="menuitem"
+              @click="exportLive(item.format)"
+            >
+              {{ item.label }}
+            </button>
+          </div>
         </div>
       </header>
 
       <div class="stream-stage">
         <div
           ref="streamScroll"
-          class="stream-scroll"
+          class="stream-scroll stream-scroll-tall"
           @scroll.passive="handleStreamScroll"
         >
           <div v-if="canLoadEarlier" class="load-earlier-wrap">
@@ -752,10 +732,10 @@ function dismissConflict(): void {
             >
               {{
                 earlierBusy || session.loadingOlder
-                  ? "正在加载更早字幕…"
+                  ? "加载中…"
                   : hiddenSegmentCount > 0
-                    ? `显示更早字幕（还有 ${hiddenSegmentCount} 段）`
-                    : "加载更早字幕"
+                    ? `显示更早 ${hiddenSegmentCount} 段`
+                    : "加载更早内容"
               }}
             </button>
           </div>
@@ -770,36 +750,13 @@ function dismissConflict(): void {
             "
             class="stream-empty"
           >
-            <template v-if="!currentModel">
-              <h3 class="empty-title">尚未激活语音识别模型</h3>
-              <p class="empty-text">
-                请先在模型管理中下载或导入语音识别模型（如 Qwen3-ASR 0.6B、SenseVoice 或 Paraformer），然后回到这里开始转写。
-              </p>
-              <button
-                class="btn btn-primary"
-                type="button"
-                @click="app.setView('models')"
-              >
-                前往模型管理
-              </button>
-            </template>
-            <template v-else-if="!app.runtimeReady">
-              <h3 class="empty-title">运行时尚未就绪</h3>
-              <p class="empty-text">请先在运行诊断中检查并修复运行时文件。</p>
-              <button
-                class="btn btn-primary"
-                type="button"
-                @click="app.setView('diagnostics')"
-              >
-                前往运行诊断
-              </button>
-            </template>
-            <template v-else>
-              <h3 class="empty-title">准备就绪</h3>
-              <p class="empty-text">
-                选择上方输出设备并点击「开始转写」。捕获系统播放音频 · 无需麦克风。
-              </p>
-            </template>
+            <div class="empty-wave-mark" aria-hidden="true">
+              <span></span><span></span><span></span><span></span><span></span>
+            </div>
+            <h3 class="empty-title">准备开始录音</h3>
+            <p class="empty-text">
+              点击左上角「开始录音」，自动捕获系统播放声音并实时转为文字；录完一键 AI 整理为笔记。
+            </p>
           </div>
 
           <div
@@ -808,85 +765,62 @@ function dismissConflict(): void {
           >
             {{
               session.isLive
-                ? "正在聆听，等待第一段字幕…"
+                ? "正在聆听系统声音，等待第一句字幕…"
                 : session.isPaused
-                  ? "转写已暂停"
-                  : "本次会话暂无已确认段落"
+                  ? "录音已暂停"
+                  : "暂无转写文字"
             }}
           </div>
 
-          <ol v-else class="segment-list live-segment-list">
+          <ol v-else class="transcript-clean-list">
             <template v-for="item in streamItems" :key="item.key">
               <li
                 v-if="item.kind === 'segment'"
-                class="segment-row"
+                class="transcript-row"
                 :class="{ editing: editingId === item.segment.segment_id }"
               >
-                <template v-if="editingId === item.segment.segment_id">
-                  <div class="segment-row-head">
-                    <span class="segment-time num">
-                      [{{ formatTimestamp(item.segment.start_ms) }}]
-                    </span>
-                    <span class="badge badge-neutral num">
-                      基于修订 #{{ item.segment.selected_rev }}
-                    </span>
-                  </div>
-                  <textarea
-                    v-model="editText"
-                    class="textarea segment-editor"
-                    rows="3"
-                    aria-label="编辑字幕段落"
-                  ></textarea>
-                  <p v-if="editError" class="field-hint field-hint-error">
-                    {{ editError }}
-                  </p>
-                  <div class="segment-actions">
-                    <button
-                      class="btn btn-ghost btn-small"
-                      type="button"
-                      :disabled="session.editSaving"
-                      @click="cancelEdit"
-                    >
-                      取消
-                    </button>
-                    <button
-                      class="btn btn-primary btn-small"
-                      type="button"
-                      :disabled="session.editSaving"
-                      @click="saveEdit(item.segment)"
-                    >
-                      {{ session.editSaving ? "正在保存…" : "保存修改" }}
-                    </button>
-                  </div>
-                </template>
-                <template v-else>
-                  <div class="segment-row-head">
-                    <span class="segment-time num">
-                      [{{ formatTimestamp(item.segment.start_ms) }}]
-                    </span>
-                    <span class="badge badge-neutral num">
-                      修订 {{ item.segment.revision_count }}
-                    </span>
-                    <span v-if="item.segment.estimated" class="badge badge-warn">估算</span>
-                    <span
-                      v-if="item.segment.cut_reason !== 'silence'"
-                      class="segment-cut"
-                    >
-                      {{ cutReasonLabel(item.segment.cut_reason) }}
-                    </span>
-                  </div>
-                  <p class="segment-text">{{ item.segment.text }}</p>
-                  <div class="segment-actions">
-                    <button
-                      class="btn btn-ghost btn-small"
-                      type="button"
-                      :disabled="session.editSaving"
-                      @click="startEdit(item.segment)"
-                    >
-                      编辑
-                    </button>
-                  </div>
-                </template>
+                <span class="transcript-ts num">{{ formatTimestamp(item.segment.start_ms) }}</span>
+                <div class="transcript-body">
+                  <template v-if="editingId === item.segment.segment_id">
+                    <textarea
+                      v-model="editText"
+                      class="textarea segment-editor"
+                      rows="3"
+                      aria-label="编辑段落"
+                    ></textarea>
+                    <p v-if="editError" class="field-hint field-hint-error">{{ editError }}</p>
+                    <div class="segment-actions">
+                      <button
+                        class="btn btn-ghost btn-small"
+                        type="button"
+                        :disabled="session.editSaving"
+                        @click="cancelEdit"
+                      >
+                        取消
+                      </button>
+                      <button
+                        class="btn btn-primary btn-small"
+                        type="button"
+                        :disabled="session.editSaving"
+                        @click="saveEdit(item.segment)"
+                      >
+                        {{ session.editSaving ? "保存中…" : "保存" }}
+                      </button>
+                    </div>
+                  </template>
+                  <template v-else>
+                    <p class="segment-text">{{ item.segment.text }}</p>
+                  </template>
+                </div>
+                <button
+                  v-if="editingId !== item.segment.segment_id"
+                  class="row-subtle-action"
+                  type="button"
+                  :disabled="session.editSaving"
+                  @click="startEdit(item.segment)"
+                >
+                  编辑
+                </button>
               </li>
               <li v-else class="stream-marker" :class="`marker-${item.entry.kind}`">
                 <span class="marker-rule" aria-hidden="true"></span>
@@ -911,11 +845,11 @@ function dismissConflict(): void {
 
         <button
           v-if="!autoScroll"
-          class="btn btn-primary btn-small back-to-latest"
+          class="btn btn-tinted btn-small back-to-latest"
           type="button"
           @click="jumpToLatest"
         >
-          回到最新字幕
+          回到最新
         </button>
       </div>
     </section>
