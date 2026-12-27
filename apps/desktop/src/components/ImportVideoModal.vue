@@ -4,6 +4,7 @@ import { useAiStore } from "@/stores/ai";
 import AppIcon from "@/components/AppIcon.vue";
 import { registerOverlayEscape } from "@/services/overlayEscape";
 import { trapFocus } from "@/services/focusTrap";
+import { summarizeError } from "@/services/errors";
 import type { NoteVisualOptions } from "@/types/protocol";
 
 const ai = useAiStore();
@@ -50,9 +51,25 @@ const canSubmit = computed(
 );
 
 const defaultModelHint = computed(() => {
-  if (!ai.hasConfiguredProvider) return "未配置 AI 模型（仅导入字幕）";
-  return ai.activeProfile?.name ?? "未配置 AI 模型（仅导入字幕）";
+  if (ai.configError) return "无法读取 AI 模型配置";
+  if (!ai.hasConfiguredProvider) return "未配置 AI 整理模型（仅导入字幕）";
+  return ai.activeProfile?.name ?? "未配置 AI 整理模型（仅导入字幕）";
 });
+
+const imageGenProtocolLabel = computed(() => {
+  const protocol = ai.config.image_gen?.protocol;
+  if (protocol === "magpie_cli") return "Magpie";
+  if (protocol === "openai_compatible") return "OpenAI 兼容";
+  if (protocol === "gemini") return "Gemini";
+  return "";
+});
+
+const importErrorSummary = computed(() =>
+  ai.importError ? summarizeError(ai.importError) : null,
+);
+const configErrorSummary = computed(() =>
+  ai.configError ? summarizeError(ai.configError) : null,
+);
 
 watch(
   () => ai.importModalOpen,
@@ -72,7 +89,7 @@ watch(
       close();
       return true;
     });
-    ai.importError = null;
+    cookiesBrowser.value = "";
     submitAttempted.value = false;
     if (!ai.importingVideo && !url.value && ai.lastFailedImportUrl) {
       url.value = ai.lastFailedImportUrl;
@@ -129,10 +146,10 @@ function submit(): void {
     max_keyframes: 4,
     max_ai_images: 2,
   };
-  ai.preferredCookiesBrowser = browser;
   ai.setVisualOptions(visuals);
   const targetUrl = url.value.trim();
   url.value = "";
+  cookiesBrowser.value = "";
   submitAttempted.value = false;
   ai.closeImportModal();
   ai.startBackgroundVideoImport({
@@ -145,6 +162,15 @@ function submit(): void {
 
 function cancelRunningImport(): void {
   void ai.cancelVideoImport();
+}
+
+async function reloadConfig(): Promise<void> {
+  await ai.loadConfig().catch(() => {});
+}
+
+function submitOriginalOnly(): void {
+  autoOrganize.value = false;
+  submit();
 }
 
 function close(): void {
@@ -176,7 +202,7 @@ function onModalTab(event: KeyboardEvent): void {
           <div>
             <h2 id="import-video-title" class="modal-title">导入在线视频</h2>
             <p class="field-hint">
-              支持 YouTube、B 站等链接：优先秒提字幕；无字幕时自动走本机 GPU 离线转写。
+              优先提取字幕；没有可用字幕时，尝试在本机转写音轨。
             </p>
           </div>
           <button
@@ -211,16 +237,62 @@ function onModalTab(event: KeyboardEvent): void {
               ></div>
             </div>
             <p class="field-hint">{{ ai.importProgressMessage ?? "正在解析视频…" }}</p>
+            <div v-if="ai.cancelImportError" class="banner banner-danger" role="alert">
+              <span>{{ ai.cancelImportError }}</span>
+              <button
+                class="btn btn-ghost btn-small"
+                type="button"
+                :disabled="ai.cancellingVideoImport"
+                @click="cancelRunningImport"
+              >
+                重试取消
+              </button>
+            </div>
           </div>
           <footer class="modal-actions">
-            <button class="btn btn-ghost" type="button" @click="close">关闭</button>
-            <button class="btn btn-danger" type="button" @click="cancelRunningImport">
-              取消任务
+            <button class="btn btn-ghost" type="button" @click="close">关闭，后台继续</button>
+            <button
+              class="btn btn-danger"
+              type="button"
+              :disabled="ai.cancellingVideoImport"
+              @click="cancelRunningImport"
+            >
+              {{ ai.cancellingVideoImport ? "正在取消…" : "取消导入" }}
             </button>
           </footer>
         </template>
 
         <template v-else>
+          <div v-if="ai.importError && importErrorSummary" class="banner banner-danger" role="alert">
+            <span>{{ importErrorSummary.title }}</span>
+            <details v-if="importErrorSummary.detail" class="error-details">
+              <summary>查看详情</summary>
+              <span>{{ importErrorSummary.detail }}</span>
+            </details>
+          </div>
+          <div v-if="ai.configError && configErrorSummary" class="banner banner-danger" role="alert">
+            <span>无法读取 AI 模型配置</span>
+            <details class="error-details">
+              <summary>查看详情</summary>
+              <span>{{ configErrorSummary.detail }}</span>
+            </details>
+            <button
+              class="btn btn-ghost btn-small"
+              type="button"
+              :disabled="ai.loadingConfig"
+              @click="reloadConfig"
+            >
+              {{ ai.loadingConfig ? "正在读取…" : "重新读取" }}
+            </button>
+            <button
+              class="btn btn-ghost btn-small"
+              type="button"
+              :disabled="!canSubmit"
+              @click="submitOriginalOnly"
+            >
+              仅导入原文
+            </button>
+          </div>
           <div v-if="ai.videoTools && !ai.videoTools.yt_dlp_path" class="banner banner-warn">
             <span>未检测到 <code class="code-inline">yt-dlp</code>，请安装后重启或放入 PATH。</span>
           </div>
@@ -247,7 +319,7 @@ function onModalTab(event: KeyboardEvent): void {
           <details class="import-cookie-details">
             <summary>需要登录态的字幕（可选）</summary>
             <p class="field-hint">
-              读取本机浏览器的登录 Cookie，用于获取需要登录才能访问的视频字幕；仅用于本次链接解析。
+              本次导入和截帧会使用所选浏览器的登录状态。
             </p>
             <div class="field">
               <label class="field-label" for="cookie-browser">浏览器 Cookie</label>
@@ -283,7 +355,7 @@ function onModalTab(event: KeyboardEvent): void {
                   type="checkbox"
                   @change="onAiImagesChange"
                 />
-                <span>AI 文生配图{{ ai.config.image_gen?.enabled ? "（Magpie）" : "" }}</span>
+                <span>AI 文生配图{{ ai.config.image_gen?.enabled && imageGenProtocolLabel ? `（${imageGenProtocolLabel}）` : "" }}</span>
               </label>
             </div>
           </div>

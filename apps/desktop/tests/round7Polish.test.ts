@@ -170,7 +170,8 @@ describe("round 7 polish regressions", () => {
     await flushPromises();
     expect(ai.configLoaded).toBe(false);
     expect(ai.configError?.message).toBe("配置文件读取失败");
-    expect(settings.text()).toContain("读取 AI 模型配置失败：配置文件读取失败");
+    expect(settings.text()).toContain("无法读取 AI 模型配置");
+    expect(settings.text()).toContain("查看详情");
     expect(settings.text()).toContain("重新读取");
     const manageButton = settings
       .findAll("button")
@@ -182,7 +183,7 @@ describe("round 7 polish regressions", () => {
       global: { plugins: [pinia], stubs: { teleport: true } },
     });
     await flushPromises();
-    expect(modal.text()).toContain("读取 AI 模型配置失败");
+    expect(modal.text()).toContain("无法读取 AI 模型配置");
     expect(modal.find("#ai-name").exists()).toBe(false);
     expect(modal.text()).toContain("重新读取");
     expect(saveSpy).not.toHaveBeenCalled();
@@ -498,8 +499,8 @@ describe("round 7 polish regressions", () => {
     await flushPromises();
     expect(modal.find(".import-running-box").exists()).toBe(true);
     expect(modal.find("#video-url-input").exists()).toBe(false);
-    expect(modal.text()).toContain("取消任务");
-    expect(modal.text()).toContain("关闭");
+    expect(modal.text()).toContain("取消导入");
+    expect(modal.text()).toContain("关闭，后台继续");
 
     importOnEvent!({
       type: "completed",

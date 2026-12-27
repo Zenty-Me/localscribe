@@ -2,6 +2,7 @@
 import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import { registerOverlayEscape } from "@/services/overlayEscape";
 import { trapFocus } from "@/services/focusTrap";
+import { summarizeError } from "@/services/errors";
 import { AI_PROVIDER_PRESETS, AI_TEMPLATE_OPTIONS, useAiStore } from "@/stores/ai";
 import type { AiProviderPreset } from "@/stores/ai";
 import AppIcon from "@/components/AppIcon.vue";
@@ -32,6 +33,8 @@ const draftImageGen = ref<ImageGenConfig>({
 const showKey = ref(false);
 const pickingPreset = ref(false);
 const confirmRemoveLastId = ref<string | null>(null);
+const confirmDiscardOpen = ref(false);
+const baselineSignature = ref<string | null>(null);
 interface ProfileFieldErrors {
   name?: string;
   model?: string;
@@ -48,10 +51,44 @@ const loadingInitial = computed(() => ai.loadingConfig && !ai.configLoaded);
 const showLoadError = computed(
   () => !ai.configLoaded && Boolean(ai.configError) && !ai.loadingConfig,
 );
+const configErrorSummary = computed(() =>
+  ai.configError ? summarizeError(ai.configError) : null,
+);
+
+function draftSignature(): string {
+  return JSON.stringify({
+    activeProfileId: activeProfileId.value,
+    defaultTemplate: defaultTemplate.value,
+    autoRenameUnnamed: autoRenameUnnamed.value,
+    profiles: draftProfiles.value,
+    imageGen: draftImageGen.value,
+  });
+}
+
+const currentSignature = computed(draftSignature);
+const hasUnsavedChanges = computed(
+  () =>
+    canEdit.value &&
+    baselineSignature.value !== null &&
+    currentSignature.value !== baselineSignature.value,
+);
 
 function attemptClose(): void {
   if (ai.configSaving) return;
+  if (hasUnsavedChanges.value) {
+    confirmDiscardOpen.value = true;
+    return;
+  }
   ai.closeConfigModal();
+}
+
+function discardAndClose(): void {
+  confirmDiscardOpen.value = false;
+  ai.closeConfigModal();
+}
+
+function continueEditing(): void {
+  confirmDiscardOpen.value = false;
 }
 
 function onTab(event: KeyboardEvent): void {
@@ -78,6 +115,8 @@ watch(
       }
       if (previouslyFocused?.isConnected) previouslyFocused.focus();
       previouslyFocused = null;
+      confirmDiscardOpen.value = false;
+      baselineSignature.value = null;
     }
   },
   { immediate: true },
@@ -181,7 +220,9 @@ function initializeDraft(): void {
   showKey.value = false;
   confirmRemoveLastId.value = null;
   validationErrors.value = {};
+  confirmDiscardOpen.value = false;
   ai.clearTestResult();
+  baselineSignature.value = draftSignature();
 }
 
 watch(
@@ -449,10 +490,11 @@ async function saveAll(): Promise<void> {
 
           <div v-else-if="showLoadError" class="ai-config-state">
             <div class="banner banner-danger" role="alert">
-              <span>
-                读取 AI 模型配置失败：{{ ai.configError?.message }}
-                <template v-if="ai.configError?.code"> [{{ ai.configError.code }}]</template>
-              </span>
+              <span>无法读取 AI 模型配置</span>
+              <details v-if="configErrorSummary?.detail" class="error-details">
+                <summary>查看详情</summary>
+                <span>{{ configErrorSummary.detail }}</span>
+              </details>
             </div>
             <button
               class="btn btn-ghost"
@@ -502,7 +544,7 @@ async function saveAll(): Promise<void> {
               <p v-else class="empty-inline">尚未添加模型，请从右侧选择厂商一键预设。</p>
 
               <div class="ai-image-gen-nav">
-                <span class="field-label">配图模型（文生图）</span>
+                <span class="field-label">AI 配图模型（文生图）</span>
                 <button
                   type="button"
                   class="ai-profile-item"
@@ -541,7 +583,7 @@ async function saveAll(): Promise<void> {
                 </select>
                 <label class="ai-check-row">
                   <input v-model="autoRenameUnnamed" type="checkbox" />
-                  <span>整理时自动为「未命名会话」填入 AI 标题</span>
+                  <span>仅当记录还没有标题时，用 AI 笔记标题命名</span>
                 </label>
               </div>
             </aside>
@@ -871,6 +913,21 @@ async function saveAll(): Promise<void> {
           </fieldset>
         </div>
 
+        <div
+          v-if="confirmDiscardOpen"
+          class="banner banner-warn ai-discard-confirm"
+          role="alert"
+        >
+          <span>放弃未保存的配置修改？</span>
+          <div class="ai-discard-actions">
+            <button class="btn btn-ghost btn-small" type="button" @click="continueEditing">
+              继续编辑
+            </button>
+            <button class="btn btn-danger btn-small" type="button" @click="discardAndClose">
+              放弃修改
+            </button>
+          </div>
+        </div>
         <footer class="ai-modal-foot">
           <button
             class="btn btn-ghost"

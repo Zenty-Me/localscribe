@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from "vue";
 import { useAppStore } from "@/stores/app";
 import { useAiStore } from "@/stores/ai";
 import { backendDisplayLabel } from "@/services/format";
+import { summarizeError } from "@/services/errors";
 
 const app = useAppStore();
 const ai = useAiStore();
@@ -27,10 +28,21 @@ const ortMismatch = computed(
     runtime.value !== null &&
     runtime.value.ort_version !== runtime.value.expected_ort_version,
 );
+const runtimeErrorSummary = computed(() =>
+  app.runtimeError ? summarizeError(app.runtimeError) : null,
+);
+const configErrorSummary = computed(() =>
+  ai.configError ? summarizeError(ai.configError) : null,
+);
 const failingFiles = computed(() => {
   const files = runtime.value?.files ?? [];
   return files.filter((file) => !file.present || !file.hash_ok);
 });
+
+async function reloadConfig(): Promise<void> {
+  if (ai.loadingConfig) return;
+  await ai.loadConfig().catch(() => {});
+}
 
 async function checkRuntime(): Promise<void> {
   if (checking.value) return;
@@ -38,7 +50,7 @@ async function checkRuntime(): Promise<void> {
   try {
     const result = await app.refreshRuntime();
     if (result === null && app.runtimeError) {
-      app.pushToast(`运行时检查失败：${app.runtimeError.message}`, "error");
+      app.pushToast(`运行时检查失败：${summarizeError(app.runtimeError).title}`, "error");
     }
   } finally {
     checking.value = false;
@@ -79,7 +91,11 @@ onMounted(() => {
     <div v-if="app.runtimeError" class="banner banner-danger" role="alert">
       <div>
         <strong>检查失败，当前状态未知</strong>
-        <p>{{ app.runtimeError.message }} [{{ app.runtimeError.code }}]</p>
+        <p>{{ runtimeErrorSummary?.title }}</p>
+        <details v-if="runtimeErrorSummary?.detail" class="error-details">
+          <summary>查看详情</summary>
+          <span>{{ runtimeErrorSummary.detail }}</span>
+        </details>
       </div>
       <button
         class="btn btn-danger btn-small"
@@ -233,7 +249,7 @@ onMounted(() => {
       <header class="panel-header">
         <div>
           <h2 class="panel-title">参数偏好</h2>
-          <p class="panel-subtitle">保存在本机，用于新转写会话与模型下载时的默认选项。</p>
+          <p class="panel-subtitle">保存在本机，用于新的实时转写与模型下载时的默认选项。</p>
         </div>
       </header>
       <div class="panel-body prefs-grid">
@@ -287,17 +303,34 @@ onMounted(() => {
     <section class="panel">
       <header class="panel-header">
         <div>
-          <h2 class="panel-title">AI 结构化笔记模型</h2>
+          <h2 class="panel-title">AI 整理模型</h2>
           <p class="panel-subtitle">
             配置用于将历史转写稿整理为结构化 Markdown 笔记的大模型（支持全部主流云端与本地 Ollama）。
           </p>
         </div>
         <button class="btn btn-primary btn-small" type="button" @click="ai.openConfigModal()">
-          配置 AI 模型
+          模型配置
         </button>
       </header>
       <div class="panel-body">
-        <div class="kv-grid">
+        <div v-if="ai.configError" class="banner banner-danger" role="alert">
+          <div>
+            <span>无法读取 AI 模型配置</span>
+            <details v-if="configErrorSummary?.detail" class="error-details">
+              <summary>查看详情</summary>
+              <span>{{ configErrorSummary.detail }}</span>
+            </details>
+          </div>
+          <button
+            class="btn btn-ghost btn-small"
+            type="button"
+            :disabled="ai.loadingConfig"
+            @click="reloadConfig"
+          >
+            {{ ai.loadingConfig ? "正在读取…" : "重新读取" }}
+          </button>
+        </div>
+        <div v-else class="kv-grid">
           <div class="kv">
             <span class="kv-label">当前默认模型</span>
             <span class="kv-value">
@@ -328,7 +361,7 @@ onMounted(() => {
           </li>
           <li>仅保存识别文字与必要元数据，不保留原始音频；检测到本机 NVIDIA CUDA GPU 时自动启用 GPU 加速，否则回退 CPU。</li>
           <li>
-            音频与转写文字默认不上传到任何服务器；仅在你主动下载模型或点击「AI 整理笔记」时，按你配置的接口访问对应模型服务（使用本地 Ollama 时全程离线）。
+            音频与转写文字默认不上传到任何服务器；仅在你主动下载模型、点击「生成 AI 笔记」、导入视频后自动 AI 整理或生成 AI 配图时，才会按你配置的接口访问对应模型服务与独立配图服务（使用本地 Ollama 或 Magpie 时相应流程全程离线）。
           </li>
           <li>导出仅写入你通过系统文件选择框授权的目标路径。</li>
         </ul>

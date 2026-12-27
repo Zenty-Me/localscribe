@@ -8,7 +8,7 @@ import { useAppStore } from "@/stores/app";
 import { parseStrictTimestampMs, renderMarkdown } from "@/services/markdown";
 import { trapFocus } from "@/services/focusTrap";
 import { formatDateTime, formatTimestamp } from "@/services/format";
-import { toAppError } from "@/services/errors";
+import { summarizeError, toAppError } from "@/services/errors";
 import ConfirmDialog from "@/components/ConfirmDialog.vue";
 import type { AiNoteTemplate, SessionNoteRow } from "@/types/protocol";
 
@@ -23,6 +23,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: "jump-timestamp", ms: number): void;
   (e: "sync-title", title: string): void;
+  (e: "refresh-sessions"): void;
 }>();
 
 const ai = useAiStore();
@@ -43,6 +44,7 @@ const includeAiImages = ref(ai.visualOptions.include_ai_images);
 
 const noteViewMode = ref<"smart" | "source">("smart");
 const deleteNoteConfirm = ref<SessionNoteRow | null>(null);
+const insertError = ref<ReturnType<typeof toAppError> | null>(null);
 type IntelSection = "highlights" | "tasks" | "terms" | "outline";
 const openIntelSection = ref<IntelSection | null>(null);
 const articleEl = ref<HTMLElement | null>(null);
@@ -193,6 +195,44 @@ function cleanWarning(message: string): string {
 const isGeneratingHere = computed(
   () => ai.generating && ai.generatingSessionId === props.sessionId,
 );
+const notesError = computed(() => ai.notesErrorBySession[props.sessionId] ?? null);
+const notesErrorSummary = computed(() =>
+  notesError.value ? summarizeError(notesError.value) : null,
+);
+const visibleGenerateError = computed(() =>
+  ai.generateError && ai.generateErrorSessionId === props.sessionId && !isGeneratingHere.value
+    ? ai.generateError
+    : null,
+);
+const generateErrorSummary = computed(() =>
+  visibleGenerateError.value ? summarizeError(visibleGenerateError.value) : null,
+);
+const imageGenProtocolLabel = computed(() => {
+  const protocol = ai.config.image_gen?.protocol;
+  if (protocol === "magpie_cli") return "Magpie";
+  if (protocol === "openai_compatible") return "OpenAI 兼容";
+  if (protocol === "gemini") return "Gemini";
+  return "";
+});
+const insertErrorSummary = computed(() => {
+  const err = insertError.value;
+  if (!err) return null;
+  const summary = summarizeError(err);
+  const isMagpie = ai.config.image_gen?.protocol === "magpie_cli";
+  if (isMagpie && /magpie|refused|econnrefused|启动|端口|本地服务/i.test(summary.detail)) {
+    return {
+      title: "未能连接 Magpie，请打开 Magpie 后重试",
+      detail: summary.detail,
+      kind: summary.kind,
+    };
+  }
+  return summary;
+});
+const deleteNoteMessage = computed(() => {
+  const note = deleteNoteConfirm.value;
+  if (!note) return "";
+  return `确定删除此版本 AI 笔记「${note.title}」？模板：${templateLabel(note.template)}；模型：${note.model}；生成时间：${formatDateTime(note.created_utc)}。原文和其他版本会保留。`;
+});
 const isCapturingThisNote = computed(
   () => Boolean(currentNote.value && ai.capturingAssetTask?.noteId === currentNote.value.note_id),
 );
@@ -242,7 +282,7 @@ const activeProfileDisplay = computed(() => {
     (selectedProfileId.value &&
       ai.config.profiles.find((p) => p.id === selectedProfileId.value)) ||
     ai.activeProfile;
-  return chosen ? `${chosen.name}（${chosen.model}）` : "未配置 AI 模型";
+  return chosen ? `${chosen.name}（${chosen.model}）` : "未配置 AI 整理模型";
 });
 
 watch(
@@ -345,10 +385,8 @@ async function startGenerate(): Promise<void> {
       max_keyframes: 4,
       max_ai_images: 2,
     },
-    onCompleted: (note) => {
-      if (props.sessionTitle === "未命名会话" && note.title) {
-        emit("sync-title", note.title);
-      }
+    onCompleted: () => {
+      emit("refresh-sessions");
     },
   });
 }
@@ -369,10 +407,19 @@ function openImageGenConfig(): void {
   ai.openConfigModal("image");
 }
 
+async function retryLoadNotes(): Promise<void> {
+  try {
+    await ai.loadNotes(props.sessionId);
+  } catch {
+    // The store keeps the per-session error for this banner.
+  }
+}
+
 async function insertExtraFrame(): Promise<void> {
   if (ai.capturingAssetTask || ai.savingNote) return;
   const note = currentNote.value;
   if (!note) return;
+  insertError.value = null;
   if (sourceDirty.value) {
     app.pushToast("有未保存的源码修改，请先保存或取消后再补图", "warning");
     return;
@@ -386,8 +433,8 @@ async function insertExtraFrame(): Promise<void> {
     await ai.captureFrameAndAppend(note, ms, `视频画面 [${extraFrameTs.value.trim()}]`);
     extraFrameTs.value = "";
     showInsertDrawer.value = false;
-  } catch {
-    // The store reports the failure toast; keep the drawer open for retry.
+  } catch (e) {
+    insertError.value = toAppError(e);
   }
 }
 
@@ -396,6 +443,7 @@ async function insertExtraAiImage(): Promise<void> {
   if (!ai.hasImageGen) return;
   const note = currentNote.value;
   if (!note || !extraPrompt.value.trim()) return;
+  insertError.value = null;
   if (sourceDirty.value) {
     app.pushToast("有未保存的源码修改，请先保存或取消后再补图", "warning");
     return;
@@ -404,8 +452,8 @@ async function insertExtraAiImage(): Promise<void> {
     await ai.generateImageAndAppend(note, extraPrompt.value.trim(), "AI 概念配图");
     extraPrompt.value = "";
     showInsertDrawer.value = false;
-  } catch {
-    // The store reports the failure toast; keep the prompt for retry.
+  } catch (e) {
+    insertError.value = toAppError(e);
   }
 }
 
@@ -600,13 +648,49 @@ defineExpose({ startGenerate, currentNote });
     :class="{ 'is-source-mode': noteViewMode === 'source' && !!currentNote }"
     aria-label="AI 结构化笔记"
   >
-    <div v-if="ai.generateError && !isGeneratingHere" class="banner banner-danger ai-banner" role="alert">
+    <div v-if="visibleGenerateError && generateErrorSummary" class="banner banner-danger ai-banner" role="alert">
       <span class="banner-message">
         <AppIcon name="triangle-alert" :size="16" />
-        {{ cleanWarning(ai.generateError.message) }}
+        {{ generateErrorSummary.title }}
       </span>
-      <button class="btn btn-ghost btn-small" type="button" @click="ai.openConfigModal()">
-        检查模型配置
+      <details class="error-details">
+        <summary>查看详情</summary>
+        <span>{{ generateErrorSummary.detail }}</span>
+      </details>
+      <button
+        v-if="generateErrorSummary.kind === 'auth'"
+        class="btn btn-ghost btn-small"
+        type="button"
+        @click="ai.openConfigModal('llm')"
+      >
+        打开模型配置
+      </button>
+      <button
+        v-else
+        class="btn btn-ghost btn-small"
+        type="button"
+        :disabled="ai.generating"
+        @click="startGenerate"
+      >
+        重试生成
+      </button>
+    </div>
+    <div v-if="notesError && !isGeneratingHere" class="banner banner-danger ai-banner" role="alert">
+      <span class="banner-message">
+        <AppIcon name="triangle-alert" :size="16" />
+        未能读取这条记录的 AI 笔记
+      </span>
+      <details v-if="notesErrorSummary?.detail" class="error-details">
+        <summary>查看详情</summary>
+        <span>{{ notesErrorSummary.detail }}</span>
+      </details>
+      <button
+        class="btn btn-ghost btn-small"
+        type="button"
+        :disabled="ai.loadingNotes"
+        @click="retryLoadNotes"
+      >
+        {{ ai.loadingNotes ? "正在读取…" : "重新读取" }}
       </button>
     </div>
 
@@ -641,10 +725,14 @@ defineExpose({ startGenerate, currentNote });
       正在读取笔记…
     </div>
 
+    <div v-else-if="!currentNote && notesError" class="state-inline">
+      等待重新读取这条记录的 AI 笔记
+    </div>
+
     <!-- Clean Centered Generator (when no note exists yet) -->
     <div v-else-if="!currentNote" class="ai-empty-composer">
       <div class="ai-composer-card">
-        <h3 class="empty-title">把这段录音整理成结构化 Markdown 笔记</h3>
+        <h3 class="empty-title">把这段记录整理成结构化 Markdown 笔记</h3>
         <p class="empty-text">
           自动提炼摘要、章节结构、可勾选待办，并保留可点击直跳原文的时间戳。
         </p>
@@ -698,7 +786,7 @@ defineExpose({ startGenerate, currentNote });
                 </label>
                 <label class="visual-chip" :class="{ active: includeAiImages }">
                   <input :checked="includeAiImages" type="checkbox" @change="onAiImagesToggle" />
-                  <span>AI 文生配图{{ ai.config.image_gen?.enabled ? "（Magpie）" : "" }}</span>
+                  <span>AI 文生配图{{ ai.config.image_gen?.enabled && imageGenProtocolLabel ? `（${imageGenProtocolLabel}）` : "" }}</span>
                 </label>
               </div>
             </template>
@@ -712,7 +800,7 @@ defineExpose({ startGenerate, currentNote });
               @click="startGenerate"
             >
               <AppIcon name="sparkles" :size="16" />
-              {{ ai.generating ? "另一份笔记正在整理中" : "开始 AI 整理" }}
+              {{ ai.generating ? "另一份笔记正在整理中" : "生成 AI 笔记" }}
             </button>
             <p v-if="ai.generating" class="field-hint">
               另一份笔记正在整理中，请在侧边栏查看进度或取消
@@ -733,7 +821,7 @@ defineExpose({ startGenerate, currentNote });
             type="button"
             @click="ai.openConfigModal()"
           >
-            配置 AI 模型
+            配置 AI 整理模型
           </button>
         </div>
       </div>
@@ -834,7 +922,7 @@ defineExpose({ startGenerate, currentNote });
               type="button"
               @click="deleteNoteConfirm = currentNote"
             >
-              删除此笔记
+              删除此版本
             </button>
           </template>
         </div>
@@ -869,7 +957,7 @@ defineExpose({ startGenerate, currentNote });
           v-model="extraPrompt"
           class="input ai-regen-input"
           type="text"
-          placeholder="输入配图描述（调用 Magpie / 文生图模型生成概念图插入笔记）"
+          :placeholder="`输入配图描述（调用${imageGenProtocolLabel || 'AI 配图'}生成概念图插入笔记）`"
           @keydown.enter.prevent="insertExtraAiImage"
         />
         <button
@@ -889,6 +977,19 @@ defineExpose({ startGenerate, currentNote });
         >
           配置 AI 配图
         </button>
+        <div v-if="insertErrorSummary" class="banner banner-danger ai-banner ai-insert-error" role="alert">
+          <span class="banner-message">
+            <AppIcon name="triangle-alert" :size="16" />
+            {{ insertErrorSummary.title }}
+          </span>
+          <details v-if="insertErrorSummary.detail" class="error-details">
+            <summary>查看详情</summary>
+            <span>{{ insertErrorSummary.detail }}</span>
+          </details>
+          <button class="btn btn-ghost btn-small" type="button" @click="insertError = null">
+            关闭
+          </button>
+        </div>
       </div>
 
       <!-- Optional Regenerate Shelf (hidden unless clicked) -->
@@ -1069,7 +1170,7 @@ defineExpose({ startGenerate, currentNote });
         ></article>
 
         <footer class="ai-disclaimer">
-          <span>AI 基于录音转写整理，点击正文中的时间戳可直跳原文核对。</span>
+          <span>AI 基于原文整理，点击正文中的时间戳可直跳原文核对。</span>
           <button
             class="btn-link-inline"
             type="button"
@@ -1093,9 +1194,9 @@ defineExpose({ startGenerate, currentNote });
 
     <ConfirmDialog
       v-if="deleteNoteConfirm"
-      title="删除 AI 笔记"
-      :message="`确定删除 AI 笔记「${deleteNoteConfirm.title}」？原录音文字不会受影响。`"
-      confirm-label="删除笔记"
+      title="删除此版本"
+      :message="deleteNoteMessage"
+      confirm-label="删除此版本"
       danger
       @confirm="confirmDeleteNote"
       @cancel="deleteNoteConfirm = null"

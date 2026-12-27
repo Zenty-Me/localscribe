@@ -1,14 +1,21 @@
 <script setup lang="ts">
-import { nextTick, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import { useSessionStore } from "@/stores/session";
 import { registerOverlayEscape } from "@/services/overlayEscape";
 import { trapFocus } from "@/services/focusTrap";
-import { useAppStore } from "@/stores/app";
-import { toAppError } from "@/services/errors";
+import { summarizeError, toAppError } from "@/services/errors";
+import type { ExportFormat } from "@/types/protocol";
 
 const session = useSessionStore();
-const app = useAppStore();
 const busy = ref(false);
+const activeTarget = computed(() => session.pendingOverwrite ?? session.exportFailure);
+const FAILURE_MESSAGE = "未能写入文件。请关闭占用文件的程序，或换个位置保存";
+const FORMAT_LABELS: Record<ExportFormat, string> = {
+  markdown: "Markdown (.md)",
+  txt: "纯文本 (.txt)",
+  srt: "字幕 (.srt)",
+  json: "JSON (.json)",
+};
 const dialogEl = ref<HTMLElement | null>(null);
 const cancelButtonEl = ref<HTMLButtonElement | null>(null);
 let previouslyFocused: HTMLElement | null = null;
@@ -20,7 +27,7 @@ function requestCancel(): void {
 }
 
 watch(
-  () => Boolean(session.pendingOverwrite),
+  () => Boolean(activeTarget.value),
   (open) => {
     if (open) {
       previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -49,16 +56,33 @@ onUnmounted(() => {
 });
 
 async function confirm(): Promise<void> {
-  if (busy.value) return;
+  if (busy.value || !session.pendingOverwrite) return;
   busy.value = true;
   try {
     await session.confirmOverwrite();
-  } catch (e) {
-    app.pushToast(`覆盖导出失败：${toAppError(e).message}`, "error");
+  } catch {
+    // Failure state stays in the dialog with a retry that picks a new target.
   } finally {
     busy.value = false;
   }
 }
+
+async function retryLocation(): Promise<void> {
+  if (busy.value) return;
+  busy.value = true;
+  try {
+    await session.retryChooseExportLocation();
+  } catch {
+    // Store keeps latest failure details.
+  } finally {
+    busy.value = false;
+  }
+}
+
+const failureDetail = computed(() => {
+  const err = session.lastError;
+  return err ? summarizeError(toAppError(err)).detail : "";
+});
 
 function onTab(event: KeyboardEvent): void {
   trapFocus(event, dialogEl.value);
@@ -67,7 +91,7 @@ function onTab(event: KeyboardEvent): void {
 
 <template>
   <div
-    v-if="session.pendingOverwrite"
+    v-if="activeTarget"
     class="modal-backdrop"
     role="presentation"
     @click.self="requestCancel"
@@ -77,32 +101,63 @@ function onTab(event: KeyboardEvent): void {
       class="modal dialog"
       role="alertdialog"
       aria-modal="true"
-      aria-label="确认覆盖导出文件"
+      :aria-label="session.exportFailure ? '写入文件失败' : '确认覆盖导出文件'"
       @keydown.tab="onTab"
     >
-      <h3 class="modal-title">文件已存在，是否确认覆盖？</h3>
-      <p class="modal-message">
-        目标文件
-        <code class="code-inline">{{ session.pendingOverwrite.grant.display_name }}</code>
-        已存在。确认后将原子替换该文件，旧内容无法恢复。
-      </p>
-      <p v-if="session.pendingOverwrite.expectedLastSeq" class="modal-hint num">
-        导出基准序号：{{ session.pendingOverwrite.expectedLastSeq }}
-      </p>
-      <div class="modal-actions">
-        <button
-          ref="cancelButtonEl"
-          class="btn btn-ghost"
-          type="button"
-          :disabled="busy"
-          @click="requestCancel"
-        >
-          取消
-        </button>
-        <button class="btn btn-primary" type="button" :disabled="busy" @click="confirm">
-          {{ busy ? "正在覆盖…" : "确认覆盖" }}
-        </button>
-      </div>
+      <template v-if="session.pendingOverwrite">
+        <h3 class="modal-title">「{{ session.pendingOverwrite.fileName }}」已存在，覆盖后无法恢复原文件。</h3>
+        <p class="modal-message">
+          目标位置：
+          <code class="code-inline">{{ session.pendingOverwrite.grant.display_name }}</code>
+        </p>
+        <details class="error-details">
+          <summary>查看详情</summary>
+          <p>导出格式：{{ FORMAT_LABELS[session.pendingOverwrite.format] }}</p>
+          <p v-if="session.pendingOverwrite.expectedLastSeq" class="num">
+            导出基准序号：{{ session.pendingOverwrite.expectedLastSeq }}
+          </p>
+        </details>
+        <div class="modal-actions">
+          <button
+            ref="cancelButtonEl"
+            class="btn btn-ghost"
+            type="button"
+            :disabled="busy"
+            @click="requestCancel"
+          >
+            取消
+          </button>
+          <button class="btn btn-primary" type="button" :disabled="busy" @click="confirm">
+            {{ busy ? "正在写入…" : "覆盖文件" }}
+          </button>
+        </div>
+      </template>
+      <template v-else-if="session.exportFailure">
+        <h3 class="modal-title">未能写入文件</h3>
+        <p class="modal-message">
+          未能写入「{{ session.exportFailure.fileName }}」。请关闭占用文件的程序，或换个位置保存
+        </p>
+        <p class="modal-hint">导出格式：{{ FORMAT_LABELS[session.exportFailure.format] }}</p>
+        <p v-if="failureDetail" class="modal-hint">{{ FAILURE_MESSAGE }}</p>
+        <details class="error-details">
+          <summary>查看详情</summary>
+          <p>{{ failureDetail }}</p>
+        </details>
+        <div class="modal-actions">
+          <button
+            ref="cancelButtonEl"
+            class="btn btn-ghost"
+            type="button"
+            :disabled="busy"
+            @click="requestCancel"
+          >
+            关闭
+          </button>
+          <button class="btn btn-primary" type="button" :disabled="busy" @click="retryLocation">
+            {{ busy ? "正在处理…" : "重新选择位置" }}
+          </button>
+        </div>
+      </template>
     </div>
   </div>
 </template>

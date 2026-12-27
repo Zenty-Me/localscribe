@@ -234,24 +234,25 @@ describe("live view unsaved captions warning bar", () => {
     const bar = wrapper.find(".unsaved-bar");
     expect(bar.exists()).toBe(true);
     expect(bar.text()).toContain("已保存 1 段，另有 2 段未入库");
-    expect(bar.text()).toContain("保存错误：磁盘只读 [storage_io_failed]");
+    expect(bar.text()).toContain("磁盘写入失败，请检查可用空间与目录权限");
+    expect(bar.text()).toContain("磁盘只读 [storage_io_failed]");
     const labels = bar.findAll("button").map((b) => b.text());
     expect(labels).toEqual(
-      expect.arrayContaining(["重试保存到数据库", "另存未保存文字", "放弃未保存内容"]),
+      expect.arrayContaining(["重试保存", "另存未保存文字", "放弃这 2 段文字"]),
     );
 
-    const retryButton = bar.findAll("button").find((b) => b.text().includes("重试保存到数据库"));
+    const retryButton = bar.findAll("button").find((b) => b.text().includes("重试保存"));
     await retryButton!.trigger("click");
     await flushPromises();
     expect(transport.retrySaveCalls).toBe(1);
     expect(wrapper.find(".unsaved-bar").exists()).toBe(true);
     expect(wrapper.find(".unsaved-bar").text()).toContain("已保存 1 段，另有 2 段未入库");
-    expect(wrapper.find(".unsaved-bar").text()).not.toContain("保存错误");
+    expect(wrapper.find(".unsaved-bar").text()).not.toContain("磁盘只读 [storage_io_failed]");
 
     const discardButton = wrapper
       .find(".unsaved-bar")
       .findAll("button")
-      .find((b) => b.text().includes("放弃未保存内容"));
+      .find((b) => b.text().includes("放弃这 2 段文字"));
     await discardButton!.trigger("click");
     await flushPromises();
     expect(transport.discardUnsavedCalls).toBe(0);

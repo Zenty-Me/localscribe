@@ -113,7 +113,7 @@ describe("HistoryView polish regressions", () => {
       path: "C:\\exports\\note.md",
     };
     await flushPromises();
-    expect(wrapper.find(".modal-title").text()).toContain("文件已存在");
+    expect(wrapper.find(".modal-title").text()).toContain("已存在，覆盖后无法恢复");
     expect(wrapper.find(".modal").text()).toContain("C:\\exports\\note.md");
     ai.cancelNoteOverwrite();
     await flushPromises();
@@ -124,7 +124,7 @@ describe("HistoryView polish regressions", () => {
       path: "C:\\exports\\note.md",
     };
     await flushPromises();
-    expect(wrapper.find(".modal-title").text()).toContain("文件已存在");
+    expect(wrapper.find(".modal-title").text()).toContain("已存在，覆盖后无法恢复");
     expect(wrapper.find(".modal").text()).toContain("C:\\exports\\note.md");
   });
 });

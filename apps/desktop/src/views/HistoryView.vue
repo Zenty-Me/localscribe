@@ -5,11 +5,12 @@ import { useAppStore } from "@/stores/app";
 import { useHistoryStore } from "@/stores/history";
 import { useSessionStore } from "@/stores/session";
 import { useAiStore } from "@/stores/ai";
-import { toAppError } from "@/services/errors";
+import { summarizeError, toAppError } from "@/services/errors";
 import {
   formatDateTime,
   formatDurationShort,
   formatTimestamp,
+  recordDisplayTitle,
 } from "@/services/format";
 import type { ExportFormat, SegmentRow, SessionRow } from "@/types/protocol";
 import AiNotePanel from "@/components/AiNotePanel.vue";
@@ -50,6 +51,11 @@ const showMoreMenu = ref(false);
 const batchMode = ref(false);
 const selectedBatchIds = ref<string[]>([]);
 const batchDeleteConfirm = ref<{ ids: string[]; label: string } | null>(null);
+const emptyCleanupConfirm = ref<{
+  items: Array<{ id: string; title: string; lastSeq: string }>;
+  label: string;
+  signature: string;
+} | null>(null);
 
 const renamingTitle = ref(false);
 const titleDraft = ref("");
@@ -82,6 +88,20 @@ const emptySessions = computed(() =>
   history.sessions.filter((s) => s.segment_count === 0 && !isSessionActive(s)),
 );
 
+const emptySignature = computed(() =>
+  emptySessions.value.map((s) => `${s.id}:${s.last_seq}:${s.title}`).join("|"),
+);
+
+const actionErrorSummary = computed(() =>
+  history.actionError ? summarizeError(history.actionError) : null,
+);
+const listErrorSummary = computed(() =>
+  history.listError ? summarizeError(history.listError) : null,
+);
+const detailErrorSummary = computed(() =>
+  history.detailError ? summarizeError(history.detailError) : null,
+);
+
 const selectableBatchIds = computed(() =>
   history.sessions.filter((s) => !isSessionActive(s)).map((s) => s.id),
 );
@@ -112,6 +132,15 @@ watch(
         batchDeleteConfirm.value = null;
         app.pushToast("历史记录列表已更新，请重新核对批量删除范围", "info");
       }
+    }
+    const emptyConfirm = emptyCleanupConfirm.value;
+    if (
+      emptyConfirm &&
+      !deleteBusy.value &&
+      emptyConfirm.signature !== emptySignature.value
+    ) {
+      emptyCleanupConfirm.value = null;
+      app.pushToast("记录内容已更新，请重新核对", "info");
     }
   },
   { deep: true },
@@ -341,12 +370,43 @@ function askBatchDeleteSelected(): void {
 
 function askCleanupEmpty(): void {
   closeAllMenus();
-  const ids = emptySessions.value.map((s) => s.id);
-  if (ids.length === 0) return;
-  batchDeleteConfirm.value = {
-    ids,
-    label: `确定清理全部 ${ids.length} 条无文字内容的空记录？此操作不可恢复。`,
+  const items = emptySessions.value.map((s) => ({
+    id: s.id,
+    title: s.title,
+    lastSeq: s.last_seq,
+  }));
+  if (items.length === 0) return;
+  emptyCleanupConfirm.value = {
+    items,
+    label: `删除当前列表中已加载的 ${items.length} 条空记录及其笔记？删除后无法恢复`,
+    signature: emptySignature.value,
   };
+}
+
+function cancelEmptyCleanup(): void {
+  if (!deleteBusy.value) emptyCleanupConfirm.value = null;
+}
+
+async function confirmEmptyCleanup(): Promise<void> {
+  const target = emptyCleanupConfirm.value;
+  if (!target) return;
+  if (target.signature !== emptySignature.value) {
+    emptyCleanupConfirm.value = null;
+    app.pushToast("记录内容已更新，请重新核对", "info");
+    return;
+  }
+  deleteBusy.value = true;
+  try {
+    await history.deleteSessionsBatch(
+      target.items.map((item) => ({ id: item.id, expectedLastSeq: item.lastSeq })),
+    );
+    emptyCleanupConfirm.value = null;
+    autoSelectIfNeeded();
+  } catch {
+    app.pushToast("删除空记录失败", "error");
+  } finally {
+    deleteBusy.value = false;
+  }
 }
 
 function cancelBatchDelete(): void {
@@ -389,7 +449,8 @@ async function startRename(): Promise<void> {
   closeAllMenus();
   const current = history.snapshotSession;
   if (!current) return;
-  titleDraft.value = current.title === "未命名会话" ? "" : current.title;
+  titleDraft.value =
+    current.title === "未命名会话" || current.title === "未命名录音" ? "" : current.title;
   titleError.value = null;
   renamingTitle.value = true;
   await nextTick();
@@ -501,7 +562,8 @@ async function exportFormat(format: ExportFormat): Promise<void> {
       expectedLastSeq: history.detailLastSeq.toString(),
     });
   } catch (e) {
-    app.pushToast(`导出失败：${toAppError(e).message}`, "error");
+    const summary = summarizeError(toAppError(e));
+    app.pushToast(`导出失败：${summary.title}`, "error");
   } finally {
     exportingFormat.value = null;
   }
@@ -573,6 +635,20 @@ async function syncTitleFromAi(title: string): Promise<void> {
   } catch (e) {
     app.pushToast(`更新标题失败：${toAppError(e).message}`, "error");
   }
+}
+
+async function refreshAfterOrganize(): Promise<void> {
+  await refreshList();
+  const id = history.selectedSessionId;
+  const listed = history.sessions.find((s) => s.id === id);
+  if (id && listed && history.snapshotSession?.title !== listed.title) {
+    await history.selectSession(id);
+  }
+}
+
+function exportFileName(path: string): string {
+  const parts = path.split(/[\\/]/);
+  return parts[parts.length - 1] || path;
 }
 
 function retryDetail(): void {
@@ -697,7 +773,7 @@ async function confirmDelete(): Promise<void> {
 <template>
   <section class="notes-shell">
     <!-- Left Column: Clean Recording List -->
-    <aside class="notes-list-pane" aria-label="录音记录列表">
+    <aside class="notes-list-pane" aria-label="记录列表">
       <div class="notes-list-head">
         <div class="search-box">
           <input
@@ -786,8 +862,12 @@ async function confirmDelete(): Promise<void> {
       </div>
 
       <div class="notes-list-scroll">
-        <div v-if="history.listError" class="banner banner-danger" role="alert">
-          <span>{{ history.listError.message }}</span>
+        <div v-if="listErrorSummary" class="banner banner-danger" role="alert">
+          <span>{{ listErrorSummary.title }}</span>
+          <details v-if="listErrorSummary.detail" class="error-details">
+            <summary>查看详情</summary>
+            <span>{{ listErrorSummary.detail }}</span>
+          </details>
           <button class="btn btn-ghost btn-small" type="button" @click="refreshList">重试</button>
         </div>
 
@@ -806,7 +886,7 @@ async function confirmDelete(): Promise<void> {
             未找到匹配「{{ searchInput.trim() }}」的记录。
           </template>
           <template v-else>
-            还没有录音记录。去「录音转写」录一段试试。
+            还没有记录。去「实时转写」录一段试试。
           </template>
         </div>
 
@@ -831,11 +911,11 @@ async function confirmDelete(): Promise<void> {
                   class="session-checkbox"
                   :checked="effectiveSelectedBatchIds.includes(entry.id)"
                   :disabled="isSessionActive(entry)"
-                  :aria-label="`选择 ${entry.title || '未命名录音'}`"
+                  :aria-label="`选择 ${recordDisplayTitle(entry.title)}`"
                   @click.stop
                   @change="toggleBatchItem(entry.id)"
                 />
-                <span class="session-card-title">{{ entry.title || "未命名录音" }}</span>
+                <span class="session-card-title">{{ recordDisplayTitle(entry.title) }}</span>
               </div>
               <p class="session-card-preview" :class="{ muted: !entry.preview_text }">
                 {{ entry.preview_text || "无文字内容" }}
@@ -869,8 +949,8 @@ async function confirmDelete(): Promise<void> {
     <!-- Right Column: Pure Reading & Organizing Canvas -->
     <section class="notes-detail-pane" aria-label="记录详情与 AI 笔记">
       <div v-if="!history.selectedSessionId" class="notes-empty-stage">
-        <h2 class="empty-title">选择一条录音记录</h2>
-        <p class="empty-text">查看原文或一键用 AI 整理成结构化 Markdown 笔记。</p>
+        <h2 class="empty-title">选择一条记录</h2>
+        <p class="empty-text">查看原文或一键生成 AI 笔记。</p>
       </div>
 
       <div v-else-if="history.loadingDetail" class="notes-empty-stage">
@@ -882,7 +962,11 @@ async function confirmDelete(): Promise<void> {
         class="notes-empty-stage"
       >
         <h2 class="empty-title">加载失败</h2>
-        <p class="empty-text">{{ history.detailError.message }}</p>
+        <p class="empty-text">{{ detailErrorSummary?.title }}</p>
+        <details v-if="detailErrorSummary?.detail" class="error-details">
+          <summary>查看详情</summary>
+          <span>{{ detailErrorSummary.detail }}</span>
+        </details>
         <button class="btn btn-primary" type="button" @click="retryDetail">重试</button>
       </div>
 
@@ -922,10 +1006,10 @@ async function confirmDelete(): Promise<void> {
             <template v-else>
               <h1
                 class="detail-topbar-h1"
-                :title="`${history.snapshotSession.title || '未命名录音'} · 双击重命名`"
+                :title="`${recordDisplayTitle(history.snapshotSession.title)} · 双击重命名`"
                 @dblclick="startRename"
               >
-                {{ history.snapshotSession.title || "未命名录音" }}
+                {{ recordDisplayTitle(history.snapshotSession.title) }}
               </h1>
               <span class="detail-topbar-sub num">
                 <template v-if="history.snapshotSession.source_platform === 'youtube'">
@@ -986,7 +1070,7 @@ async function confirmDelete(): Promise<void> {
               :disabled="history.segments.length === 0 || (ai.generating && !isGeneratingSelected)"
               @click="handleTopPrimaryAction"
             >
-              {{ isGeneratingSelected ? "查看整理进度" : ai.generating ? "另一份笔记正在整理中" : "AI 整理" }}
+              {{ isGeneratingSelected ? "查看整理进度" : ai.generating ? "另一份笔记正在整理中" : "生成 AI 笔记" }}
             </button>
 
             <div class="menu-anchor" @click.stop>
@@ -1086,8 +1170,12 @@ async function confirmDelete(): Promise<void> {
           </div>
         </header>
 
-        <div v-if="history.actionError" class="banner banner-danger notes-inline-banner" role="alert">
-          <span>{{ history.actionError.message }}</span>
+        <div v-if="actionErrorSummary" class="banner banner-danger notes-inline-banner" role="alert">
+          <span>{{ actionErrorSummary.title }}</span>
+          <details v-if="actionErrorSummary.detail" class="error-details">
+            <summary>查看详情</summary>
+            <span>{{ actionErrorSummary.detail }}</span>
+          </details>
           <button class="btn btn-ghost btn-small" type="button" @click="history.clearActionError()">
             关闭
           </button>
@@ -1102,7 +1190,7 @@ async function confirmDelete(): Promise<void> {
           <section
             v-show="detailMode === 'transcript' || detailMode === 'split'"
             class="transcript-pane"
-            aria-label="录音原文"
+            aria-label="原文"
           >
             <div class="transcript-pane-bar">
               <input
@@ -1212,12 +1300,13 @@ async function confirmDelete(): Promise<void> {
           >
             <AiNotePanel
               :session-id="history.snapshotSession.id"
-              :session-title="history.snapshotSession.title || '未命名录音'"
+              :session-title="recordDisplayTitle(history.snapshotSession.title)"
               :segment-count="history.snapshotSession.segment_count"
               :has-video-source="Boolean(history.snapshotSession.source_url)"
               :auto-start-trigger="autoStartCounter"
               @jump-timestamp="jumpToTimestamp"
               @sync-title="syncTitleFromAi"
+              @refresh-sessions="refreshAfterOrganize"
             />
           </div>
         </div>
@@ -1227,13 +1316,24 @@ async function confirmDelete(): Promise<void> {
     <ConfirmOverwriteDialog />
     <ConfirmDialog
       v-if="ai.pendingNoteOverwrite"
-      title="文件已存在"
-      :message="`文件 ${ai.pendingNoteOverwrite.path} 已存在，是否覆盖？`"
-      confirm-label="覆盖导出"
+      :title="`「${exportFileName(ai.pendingNoteOverwrite.path)}」已存在，覆盖后无法恢复原文件。`"
+      :message="`目标位置：${ai.pendingNoteOverwrite.path}`"
+      confirm-label="覆盖文件"
+      cancel-label="取消"
       danger
       :busy="ai.exportingNote"
       @confirm="ai.confirmNoteOverwrite()"
       @cancel="ai.cancelNoteOverwrite()"
+    />
+    <ConfirmDialog
+      v-if="ai.noteExportFailure"
+      title="未能写入文件"
+      :message="`未能写入「${exportFileName(ai.noteExportFailure.path)}」。请关闭占用文件的程序，或换个位置保存`"
+      confirm-label="重新选择位置"
+      cancel-label="关闭"
+      :busy="ai.exportingNote"
+      @confirm="ai.retryChooseNoteExportLocation()"
+      @cancel="ai.dismissNoteExportFailure()"
     />
     <EditConflictDialog
       :draft="history.editDraft"
@@ -1245,8 +1345,8 @@ async function confirmDelete(): Promise<void> {
     <ConfirmDialog
       v-if="deleteTarget"
       title="删除记录"
-      :message="`确定删除「${deleteTarget.title || '未命名录音'}」及其全部文字与 AI 笔记？此操作不可恢复。`"
-      confirm-label="删除"
+      :message="`确定删除「${recordDisplayTitle(deleteTarget.title)}」及其全部文字与 AI 笔记？此操作不可恢复。`"
+      confirm-label="删除记录"
       danger
       :busy="deleteBusy"
       @confirm="confirmDelete"
@@ -1261,6 +1361,16 @@ async function confirmDelete(): Promise<void> {
       :busy="deleteBusy"
       @confirm="confirmBatchDelete"
       @cancel="cancelBatchDelete"
+    />
+    <ConfirmDialog
+      v-if="emptyCleanupConfirm"
+      title="清理空记录"
+      :message="emptyCleanupConfirm.label"
+      confirm-label="删除空记录"
+      danger
+      :busy="deleteBusy"
+      @confirm="confirmEmptyCleanup"
+      @cancel="cancelEmptyCleanup"
     />
     <template v-if="revisionSegment">
       <RevisionDrawer

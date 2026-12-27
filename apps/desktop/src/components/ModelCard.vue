@@ -2,7 +2,7 @@
 import { computed, ref } from "vue";
 import { isBusyModelPhase, useModelsStore } from "@/stores/models";
 import { useAppStore } from "@/stores/app";
-import { toAppError } from "@/services/errors";
+import { makeAppError, summarizeError, toAppError } from "@/services/errors";
 import {
   formatBytes,
   formatProgressPercent,
@@ -41,6 +41,8 @@ const customUrlValid = computed(() => /^https:\/\/[^\s/]+/i.test(customUrl.value
 const sourceValid = computed(() => onlineSource.value !== "custom_https" || customUrlValid.value);
 
 const picking = ref<"folder" | "archive" | null>(null);
+const downloadFailure = ref<string | null>(null);
+const downloadFailureDetail = ref<string | null>(null);
 const busy = computed(() => models.installing || models.submitting || picking.value !== null);
 const canDownload = computed(() => !busy.value && sourceValid.value && selectedVariant.value !== null);
 
@@ -66,6 +68,12 @@ const jobPercent = computed(() => {
   return formatProgressPercent(current.bytes, current.total);
 });
 
+const modelJobSummary = computed(() =>
+  modelJob.value?.error
+    ? summarizeError(makeAppError("internal", "models", modelJob.value.error))
+    : null,
+);
+
 const activatingPrecision = computed<Precision | null>(() => {
   const key = models.activatingKey;
   if (!key) return null;
@@ -77,6 +85,8 @@ const activatingPrecision = computed<Precision | null>(() => {
 
 async function startDownload(): Promise<void> {
   if (!canDownload.value) return;
+  downloadFailure.value = null;
+  downloadFailureDetail.value = null;
   const source: InstallModelSourceInput =
     onlineSource.value === "custom_https"
       ? { kind: "custom_https", base_url: customUrl.value.trim() }
@@ -88,7 +98,11 @@ async function startDownload(): Promise<void> {
       source,
     });
   } catch (e) {
-    app.pushToast(`模型下载失败：${toAppError(e).message}`, "error");
+    const summary = summarizeError(toAppError(e));
+    downloadFailure.value =
+      summary.kind === "network" ? "下载超时，请重试或切换下载来源" : summary.title;
+    downloadFailureDetail.value = summary.detail;
+    app.pushToast(`模型下载失败：${downloadFailure.value}`, "error");
   }
 }
 
@@ -104,7 +118,8 @@ async function importOffline(kind: "folder" | "archive"): Promise<void> {
       source: { kind: "grant", grant_id: grant.grant_id },
     });
   } catch (e) {
-    app.pushToast(`离线导入失败：${toAppError(e).message}`, "error");
+    const summary = summarizeError(toAppError(e));
+    app.pushToast(`离线导入失败：${summary.title}`, "error");
   } finally {
     picking.value = null;
   }
@@ -115,7 +130,7 @@ async function activate(variant: ModelPrecisionInfo): Promise<void> {
   try {
     await models.activate(props.model.id, props.model.version, variant.precision);
   } catch (e) {
-    app.pushToast(`切换模型失败：${toAppError(e).message}`, "error");
+    app.pushToast(`切换模型失败：${summarizeError(toAppError(e)).title}`, "error");
   }
 }
 
@@ -125,7 +140,7 @@ async function cancelModelJob(): Promise<void> {
   try {
     await models.cancel(current.job_id);
   } catch (e) {
-    app.pushToast(`取消模型任务失败：${toAppError(e).message}`, "error");
+    app.pushToast(`取消模型任务失败：${summarizeError(toAppError(e)).title}`, "error");
   }
 }
 
@@ -210,13 +225,36 @@ function variantNote(variant: ModelPrecisionInfo): string {
             }}）
           </span>
         </div>
-        <p
+        <div
           v-if="modelJob.phase === 'failed' && modelJob.error"
           class="banner banner-danger"
           role="alert"
         >
-          任务失败：{{ modelJob.error }}
-        </p>
+          <span>
+            任务失败：{{
+              modelJobSummary?.kind === "network"
+                ? "下载超时，请重试或切换下载来源"
+                : (modelJobSummary?.title ?? modelJob.error)
+            }}
+          </span>
+          <details v-if="modelJobSummary?.detail" class="error-details">
+            <summary>查看详情</summary>
+            <span>{{ modelJobSummary.detail }}</span>
+          </details>
+          <div class="offline-actions">
+            <button class="btn btn-ghost btn-small" type="button" :disabled="busy" @click="startDownload">
+              重试下载
+            </button>
+            <button
+              class="btn btn-ghost btn-small"
+              type="button"
+              :disabled="busy"
+              @click="importOffline('folder')"
+            >
+              从本机导入
+            </button>
+          </div>
+        </div>
         <p v-else-if="modelJob.phase === 'completed'" class="field-hint">
           模型已安装并激活，可前往「实时转写」开始使用。
         </p>
@@ -227,7 +265,7 @@ function variantNote(variant: ModelPrecisionInfo): string {
     </section>
 
     <section class="model-section">
-      <h3 class="section-title">已安装变体</h3>
+      <h3 class="section-title">可用版本</h3>
       <div class="variant-grid">
         <div
           v-for="variant in props.model.variants"
@@ -254,7 +292,7 @@ function variantNote(variant: ModelPrecisionInfo): string {
             {{
               activatingPrecision === variant.precision
                 ? "正在切换…"
-                : `设为激活 ${precisionLabel(variant.precision)}`
+                : `切换到 ${precisionLabel(variant.precision)}`
             }}
           </button>
         </div>
@@ -332,6 +370,26 @@ function variantNote(variant: ModelPrecisionInfo): string {
         <p class="field-hint">
           只有点击确认按钮后才会发起网络请求；下载、校验与激活进度可在本页实时查看并随时取消。
         </p>
+      </div>
+      <div v-if="downloadFailure" class="banner banner-danger" role="alert">
+        <span>{{ downloadFailure }}</span>
+        <details v-if="downloadFailureDetail" class="error-details">
+          <summary>查看详情</summary>
+          <span>{{ downloadFailureDetail }}</span>
+        </details>
+        <div class="offline-actions">
+          <button class="btn btn-ghost btn-small" type="button" @click="startDownload">
+            重试下载
+          </button>
+          <button
+            class="btn btn-ghost btn-small"
+            type="button"
+            :disabled="busy"
+            @click="importOffline('folder')"
+          >
+            从本机导入
+          </button>
+        </div>
       </div>
     </section>
 

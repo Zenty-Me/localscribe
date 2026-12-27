@@ -4,10 +4,14 @@ import { useAppStore } from "@/stores/app";
 import { useModelsStore } from "@/stores/models";
 import { formatBytes } from "@/services/format";
 import ModelCard from "@/components/ModelCard.vue";
+import { summarizeError } from "@/services/errors";
 
 const app = useAppStore();
 const models = useModelsStore();
 const refreshing = ref(false);
+const errorSummary = computed(() =>
+  models.error ? summarizeError(models.error) : null,
+);
 
 const int8Size = computed(() => {
   for (const model of models.models) {
@@ -74,7 +78,13 @@ onMounted(() => {
     </div>
 
     <div v-if="models.error" class="banner banner-danger" role="alert">
-      <span>{{ models.error.message }} [{{ models.error.code }}]</span>
+      <div>
+        <span>{{ errorSummary?.title ?? models.error.message }}</span>
+        <details v-if="errorSummary?.detail" class="error-details">
+          <summary>查看详情</summary>
+          <span>{{ errorSummary.detail }}</span>
+        </details>
+      </div>
       <button class="btn btn-ghost btn-small" type="button" @click="models.clearError()">
         关闭
       </button>

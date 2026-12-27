@@ -13,6 +13,14 @@ function pad2(value: number): string {
   return value.toString().padStart(2, "0");
 }
 
+export function recordDisplayTitle(title: string | null | undefined): string {
+  const trimmed = (title ?? "").trim();
+  if (!trimmed || trimmed === "未命名会话" || trimmed === "未命名录音") {
+    return "未命名记录";
+  }
+  return trimmed;
+}
+
 export function formatTimestamp(ms: number): string {
   const safe = Math.max(0, ms);
   const minutes = Math.floor(safe / 60000);
@@ -234,9 +242,9 @@ export function timelineMarkerLabel(kind: TimelineEventKind): string | null {
     case "hard_split":
       return "强制切分";
     case "session_interrupted":
-      return "会话中断";
+      return "记录中断";
     case "session_error":
-      return "会话出错";
+      return "记录出错";
     default:
       return null;
   }

@@ -1,13 +1,17 @@
 <script setup lang="ts">
-import { onMounted } from "vue";
+import { computed, onMounted } from "vue";
 import { useAppStore } from "@/stores/app";
 import type { SettingsTab } from "@/stores/app";
 import { useAiStore } from "@/stores/ai";
 import ModelsView from "@/views/ModelsView.vue";
 import DiagnosticsView from "@/views/DiagnosticsView.vue";
+import { summarizeError } from "@/services/errors";
 
 const app = useAppStore();
 const ai = useAiStore();
+const configErrorSummary = computed(() =>
+  ai.configError ? summarizeError(ai.configError) : null,
+);
 
 const TABS: ReadonlyArray<{ id: SettingsTab; label: string }> = [
   { id: "ai", label: "AI 整理模型" },
@@ -73,9 +77,13 @@ onMounted(() => {
         </div>
         <div v-else-if="!ai.configLoaded && ai.configError" class="settings-config-error">
           <div class="banner banner-danger" role="alert">
-            <span>
-              读取 AI 模型配置失败：{{ ai.configError.message }} [{{ ai.configError.code }}]
-            </span>
+            <div>
+              <span>无法读取 AI 模型配置</span>
+              <details v-if="configErrorSummary?.detail" class="error-details">
+                <summary>查看详情</summary>
+                <span>{{ configErrorSummary.detail }}</span>
+              </details>
+            </div>
           </div>
           <button
             class="btn btn-ghost btn-small"

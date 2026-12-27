@@ -1,7 +1,7 @@
 import { computed, ref } from "vue";
 import { defineStore } from "pinia";
 import { ipc } from "@/services/ipc";
-import { makeAppError, toAppError } from "@/services/errors";
+import { makeAppError, summarizeError, toAppError } from "@/services/errors";
 import { useAppStore } from "@/stores/app";
 import { createSegmentEditor, newOpId } from "@/stores/segmentEditor";
 import type {
@@ -56,6 +56,11 @@ export interface PendingOverwrite {
   sessionId: string | null;
   expectedLastSeq: string | null;
   title: string;
+  fileName: string;
+}
+
+function fileNameOf(path: string): string {
+  return path.split(/[\\/]/).pop() || path;
 }
 
 export type ExportOutcome =
@@ -125,6 +130,8 @@ export const useSessionStore = defineStore("session", () => {
   const discarding = ref(false);
   const exporting = ref(false);
   const pendingOverwrite = ref<PendingOverwrite | null>(null);
+  const exportFailure = ref<PendingOverwrite | null>(null);
+  const retrySaveNotice = ref<string | null>(null);
   const editingDraft = ref<LiveEditingDraft | null>(null);
   const editError = ref<string | null>(null);
 
@@ -172,6 +179,8 @@ export const useSessionStore = defineStore("session", () => {
     stoppedSummary.value = null;
     currentGeneration.value = null;
     pendingOverwrite.value = null;
+    exportFailure.value = null;
+    retrySaveNotice.value = null;
     stateVersion = 0;
     stateEventVersion = 0;
     editedSelectionSeq.value = 0n;
@@ -874,18 +883,46 @@ export const useSessionStore = defineStore("session", () => {
 
   async function retrySave(): Promise<void> {
     retryingSave.value = true;
+    retrySaveNotice.value = null;
+    const before = unsavedCount.value;
     try {
       await ipc().retrySave();
       saveError.value = null;
-      await refreshStatus();
-      useAppStore().pushToast("已重试保存未保存内容", "success");
+      const status = await refreshStatus();
+      if (!status) {
+        retrySaveNotice.value = "暂时无法确认保存结果";
+        return;
+      }
+      if (status.unsaved_count === 0) {
+        useAppStore().pushToast(`转写文字已保存，共 ${savedCount.value} 段`, "success");
+        return;
+      }
+      const added = Math.max(0, before - status.unsaved_count);
+      retrySaveNotice.value =
+        added > 0
+          ? `已补存 ${added} 段，仍有 ${status.unsaved_count} 段未保存`
+          : `仍有 ${status.unsaved_count} 段未保存`;
     } catch (e) {
       const err = toAppError(e);
       saveError.value = err;
-      useAppStore().pushToast(`重试保存失败：${err.message}`, "error");
+      useAppStore().pushToast(`重试保存失败：${summarizeError(err).title}`, "error");
     } finally {
       retryingSave.value = false;
     }
+  }
+
+  async function refreshSaveStatus(): Promise<void> {
+    const status = await refreshStatus();
+    if (!status) {
+      retrySaveNotice.value = "暂时无法确认保存结果";
+      return;
+    }
+    if (status.unsaved_count === 0) {
+      retrySaveNotice.value = null;
+      useAppStore().pushToast(`转写文字已保存，共 ${savedCount.value} 段`, "success");
+      return;
+    }
+    retrySaveNotice.value = `仍有 ${status.unsaved_count} 段未保存`;
   }
 
   async function discardUnsaved(): Promise<void> {
@@ -894,6 +931,7 @@ export const useSessionStore = defineStore("session", () => {
       await ipc().discardUnsaved();
       unsavedCount.value = 0;
       saveError.value = null;
+      retrySaveNotice.value = null;
       if (metrics.value) {
         metrics.value = { ...metrics.value, unsaved_segments: 0 };
       }
@@ -916,6 +954,7 @@ export const useSessionStore = defineStore("session", () => {
 
   async function exportUnsaved(): Promise<ExportOutcome> {
     exporting.value = true;
+    exportFailure.value = null;
     try {
       let grant: PathGrant | null = null;
       try {
@@ -942,6 +981,7 @@ export const useSessionStore = defineStore("session", () => {
             sessionId: null,
             expectedLastSeq: null,
             title: "未保存转写",
+            fileName: fileNameOf(grant.display_name),
           };
           return { status: "needs_overwrite", grant };
         }
@@ -962,6 +1002,7 @@ export const useSessionStore = defineStore("session", () => {
     options?: { title?: string | null; expectedLastSeq?: string | null },
   ): Promise<ExportOutcome> {
     exporting.value = true;
+    exportFailure.value = null;
     const title = safeFileTitle(
       options?.title ?? (sessionId.value === targetSessionId ? session.value?.title : null),
     );
@@ -998,6 +1039,7 @@ export const useSessionStore = defineStore("session", () => {
             sessionId: targetSessionId,
             expectedLastSeq,
             title,
+            fileName: fileNameOf(grant.display_name),
           };
           return { status: "needs_overwrite", grant };
         }
@@ -1017,6 +1059,7 @@ export const useSessionStore = defineStore("session", () => {
       throw makeAppError("invalid_state", "export", "没有待确认的导出目标");
     }
     exporting.value = true;
+    exportFailure.value = null;
     try {
       let receipt: ExportReceipt;
       if (pending.kind === "session") {
@@ -1043,6 +1086,10 @@ export const useSessionStore = defineStore("session", () => {
       return receipt;
     } catch (e) {
       const err = toAppError(e);
+      if (pendingOverwrite.value?.grant.grant_id === pending.grant.grant_id) {
+        pendingOverwrite.value = null;
+      }
+      exportFailure.value = pending;
       lastError.value = err;
       throw err;
     } finally {
@@ -1050,9 +1097,28 @@ export const useSessionStore = defineStore("session", () => {
     }
   }
 
+  async function retryChooseExportLocation(): Promise<void> {
+    const failed = exportFailure.value;
+    if (!failed || exporting.value) return;
+    exportFailure.value = null;
+    try {
+      if (failed.kind === "session" && failed.sessionId) {
+        await exportSession(failed.sessionId, failed.format, {
+          title: failed.title,
+          expectedLastSeq: failed.expectedLastSeq,
+        });
+      } else {
+        await exportUnsaved();
+      }
+    } catch {
+      // Store and dialog keep the latest failure details.
+    }
+  }
+
   function cancelOverwrite(): void {
     if (exporting.value) return;
     pendingOverwrite.value = null;
+    exportFailure.value = null;
   }
 
   async function editSegment(segment: SegmentRow, text: string): Promise<EditSegmentOutcome> {
@@ -1118,6 +1184,8 @@ export const useSessionStore = defineStore("session", () => {
     discarding,
     exporting,
     pendingOverwrite,
+    exportFailure,
+    retrySaveNotice,
     editingDraft,
     editError,
     isLive,
@@ -1129,6 +1197,8 @@ export const useSessionStore = defineStore("session", () => {
     hydrate,
     loadOlderHistory,
     refreshStatus,
+    refreshSaveStatus,
+    retryChooseExportLocation,
     startSession,
     pauseSession,
     resumeSession,

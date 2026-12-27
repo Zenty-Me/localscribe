@@ -179,7 +179,7 @@ export const useAppStore = defineStore("app", () => {
       initialized.value = true;
       await refreshDevices();
       if (payload.recovered_sessions.length > 0) {
-        pushToast(`已恢复 ${payload.recovered_sessions.length} 个未正常结束的会话`, "info");
+        pushToast(`已恢复 ${payload.recovered_sessions.length} 个未正常结束的记录`, "info");
       }
     } catch (e) {
       error.value = toAppError(e);

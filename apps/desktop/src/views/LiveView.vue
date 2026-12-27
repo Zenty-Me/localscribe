@@ -3,7 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { useAppStore } from "@/stores/app";
 import { useSessionStore } from "@/stores/session";
 import { useAiStore } from "@/stores/ai";
-import { toAppError } from "@/services/errors";
+import { summarizeError, toAppError } from "@/services/errors";
 import {
   formatElapsed,
   formatTimestamp,
@@ -190,8 +190,8 @@ const elapsedMs = computed(() => {
   return accumulatedMs.value;
 });
 const transcriptEmptyText = computed(() => {
-  if (session.isLive) return "正在聆听系统声音，等待第一句字幕…";
-  if (session.isPaused) return "录音已暂停";
+  if (session.isLive) return "正在实时转写，等待第一段文字…";
+  if (session.isPaused) return "实时转写已暂停";
   if (session.state === "loading") return "正在加载转写内容…";
   if (session.state === "pausing" || session.state === "stopping") return "正在保存当前内容…";
   return "暂无转写文字";
@@ -199,6 +199,17 @@ const transcriptEmptyText = computed(() => {
 const generatingThisSession = computed(
   () => ai.generating && ai.generatingSessionId === session.sessionId,
 );
+const lastErrorSummary = computed(() =>
+  session.lastError ? summarizeError(session.lastError) : null,
+);
+const saveErrorSummary = computed(() =>
+  session.saveError ? summarizeError(session.saveError) : null,
+);
+
+async function refreshSaveStatus(): Promise<void> {
+  if (session.syncing) return;
+  await session.refreshSaveStatus();
+}
 
 const streamItems = computed<StreamItem[]>(() => {
   const items: StreamItem[] = [];
@@ -750,7 +761,7 @@ function dismissConflict(): void {
         </div>
 
         <div class="field">
-          <label class="field-label" for="live-title">录音标题（可选）</label>
+          <label class="field-label" for="live-title">记录标题（可选）</label>
           <input
             id="live-title"
             v-model="sessionTitleInput"
@@ -758,7 +769,7 @@ function dismissConflict(): void {
             type="text"
             maxlength="120"
             :disabled="captureLocked"
-            placeholder="留空则按首句或 AI 整理自动命名"
+            placeholder="留空则按首句或生成 AI 笔记时自动命名"
           />
         </div>
 
@@ -792,12 +803,18 @@ function dismissConflict(): void {
     <!-- Contextual alerts only when needed -->
     <div v-if="showNoSignal" class="banner banner-warn" role="status">
       <span>
-        未检测到声音信号（监听中：<strong>{{ listeningDeviceName }}</strong>），请确认音视频正在播放。
+        无输入信号（监听中：<strong>{{ listeningDeviceName }}</strong>），请确认音视频正在播放。
       </span>
     </div>
 
     <div v-if="session.lastError" class="banner banner-danger" role="alert">
-      <span>{{ session.lastError.message }}</span>
+      <div>
+        <span>{{ lastErrorSummary?.title ?? session.lastError.message }}</span>
+        <details v-if="lastErrorSummary?.detail" class="error-details">
+          <summary>查看详情</summary>
+          <span>{{ lastErrorSummary.detail }}</span>
+        </details>
+      </div>
       <button class="btn btn-ghost btn-small" type="button" @click="session.clearLastError()">
         关闭
       </button>
@@ -809,8 +826,13 @@ function dismissConflict(): void {
           已保存 {{ session.savedCount }} 段，另有 {{ session.unsavedCount }} 段未入库
         </strong>
         <p v-if="session.saveError">
-          保存错误：{{ session.saveError.message }} [{{ session.saveError.code }}]
+          {{ saveErrorSummary?.title ?? session.saveError.message }}
+          <details v-if="saveErrorSummary?.detail" class="error-details">
+            <summary>查看详情</summary>
+            <span>{{ saveErrorSummary.detail }}</span>
+          </details>
         </p>
+        <p v-else-if="session.retrySaveNotice" class="field-hint">{{ session.retrySaveNotice }}</p>
       </div>
       <div class="unsaved-actions">
         <button
@@ -819,7 +841,16 @@ function dismissConflict(): void {
           :disabled="session.retryingSave"
           @click="session.retrySave()"
         >
-          {{ session.retryingSave ? "正在重试…" : "重试保存到数据库" }}
+          {{ session.retryingSave ? "正在重试…" : "重试保存" }}
+        </button>
+        <button
+          v-if="session.retrySaveNotice"
+          class="btn btn-ghost btn-small"
+          type="button"
+          :disabled="session.syncing"
+          @click="refreshSaveStatus"
+        >
+          {{ session.syncing ? "正在刷新…" : "刷新状态" }}
         </button>
         <button
           class="btn btn-ghost btn-small"
@@ -854,7 +885,7 @@ function dismissConflict(): void {
           :disabled="session.discarding"
           @click="confirmingDiscard = true"
         >
-          {{ session.discarding ? "正在放弃…" : "放弃未保存内容" }}
+          {{ session.discarding ? "正在放弃…" : `放弃这 ${session.unsavedCount} 段文字` }}
         </button>
       </div>
     </div>
@@ -872,12 +903,12 @@ function dismissConflict(): void {
       role="status"
     >
       <div>
-        <strong>录音已保存（共 {{ session.stoppedSummary.saved_count }} 段）</strong>
+        <strong>转写文字已保存，共 {{ session.stoppedSummary.saved_count }} 段</strong>
         <p>
           {{
             ai.generating
-              ? "当前有其他整理任务进行中。"
-              : "可立即用 AI 整理成结构化 Markdown 笔记。"
+              ? "另一份笔记正在整理中。"
+              : "可立即生成结构化 Markdown 笔记。"
           }}
         </p>
       </div>
@@ -895,7 +926,7 @@ function dismissConflict(): void {
         </button>
         <button v-else class="btn btn-primary" type="button" @click="organizeRecordedSession">
           <AppIcon name="sparkles" :size="16" />
-          AI 整理为笔记
+          生成 AI 笔记
         </button>
         <button class="btn btn-ghost btn-small" type="button" @click="viewRecordedSession">
           查看原文
@@ -907,7 +938,7 @@ function dismissConflict(): void {
     <section class="panel stream-panel stream-panel-hero">
       <header class="stream-toolbar">
         <div class="toolbar-left">
-          <h2 class="panel-title">实时文字</h2>
+          <h2 class="panel-title">实时转写</h2>
           <span v-if="session.savedCount > 0" class="field-hint num">
             {{ session.savedCount }} 段
           </span>

@@ -63,7 +63,7 @@ export const AI_PROVIDER_PRESETS: ReadonlyArray<AiProviderPreset> = [
     defaultModel: "deepseek-chat",
     modelExamples: ["deepseek-chat", "deepseek-reasoner"],
     needsKey: true,
-    hint: "性价比极高，中文结构化整理表现优秀",
+    hint: "DeepSeek 官方 API 地址与默认模型示例",
   },
   {
     key: "openai",
@@ -83,7 +83,7 @@ export const AI_PROVIDER_PRESETS: ReadonlyArray<AiProviderPreset> = [
     defaultModel: "claude-sonnet-4-5",
     modelExamples: ["claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-4-5"],
     needsKey: true,
-    hint: "Anthropic 原生 Messages API，长文总结与排版质量顶尖",
+    hint: "Anthropic 原生 Messages API 地址与模型示例",
   },
   {
     key: "gemini",
@@ -93,7 +93,7 @@ export const AI_PROVIDER_PRESETS: ReadonlyArray<AiProviderPreset> = [
     defaultModel: "gemini-2.5-flash",
     modelExamples: ["gemini-2.5-pro", "gemini-2.5-flash"],
     needsKey: true,
-    hint: "Google Gemini 原生 API，超大上下文窗口适合数小时录音",
+    hint: "Google Gemini 原生 API 接口地址与模型示例",
   },
   {
     key: "qwen",
@@ -103,7 +103,7 @@ export const AI_PROVIDER_PRESETS: ReadonlyArray<AiProviderPreset> = [
     defaultModel: "qwen-plus",
     modelExamples: ["qwen-max", "qwen-plus", "qwen-turbo", "qwen3-235b-a22b"],
     needsKey: true,
-    hint: "阿里云百炼 OpenAI 兼容模式，国内直连稳定高速",
+    hint: "阿里云百炼 OpenAI 兼容接口地址",
   },
   {
     key: "kimi",
@@ -113,7 +113,7 @@ export const AI_PROVIDER_PRESETS: ReadonlyArray<AiProviderPreset> = [
     defaultModel: "kimi-k2-0711-preview",
     modelExamples: ["kimi-k2-0711-preview", "moonshot-v1-128k"],
     needsKey: true,
-    hint: "Moonshot 长文本理解能力强，国内直连",
+    hint: "Moonshot OpenAI 兼容接口地址",
   },
   {
     key: "glm",
@@ -143,7 +143,7 @@ export const AI_PROVIDER_PRESETS: ReadonlyArray<AiProviderPreset> = [
     defaultModel: "Qwen/Qwen3-32B",
     modelExamples: ["Qwen/Qwen3-32B", "deepseek-ai/DeepSeek-V3"],
     needsKey: true,
-    hint: "聚合主流开源旗舰模型，国内高速直连",
+    hint: "硅基流动 OpenAI 兼容接口地址",
   },
   {
     key: "openrouter",
@@ -153,7 +153,7 @@ export const AI_PROVIDER_PRESETS: ReadonlyArray<AiProviderPreset> = [
     defaultModel: "anthropic/claude-sonnet-4",
     modelExamples: ["anthropic/claude-sonnet-4", "google/gemini-2.5-pro", "openai/gpt-4.1"],
     needsKey: true,
-    hint: "一个 Key 调用全球所有主流模型",
+    hint: "OpenRouter OpenAI 兼容接口地址",
   },
   {
     key: "ollama",
@@ -225,6 +225,7 @@ export const useAiStore = defineStore("ai", () => {
   const configModalOpen = ref(false);
 
   const notesBySession = ref<Record<string, SessionNoteRow[]>>({});
+  const notesErrorBySession = ref<Record<string, AppError | null>>({});
   const loadingNotes = ref(false);
   const selectedNoteId = ref<string | null>(null);
 
@@ -234,9 +235,11 @@ export const useAiStore = defineStore("ai", () => {
   const streamingMarkdown = ref("");
   const progressMessage = ref<string | null>(null);
   const generateError = ref<AppError | null>(null);
+  const generateErrorSessionId = ref<string | null>(null);
   const savingNote = ref(false);
   const exportingNote = ref(false);
   const pendingNoteOverwrite = ref<PendingNoteOverwrite | null>(null);
+  const noteExportFailure = ref<{ noteId: string; path: string } | null>(null);
 
   // Video import & visual asset state
   const videoTools = ref<VideoToolsStatus | null>(null);
@@ -247,7 +250,9 @@ export const useAiStore = defineStore("ai", () => {
   const importProgressPercent = ref<number | null>(null);
   const importError = ref<AppError | null>(null);
   const lastFailedImportUrl = ref<string | null>(null);
-  const preferredCookiesBrowser = ref<string | null>(null);
+  const cancellingVideoImport = ref(false);
+  const cancelImportError = ref<string | null>(null);
+  const importedCookiesBySession = ref<Record<string, string | null>>({});
   const visualOptions = ref<NoteVisualOptions>({
     include_keyframes: true,
     include_mermaid: true,
@@ -263,7 +268,7 @@ export const useAiStore = defineStore("ai", () => {
   const readyNotification = ref<ReadyNotification | null>(null);
   const backgroundOrganizingSessionId = ref<string | null>(null);
   const drafts = ref<Record<string, NoteDraft>>({});
-  let cancelActiveImport: (() => void) | null = null;
+  let cancelActiveImport: (() => Promise<void> | void) | null = null;
 
   function draftForNote(noteId: string | null): NoteDraft | null {
     if (!noteId) return null;
@@ -398,10 +403,14 @@ export const useAiStore = defineStore("ai", () => {
     try {
       const list = await ipc().listNotes({ session_id: sessionId });
       notesBySession.value = { ...notesBySession.value, [sessionId]: list };
+      notesErrorBySession.value = { ...notesErrorBySession.value, [sessionId]: null };
       if (!selectedNoteId.value || !list.some((n) => n.note_id === selectedNoteId.value)) {
         selectedNoteId.value = list[0]?.note_id ?? null;
       }
       return list;
+    } catch (e) {
+      notesErrorBySession.value = { ...notesErrorBySession.value, [sessionId]: toAppError(e) };
+      throw e;
     } finally {
       loadingNotes.value = false;
     }
@@ -437,11 +446,12 @@ export const useAiStore = defineStore("ai", () => {
     streamingMarkdown.value = "";
     progressMessage.value = "正在连接 AI 模型并分析转写内容…";
     generateError.value = null;
+    generateErrorSessionId.value = null;
     let settled = false;
     let lastWarning: string | null = null;
 
     const effectiveVisuals: NoteVisualOptions = params.visuals ?? { ...visualOptions.value };
-    const effectiveCookies = params.cookiesBrowser ?? preferredCookiesBrowser.value;
+    const effectiveCookies = params.cookiesBrowser ?? null;
 
     try {
       const receipt = await ipc().generateAiNote(
@@ -515,6 +525,7 @@ export const useAiStore = defineStore("ai", () => {
               currentJobId.value = null;
               progressMessage.value = null;
               generateError.value = ev.error;
+              generateErrorSessionId.value = params.sessionId;
               useAppStore().pushToast(`AI 整理失败：${ev.error.message}`, "error");
               params.onFinished?.();
               break;
@@ -529,6 +540,7 @@ export const useAiStore = defineStore("ai", () => {
       currentJobId.value = null;
       progressMessage.value = null;
       generateError.value = toAppError(e);
+      generateErrorSessionId.value = params.sessionId;
       useAppStore().pushToast(`启动 AI 整理失败：${generateError.value.message}`, "error");
       params.onFinished?.();
     }
@@ -589,6 +601,7 @@ export const useAiStore = defineStore("ai", () => {
 
   async function exportNote(note: SessionNoteRow): Promise<ExportReceipt | null> {
     exportingNote.value = true;
+    noteExportFailure.value = null;
     try {
       const safeName = `${note.title || "ai-note"}-AI笔记`.replace(/[\\/:*?"<>|]/g, "_");
       const grant = await ipc().pickExportTarget({
@@ -635,18 +648,40 @@ export const useAiStore = defineStore("ai", () => {
         overwrite_confirmed: true,
       });
       pendingNoteOverwrite.value = null;
+      noteExportFailure.value = null;
       useAppStore().pushToast(`AI 笔记已覆盖导出：${receipt.path}`, "success");
       return receipt;
     } catch (e) {
-      useAppStore().pushToast(`覆盖导出失败：${toAppError(e).message}`, "error");
+      pendingNoteOverwrite.value = null;
+      noteExportFailure.value = { noteId: pending.noteId, path: pending.path };
+      useAppStore().pushToast(`AI 笔记导出失败：${toAppError(e).message}`, "error");
       throw e;
     } finally {
       exportingNote.value = false;
     }
   }
 
+  async function retryChooseNoteExportLocation(): Promise<void> {
+    const failed = noteExportFailure.value;
+    if (!failed) return;
+    noteExportFailure.value = null;
+    const note = (notesBySession.value[failed.noteId] ?? []).find(
+      (n) => n.note_id === failed.noteId,
+    ) ??
+      Object.values(notesBySession.value)
+        .flat()
+        .find((n) => n.note_id === failed.noteId);
+    if (!note) return;
+    await exportNote(note).catch(() => {});
+  }
+
   function cancelNoteOverwrite(): void {
     pendingNoteOverwrite.value = null;
+  }
+
+  function dismissNoteExportFailure(): void {
+    if (exportingNote.value) return;
+    noteExportFailure.value = null;
   }
 
   function openConfigModal(options: ConfigModalOptions = "llm"): void {
@@ -671,7 +706,6 @@ export const useAiStore = defineStore("ai", () => {
   }
 
   function openImportModal(): void {
-    importError.value = null;
     importModalOpen.value = true;
   }
 
@@ -690,21 +724,43 @@ export const useAiStore = defineStore("ai", () => {
     importError.value = null;
     importProgressMessage.value = "正在解析视频链接…";
     importProgressPercent.value = 5;
+    cancellingVideoImport.value = false;
+    cancelImportError.value = null;
     let settled = false;
-    let cancelRequested = false;
-    const markCancelled = (): void => {
-      cancelRequested = true;
+    let cancelOnReceipt = false;
+    const finishTerminal = (): void => {
+      if (cancelActiveImport === cancelHandler) cancelActiveImport = null;
+      importingVideo.value = false;
+      currentVideoJobId.value = null;
+      importProgressMessage.value = null;
+      importProgressPercent.value = null;
+      cancellingVideoImport.value = false;
+      cancelImportError.value = null;
     };
-    cancelActiveImport = markCancelled;
-    const clearActiveCancel = (): void => {
-      if (cancelActiveImport === markCancelled) cancelActiveImport = null;
+    const sendCancel = async (jobId: string): Promise<void> => {
+      cancellingVideoImport.value = true;
+      cancelImportError.value = null;
+      try {
+        await ipc().cancelVideoImport({ job_id: jobId });
+      } catch {
+        cancellingVideoImport.value = false;
+        cancelImportError.value = "未能取消，仍在等待导入结果";
+      }
     };
+    const cancelHandler = async (): Promise<void> => {
+      if (currentVideoJobId.value) {
+        await sendCancel(currentVideoJobId.value);
+      } else {
+        cancelOnReceipt = true;
+        cancellingVideoImport.value = true;
+      }
+    };
+    cancelActiveImport = cancelHandler;
 
     try {
       const receipt = await ipc().importVideo(
         { url: params.url, cookies_browser: params.cookiesBrowser ?? null },
         (ev) => {
-          if (cancelRequested) return;
           if (currentVideoJobId.value && ev.job_id !== currentVideoJobId.value) return;
           switch (ev.type) {
             case "started":
@@ -716,30 +772,22 @@ export const useAiStore = defineStore("ai", () => {
               break;
             case "completed":
               settled = true;
-              clearActiveCancel();
-              importingVideo.value = false;
-              currentVideoJobId.value = null;
-              importProgressMessage.value = null;
-              importProgressPercent.value = null;
+              finishTerminal();
               lastFailedImportUrl.value = null;
+              importedCookiesBySession.value = {
+                ...importedCookiesBySession.value,
+                [ev.session.id]: params.cookiesBrowser ?? null,
+              };
               params.onCompleted?.(ev.session, ev.used_subtitles);
               break;
             case "cancelled":
               settled = true;
-              clearActiveCancel();
-              importingVideo.value = false;
-              currentVideoJobId.value = null;
-              importProgressMessage.value = null;
-              importProgressPercent.value = null;
+              finishTerminal();
               useAppStore().pushToast("已取消视频导入", "info");
               break;
             case "error":
               settled = true;
-              clearActiveCancel();
-              importingVideo.value = false;
-              currentVideoJobId.value = null;
-              importProgressMessage.value = null;
-              importProgressPercent.value = null;
+              finishTerminal();
               importError.value = ev.error;
               lastFailedImportUrl.value = params.url;
               useAppStore().pushToast(`视频导入失败：${ev.error.message}`, "error");
@@ -748,19 +796,12 @@ export const useAiStore = defineStore("ai", () => {
         },
       );
       if (!settled) {
-        if (cancelRequested) {
-          void ipc().cancelVideoImport({ job_id: receipt.job_id }).catch(() => {});
-        } else {
-          currentVideoJobId.value = receipt.job_id;
-        }
+        currentVideoJobId.value = receipt.job_id;
+        if (cancelOnReceipt) await sendCancel(receipt.job_id);
       }
     } catch (e) {
       settled = true;
-      clearActiveCancel();
-      importingVideo.value = false;
-      currentVideoJobId.value = null;
-      importProgressMessage.value = null;
-      importProgressPercent.value = null;
+      finishTerminal();
       importError.value = toAppError(e);
       lastFailedImportUrl.value = params.url;
       useAppStore().pushToast(`视频导入失败：${importError.value.message}`, "error");
@@ -768,20 +809,19 @@ export const useAiStore = defineStore("ai", () => {
   }
 
   async function cancelVideoImport(): Promise<void> {
-    if (!importingVideo.value) return;
-    const jobId = currentVideoJobId.value;
-    const markCancelled = cancelActiveImport;
-    cancelActiveImport = null;
-    markCancelled?.();
-    importingVideo.value = false;
-    currentVideoJobId.value = null;
-    importProgressMessage.value = null;
-    importProgressPercent.value = null;
-    importError.value = null;
-    useAppStore().pushToast("已取消视频导入", "info");
-    if (jobId) {
-      await ipc().cancelVideoImport({ job_id: jobId });
+    if (!importingVideo.value || cancellingVideoImport.value) return;
+    if (currentVideoJobId.value) {
+      cancellingVideoImport.value = true;
+      cancelImportError.value = null;
+      try {
+        await ipc().cancelVideoImport({ job_id: currentVideoJobId.value });
+      } catch {
+        cancellingVideoImport.value = false;
+        cancelImportError.value = "未能取消，仍在等待导入结果";
+      }
+      return;
     }
+    await cancelActiveImport?.();
   }
 
   function startBackgroundVideoImport(params: {
@@ -850,6 +890,7 @@ export const useAiStore = defineStore("ai", () => {
         try {
           await generateNote({
             sessionId: session.id,
+            cookiesBrowser: params.cookiesBrowser ?? null,
             visuals: params.visuals,
             onCompleted: () => {
               completed = true;
@@ -894,6 +935,7 @@ export const useAiStore = defineStore("ai", () => {
     note: SessionNoteRow,
     timestampMs: number,
     caption?: string,
+    cookiesBrowser?: string | null,
   ): Promise<AssetCaptureResult> {
     if (capturingAssetTask.value || savingNote.value) {
       throw new Error("正在为当前笔记补图，请稍候");
@@ -906,7 +948,8 @@ export const useAiStore = defineStore("ai", () => {
         session_id: sessionId,
         timestamp_ms: timestampMs,
         caption: caption || "视频关键帧",
-        cookies_browser: preferredCookiesBrowser.value,
+        cookies_browser:
+          cookiesBrowser ?? importedCookiesBySession.value[sessionId] ?? null,
       });
       await appendAssetToLatestNote(sessionId, noteId, asset, "已截取视频原画并插入笔记");
       return asset;
@@ -960,6 +1003,7 @@ export const useAiStore = defineStore("ai", () => {
     configModalInitialTab,
     configModalInitialProfileId,
     notesBySession,
+    notesErrorBySession,
     loadingNotes,
     selectedNoteId,
     generating,
@@ -968,9 +1012,11 @@ export const useAiStore = defineStore("ai", () => {
     streamingMarkdown,
     progressMessage,
     generateError,
+    generateErrorSessionId,
     savingNote,
     exportingNote,
     pendingNoteOverwrite,
+    noteExportFailure,
     videoTools,
     importModalOpen,
     importingVideo,
@@ -978,7 +1024,8 @@ export const useAiStore = defineStore("ai", () => {
     importProgressPercent,
     importError,
     lastFailedImportUrl,
-    preferredCookiesBrowser,
+    cancellingVideoImport,
+    cancelImportError,
     visualOptions,
     visualOptionsTouched,
     capturingAsset,
@@ -1007,7 +1054,9 @@ export const useAiStore = defineStore("ai", () => {
     deleteNote,
     exportNote,
     confirmNoteOverwrite,
+    retryChooseNoteExportLocation,
     cancelNoteOverwrite,
+    dismissNoteExportFailure,
     openConfigModal,
     closeConfigModal,
     loadVideoTools,

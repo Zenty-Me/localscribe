@@ -130,7 +130,7 @@ export const useHistoryStore = defineStore("history", () => {
   async function renameSession(id: string, title: string): Promise<SessionRow> {
     const trimmed = title.trim();
     if (!trimmed) {
-      throw makeAppError("invalid_argument", "session", "会话标题不能为空");
+      throw makeAppError("invalid_argument", "session", "记录标题不能为空");
     }
     renaming.value = true;
     actionError.value = null;
@@ -146,7 +146,7 @@ export const useHistoryStore = defineStore("history", () => {
         const nextSeq = BigInt(updated.last_seq);
         if (nextSeq > detailLastSeq.value) detailLastSeq.value = nextSeq;
       }
-      useAppStore().pushToast("会话标题已更新", "success");
+      useAppStore().pushToast("记录标题已更新", "success");
       return updated;
     } catch (e) {
       actionError.value = toAppError(e);
@@ -245,7 +245,7 @@ export const useHistoryStore = defineStore("history", () => {
         const cursor = segmentCursor.value;
         const page = await fetchOlderPage(id, cursor);
         if (selectedSessionId.value !== id) {
-          throw makeAppError("invalid_state", "session", "会话已切换，无法加载完整原文");
+          throw makeAppError("invalid_state", "session", "记录已切换，无法加载完整原文");
         }
         mergeOlderPage(page);
         if (page.next_cursor === cursor) break;
@@ -261,7 +261,7 @@ export const useHistoryStore = defineStore("history", () => {
 
   async function editSegment(segment: SegmentRow, text: string): Promise<EditSegmentOutcome> {
     const id = selectedSessionId.value;
-    if (!id) throw makeAppError("invalid_state", "session", "当前没有选中的历史会话");
+    if (!id) throw makeAppError("invalid_state", "session", "当前没有选中的记录");
     actionError.value = null;
     return editor.editSegment(id, segment, text);
   }
@@ -271,7 +271,7 @@ export const useHistoryStore = defineStore("history", () => {
     targetRev: number,
   ): Promise<EditSegmentOutcome | null> {
     const id = selectedSessionId.value;
-    if (!id) throw makeAppError("invalid_state", "session", "当前没有选中的历史会话");
+    if (!id) throw makeAppError("invalid_state", "session", "当前没有选中的记录");
     let segment = segments.value.find((s) => s.segment_id === segmentId);
     if (!segment) throw makeAppError("not_found", "session", "未找到要切换修订的段落");
     actionError.value = null;
@@ -355,10 +355,10 @@ export const useHistoryStore = defineStore("history", () => {
         selectedSessionId.value = null;
         clearDetail();
       }
-      useAppStore().pushToast("会话已删除", "info");
+      useAppStore().pushToast("记录已删除", "info");
     } catch (e) {
       actionError.value = toAppError(e);
-      useAppStore().pushToast(`删除会话失败：${actionError.value.message}`, "error");
+      useAppStore().pushToast(`删除记录失败：${actionError.value.message}`, "error");
       throw e;
     } finally {
       deleting.value = false;
@@ -366,18 +366,25 @@ export const useHistoryStore = defineStore("history", () => {
     }
   }
 
-  async function deleteSessionsBatch(ids: string[]): Promise<{ deleted: number; failed: number }> {
-    if (ids.length === 0) return { deleted: 0, failed: 0 };
+  async function deleteSessionsBatch(
+    items: Array<string | { id: string; expectedLastSeq?: string | null }>,
+  ): Promise<{ deleted: number; failed: number }> {
+    if (items.length === 0) return { deleted: 0, failed: 0 };
     deleting.value = true;
     actionError.value = null;
     let deleted = 0;
     let failed = 0;
     const deletedSet = new Set<string>();
     try {
-      for (const id of ids) {
+      for (const item of items) {
+        const id = typeof item === "string" ? item : item.id;
+        const expectedLastSeq = typeof item === "string" ? null : (item.expectedLastSeq ?? null);
         deletingSessionId.value = id;
         try {
-          await ipc().deleteSession({ session_id: id, expected_last_seq: null });
+          await ipc().deleteSession({
+            session_id: id,
+            expected_last_seq: expectedLastSeq,
+          });
           deletedSet.add(id);
           deleted += 1;
         } catch (e) {
@@ -394,7 +401,7 @@ export const useHistoryStore = defineStore("history", () => {
         }
       }
       if (failed === 0) {
-        useAppStore().pushToast(`已删除 ${deleted} 条历史会话`, "info");
+        useAppStore().pushToast(`已删除 ${deleted} 条记录`, "info");
       } else {
         useAppStore().pushToast(`已删除 ${deleted} 条，${failed} 条删除失败`, "error");
       }

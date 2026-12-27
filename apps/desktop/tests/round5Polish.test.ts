@@ -135,7 +135,7 @@ describe("round 5 polish regressions", () => {
     });
     await wrapper
       .findAll("button")
-      .find((button) => button.text().includes("重试保存到数据库"))!
+      .find((button) => button.text().includes("重试保存"))!
       .trigger("click");
     await flushPromises();
     expect(wrapper.find(".unsaved-bar").text()).toContain("已保存 2 段，另有 1 段未入库");
@@ -149,11 +149,11 @@ describe("round 5 polish regressions", () => {
     });
     await wrapper
       .findAll("button")
-      .find((button) => button.text().includes("重试保存到数据库"))!
+      .find((button) => button.text().includes("重试保存"))!
       .trigger("click");
     await flushPromises();
     expect(wrapper.find(".unsaved-bar").exists()).toBe(false);
-    expect(wrapper.find(".complete-bridge").text()).toContain("录音已保存（共 3 段）");
+    expect(wrapper.find(".complete-bridge").text()).toContain("转写文字已保存，共 3 段");
     expect(wrapper.find(".recorder-blocked").exists()).toBe(false);
     expect(
       wrapper.findAll("button").find((button) => button.text().includes("开始录音"))!.attributes(

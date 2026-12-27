@@ -731,15 +731,15 @@ describe("AI note and config components", () => {
     await ai.cancelVideoImport();
     await flushPromises();
     expect(cancelledJobs).toEqual(["cancel-job"]);
-    expect(ai.importingVideo).toBe(false);
-    expect(app.toasts.some((t) => t.message === "已取消视频导入")).toBe(true);
+    expect(ai.importingVideo).toBe(true);
+    expect(ai.cancellingVideoImport).toBe(true);
     onEvent!({
-      type: "completed",
+      type: "cancelled",
       job_id: "cancel-job",
-      session: makeVideoSession("sess-cancelled", "https://example.com/video"),
-      used_subtitles: true,
     });
     await flushPromises();
+    expect(ai.importingVideo).toBe(false);
+    expect(app.toasts.some((t) => t.message === "已取消视频导入")).toBe(true);
     expect(loadSessionsCalls).toBe(0);
     expect(ai.readyNotification).toBeNull();
     wrapper.unmount();

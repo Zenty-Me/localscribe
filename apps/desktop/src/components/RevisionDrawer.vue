@@ -5,6 +5,7 @@ import { registerOverlayEscape } from "@/services/overlayEscape";
 import { trapFocus } from "@/services/focusTrap";
 import { formatDateTime, formatTimestamp, revisionKindLabel } from "@/services/format";
 import AppIcon from "@/components/AppIcon.vue";
+import { summarizeError } from "@/services/errors";
 
 const props = defineProps<{
   segment: SegmentRow;
@@ -13,6 +14,10 @@ const props = defineProps<{
   error: AppError | null;
   switchingRev: number | null;
 }>();
+
+const errorSummary = computed(() =>
+  props.error ? summarizeError(props.error) : null,
+);
 
 const emit = defineEmits<{
   (e: "close"): void;
@@ -124,7 +129,13 @@ function onTab(event: KeyboardEvent): void {
         <h4 class="section-label">全部修订</h4>
         <div v-if="props.loading" class="state-inline">正在加载修订记录…</div>
         <div v-else-if="props.error" class="banner banner-danger">
-          {{ props.error.message }} [{{ props.error.code }}]
+          <div>
+            <span>{{ errorSummary?.title ?? props.error.message }}</span>
+            <details v-if="errorSummary?.detail" class="error-details">
+              <summary>查看详情</summary>
+              <span>{{ errorSummary.detail }}</span>
+            </details>
+          </div>
         </div>
         <div v-else-if="props.revisions.length === 0" class="state-inline">暂无修订记录</div>
         <ul v-else class="revision-list">

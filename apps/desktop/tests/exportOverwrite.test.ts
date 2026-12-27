@@ -135,14 +135,14 @@ describe("export overwrite confirmation", () => {
     const wrapper = mount(ConfirmOverwriteDialog, {
       global: { plugins: [pinia] },
     });
-    expect(wrapper.find(".modal-title").text()).toBe("文件已存在，是否确认覆盖？");
+    expect(wrapper.find(".modal-title").text()).toBe("「会议记录.md」已存在，覆盖后无法恢复原文件。");
     expect(wrapper.text()).toContain("会议记录.md");
     expect(wrapper.text()).toContain("导出基准序号：20");
 
     const cancelFirst = wrapper.findAll("button").find((b) => b.text() === "取消");
     expect(cancelFirst).toBeTruthy();
     // Do not click cancel: confirm overwrite through the dialog.
-    const confirmButton = wrapper.findAll("button").find((b) => b.text().includes("确认覆盖"));
+    const confirmButton = wrapper.findAll("button").find((b) => b.text().includes("覆盖文件"));
     expect(confirmButton).toBeTruthy();
     await confirmButton!.trigger("click");
     await flushPromises();
