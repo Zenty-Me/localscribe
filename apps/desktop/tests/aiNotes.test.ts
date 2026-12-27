@@ -500,21 +500,11 @@ describe("AI note and config components", () => {
     setIpcTransport(transport);
   });
 
-  it("blocks frame insertion while the markdown source has unsaved edits", async () => {
+  it("switches source editing actions into the subbar and hides image/regenerate/delete controls", async () => {
     const ai = useAiStore();
-    const app = useAppStore();
     await ai.saveConfig(BASE_CONFIG);
     transport.notesBySession["sess-1"] = [makeNote()];
     await ai.loadNotes("sess-1");
-    const captureCalls: number[] = [];
-    transport.captureVideoFrame = async (req) => {
-      captureCalls.push(req.timestamp_ms);
-      return {
-        asset_url: `localscribe-asset://${req.session_id}/frame_${req.timestamp_ms}.jpg`,
-        local_path: "frame.jpg",
-        caption: req.caption ?? "视频关键帧",
-      };
-    };
     const wrapper = mount(AiNotePanel, {
       props: {
         sessionId: "sess-1",
@@ -525,15 +515,17 @@ describe("AI note and config components", () => {
       global: { plugins: [pinia] },
     });
     await flushPromises();
+    expect(wrapper.findAll("button").some((b) => b.text().includes("补图"))).toBe(true);
     await wrapper.findAll("button").find((b) => b.text() === "源码")!.trigger("click");
     const textarea = wrapper.find(".ai-source-textarea");
     await textarea.setValue("# 未保存源码");
-    await wrapper.findAll("button").find((b) => b.text().includes("补图"))!.trigger("click");
-    await wrapper.find('input[aria-label="截取视频时间戳"]').setValue("00:30");
-    await wrapper.findAll("button").find((b) => b.text() === "截取该帧")!.trigger("click");
-    await flushPromises();
-    expect(captureCalls).toEqual([]);
-    expect(app.toasts.some((t) => t.message.includes("未保存的源码修改"))).toBe(true);
+    const labels = wrapper.findAll(".ai-note-actions button").map((b) => b.text());
+    expect(labels.some((t) => t.includes("补图"))).toBe(false);
+    expect(labels.some((t) => t.includes("重新整理"))).toBe(false);
+    expect(labels.some((t) => t.includes("删除"))).toBe(false);
+    expect(labels).toContain("取消");
+    expect(labels.some((t) => t.includes("保存修改"))).toBe(true);
+    expect(wrapper.text()).toContain("有未保存修改");
     expect((textarea.element as HTMLTextAreaElement).value).toBe("# 未保存源码");
     wrapper.unmount();
   });
@@ -551,6 +543,11 @@ describe("AI note and config components", () => {
       global: { plugins: [pinia] },
     });
     await flushPromises();
+    expect(wrapper.findAll(".visual-chip")).toHaveLength(0);
+    await wrapper
+      .findAll("button")
+      .find((b) => b.text().includes("整理选项"))!
+      .trigger("click");
     const chip = wrapper.findAll(".visual-chip").find((l) => l.text().includes("AI 文生配图"))!;
     const checkbox = chip.find('input[type="checkbox"]');
     expect((checkbox.element as HTMLInputElement).checked).toBe(true);
@@ -646,8 +643,9 @@ describe("AI note and config components", () => {
     wrapper.unmount();
   });
 
-  it("does not auto-organize or navigate after the user cancels an import", async () => {
+  it("closes the import dialog immediately and cancels an in-flight background import", async () => {
     const ai = useAiStore();
+    const app = useAppStore();
     const history = useHistoryStore();
     await ai.loadConfig();
     await ai.loadVideoTools();
@@ -671,12 +669,14 @@ describe("AI note and config components", () => {
     await flushPromises();
     await wrapper.find("#video-url-input").setValue("https://example.com/video");
     await wrapper.findAll("button").find((b) => b.text() === "开始导入")!.trigger("click");
+    expect(wrapper.find(".import-video-modal").exists()).toBe(false);
     await flushPromises();
     expect(ai.importingVideo).toBe(true);
-    await wrapper.findAll("button").find((b) => b.text() === "取消导入")!.trigger("click");
+    await ai.cancelVideoImport();
     await flushPromises();
     expect(cancelledJobs).toEqual(["cancel-job"]);
-    expect(wrapper.find(".import-video-modal").exists()).toBe(false);
+    expect(ai.importingVideo).toBe(false);
+    expect(app.toasts.some((t) => t.message === "已取消视频导入")).toBe(true);
     onEvent!({
       type: "completed",
       job_id: "cancel-job",
@@ -685,6 +685,72 @@ describe("AI note and config components", () => {
     });
     await flushPromises();
     expect(loadSessionsCalls).toBe(0);
+    expect(ai.readyNotification).toBeNull();
     wrapper.unmount();
+  });
+
+  it("runs background import and auto-organization without leaving the current view", async () => {
+    const ai = useAiStore();
+    const app = useAppStore();
+    const history = useHistoryStore();
+    await ai.saveConfig(BASE_CONFIG);
+    await ai.loadVideoTools();
+    let onEvent: ((ev: VideoImportEvent) => void) | null = null;
+    transport.importVideo = async (_req, cb) => {
+      onEvent = cb;
+      return { job_id: "bg-import" };
+    };
+    let finishGeneration: (() => void) | null = null;
+    let generateSessionId: string | null = null;
+    transport.generateAiNoteImpl = async (req, cb) => {
+      generateSessionId = req.session_id;
+      cb({
+        type: "started",
+        job_id: "bg-ai",
+        session_id: req.session_id,
+        model: "m1",
+        template: req.template ?? "auto",
+      });
+      return new Promise((resolve) => {
+        finishGeneration = () => {
+          const note = makeNote({ note_id: "note-bg", session_id: req.session_id });
+          transport.notesBySession[req.session_id] = [note];
+          cb({ type: "completed", job_id: "bg-ai", note });
+          resolve({ job_id: "bg-ai" });
+        };
+      });
+    };
+    let loadSessionsCalls = 0;
+    history.loadSessions = async () => {
+      loadSessionsCalls += 1;
+    };
+    app.view = "models";
+    ai.startBackgroundVideoImport({
+      url: "https://example.com/video",
+      autoOrganize: true,
+    });
+    await flushPromises();
+    expect(ai.importingVideo).toBe(true);
+    expect(app.view).toBe("models");
+    onEvent!({
+      type: "completed",
+      job_id: "bg-import",
+      session: makeVideoSession("sess-bg", "https://example.com/video"),
+      used_subtitles: false,
+    });
+    await flushPromises();
+    expect(loadSessionsCalls).toBe(1);
+    expect(ai.importingVideo).toBe(false);
+    expect(ai.backgroundOrganizingSessionId).toBe("sess-bg");
+    expect(generateSessionId).toBe("sess-bg");
+    expect(app.view).toBe("models");
+    finishGeneration!();
+    await flushPromises();
+    expect(ai.backgroundOrganizingSessionId).toBeNull();
+    expect(ai.readyNotification?.sessionId).toBe("sess-bg");
+    expect(ai.readyNotification?.message).toContain("图文笔记已整理完成");
+    expect(app.view).toBe("models");
+    ai.dismissReadyNotification();
+    expect(ai.readyNotification).toBeNull();
   });
 });

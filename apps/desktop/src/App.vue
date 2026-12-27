@@ -60,6 +60,39 @@ const transcribingLabel = computed<string | null>(() => {
   return null;
 });
 
+const backgroundOrganizing = computed(
+  () => ai.generating && Boolean(ai.backgroundOrganizingSessionId),
+);
+
+const backgroundTaskPercent = computed<number | null>(() =>
+  ai.importingVideo ? ai.importProgressPercent : null,
+);
+
+const backgroundTaskTitle = computed(() =>
+  ai.importingVideo ? "正在后台导入视频" : "正在后台整理 AI 笔记",
+);
+
+const backgroundTaskMessage = computed(() =>
+  ai.importingVideo
+    ? (ai.importProgressMessage ?? "正在解析视频…")
+    : (ai.progressMessage ?? "正在生成笔记…"),
+);
+
+function cancelBackgroundTask(): void {
+  if (ai.importingVideo) {
+    void ai.cancelVideoImport();
+  } else if (ai.generating) {
+    void ai.cancelGeneration();
+  }
+}
+
+function openReadyNotification(): void {
+  const ready = ai.readyNotification;
+  if (!ready) return;
+  ai.dismissReadyNotification();
+  app.openSessionForOrganize(ready.sessionId, false);
+}
+
 const engineBrief = computed(() => {
   if (!app.runtimeReady) return "引擎需检查";
   if (!app.activeModel) return "未安装语音模型";
@@ -87,7 +120,7 @@ function handleGlobalKeydown(event: KeyboardEvent): void {
       ai.closeConfigModal();
       return;
     }
-    if (ai.importModalOpen && !ai.importingVideo) {
+    if (ai.importModalOpen) {
       ai.closeImportModal();
       return;
     }
@@ -209,6 +242,36 @@ onUnmounted(() => {
       </nav>
 
       <footer class="sidebar-footer">
+        <div
+          v-if="ai.importingVideo || backgroundOrganizing"
+          class="sidebar-task-card"
+          role="status"
+          aria-live="polite"
+        >
+          <div class="sidebar-task-head">
+            <span class="sidebar-task-title">{{ backgroundTaskTitle }}</span>
+            <span
+              v-if="backgroundTaskPercent !== null"
+              class="sidebar-task-percent num"
+            >{{ backgroundTaskPercent }}%</span>
+          </div>
+          <div class="progress-track sidebar-task-progress">
+            <div
+              class="progress-fill"
+              :class="{ indeterminate: backgroundTaskPercent === null }"
+              :style="{
+                width:
+                  backgroundTaskPercent !== null ? `${backgroundTaskPercent}%` : undefined,
+              }"
+            ></div>
+          </div>
+          <div class="sidebar-task-foot">
+            <span class="sidebar-task-message">{{ backgroundTaskMessage }}</span>
+            <button class="btn-link-inline" type="button" @click="cancelBackgroundTask">
+              取消
+            </button>
+          </div>
+        </div>
         <button
           class="nav-item sidebar-settings-btn"
           :class="{ active: isSettingsActive }"
@@ -248,42 +311,40 @@ onUnmounted(() => {
     </aside>
 
     <main class="workspace" :class="{ 'workspace-flush': app.view === 'history' }">
-      <div
-        v-if="session.unsavedCount > 0 || (transcribingLabel && app.view !== 'live')"
-        class="workspace-alert-strip"
-      >
+      <div class="workspace-alert-strip">
+        <div v-if="ai.readyNotification" class="banner banner-ok ready-notification" role="status">
+          <span>{{ ai.readyNotification.message }}</span>
+          <div class="ready-notification-actions">
+            <button class="btn btn-tinted btn-small" type="button" @click="openReadyNotification">
+              立即查看
+            </button>
+            <button
+              class="icon-btn icon-btn-small"
+              type="button"
+              aria-label="关闭通知"
+              @click="ai.dismissReadyNotification()"
+            >
+              ×
+            </button>
+          </div>
+        </div>
         <div
-          v-if="session.unsavedCount > 0"
+          v-if="app.view !== 'live' && (session.unsavedCount > 0 || transcribingLabel)"
           class="banner banner-danger"
           role="alert"
         >
-          <span>
-            <strong>有 {{ session.unsavedCount }} 段文字尚未保存</strong>，请前往「录音转写」重试保存或另存为文件。
+          <span v-if="session.unsavedCount > 0 && transcribingLabel">
+            {{ transcribingLabel }}，且有 {{ session.unsavedCount }} 段文字尚未保存
           </span>
-          <button
-            v-if="app.view !== 'live'"
-            class="btn btn-danger btn-small"
-            type="button"
-            @click="app.setView('live')"
-          >
-            立即处理
-          </button>
-        </div>
-        <div
-          v-if="transcribingLabel && app.view !== 'live'"
-          class="banner banner-info"
-          role="status"
-        >
-          <span class="engine-row">
+          <span v-else-if="session.unsavedCount > 0">
+            <strong>有 {{ session.unsavedCount }} 段文字尚未保存</strong>，请返回「录音转写」处理。
+          </span>
+          <span v-else class="engine-row">
             <span class="status-dot dot-live" aria-hidden="true"></span>
             <span>{{ transcribingLabel }}</span>
           </span>
-          <button
-            class="btn btn-tinted btn-small"
-            type="button"
-            @click="app.setView('live')"
-          >
-            返回录音
+          <button class="btn btn-danger btn-small" type="button" @click="app.setView('live')">
+            返回录音处理
           </button>
         </div>
       </div>

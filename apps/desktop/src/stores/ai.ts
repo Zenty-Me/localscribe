@@ -4,6 +4,7 @@ import { ipc } from "@/services/ipc";
 import { toAppError } from "@/services/errors";
 import { toggleMarkdownTask } from "@/services/markdown";
 import { useAppStore } from "@/stores/app";
+import { useHistoryStore } from "@/stores/history";
 import type {
   AiConfig,
   AiConnectionTestResult,
@@ -18,6 +19,12 @@ import type {
   SessionRow,
   VideoToolsStatus,
 } from "@/types/protocol";
+
+export interface ReadyNotification {
+  sessionId: string;
+  title: string;
+  message: string;
+}
 
 export interface AiProviderPreset {
   key: string;
@@ -226,6 +233,9 @@ export const useAiStore = defineStore("ai", () => {
   });
   const visualOptionsTouched = ref(false);
   const capturingAsset = ref(false);
+  const readyNotification = ref<ReadyNotification | null>(null);
+  const backgroundOrganizingSessionId = ref<string | null>(null);
+  let cancelActiveImport: (() => void) | null = null;
 
   function setVisualOptions(patch: Partial<NoteVisualOptions>): void {
     visualOptions.value = { ...visualOptions.value, ...patch };
@@ -324,14 +334,19 @@ export const useAiStore = defineStore("ai", () => {
     visuals?: NoteVisualOptions;
     cookiesBrowser?: string | null;
     onCompleted?: (note: SessionNoteRow) => void;
+    onFinished?: () => void;
   }): Promise<void> {
-    if (generating.value) return;
+    if (generating.value) {
+      params.onFinished?.();
+      return;
+    }
     if (!configLoaded.value) {
       await loadConfig();
     }
     if (!hasConfiguredProvider.value) {
       configModalOpen.value = true;
       useAppStore().pushToast("请先配置一个 AI 模型（支持 DeepSeek / OpenAI / Claude / Gemini / Ollama 等）", "info");
+      params.onFinished?.();
       return;
     }
 
@@ -393,6 +408,7 @@ export const useAiStore = defineStore("ai", () => {
                 useAppStore().pushToast("AI 结构化笔记已生成并保存", "success");
               }
               params.onCompleted?.(ev.note);
+              params.onFinished?.();
               break;
             }
             case "cancelled":
@@ -403,6 +419,7 @@ export const useAiStore = defineStore("ai", () => {
               progressMessage.value = null;
               streamingMarkdown.value = "";
               useAppStore().pushToast("已取消 AI 整理", "info");
+              params.onFinished?.();
               break;
             case "error":
               settled = true;
@@ -412,6 +429,7 @@ export const useAiStore = defineStore("ai", () => {
               progressMessage.value = null;
               generateError.value = ev.error;
               useAppStore().pushToast(`AI 整理失败：${ev.error.message}`, "error");
+              params.onFinished?.();
               break;
           }
         },
@@ -425,6 +443,7 @@ export const useAiStore = defineStore("ai", () => {
       progressMessage.value = null;
       generateError.value = toAppError(e);
       useAppStore().pushToast(`启动 AI 整理失败：${generateError.value.message}`, "error");
+      params.onFinished?.();
     }
   }
 
@@ -579,11 +598,20 @@ export const useAiStore = defineStore("ai", () => {
     importProgressMessage.value = "正在解析视频链接…";
     importProgressPercent.value = 5;
     let settled = false;
+    let cancelRequested = false;
+    const markCancelled = (): void => {
+      cancelRequested = true;
+    };
+    cancelActiveImport = markCancelled;
+    const clearActiveCancel = (): void => {
+      if (cancelActiveImport === markCancelled) cancelActiveImport = null;
+    };
 
     try {
       const receipt = await ipc().importVideo(
         { url: params.url, cookies_browser: params.cookiesBrowser ?? null },
         (ev) => {
+          if (cancelRequested) return;
           if (currentVideoJobId.value && ev.job_id !== currentVideoJobId.value) return;
           switch (ev.type) {
             case "started":
@@ -595,6 +623,7 @@ export const useAiStore = defineStore("ai", () => {
               break;
             case "completed":
               settled = true;
+              clearActiveCancel();
               importingVideo.value = false;
               currentVideoJobId.value = null;
               importProgressMessage.value = null;
@@ -603,6 +632,7 @@ export const useAiStore = defineStore("ai", () => {
               break;
             case "cancelled":
               settled = true;
+              clearActiveCancel();
               importingVideo.value = false;
               currentVideoJobId.value = null;
               importProgressMessage.value = null;
@@ -611,6 +641,7 @@ export const useAiStore = defineStore("ai", () => {
               break;
             case "error":
               settled = true;
+              clearActiveCancel();
               importingVideo.value = false;
               currentVideoJobId.value = null;
               importProgressMessage.value = null;
@@ -621,9 +652,16 @@ export const useAiStore = defineStore("ai", () => {
           }
         },
       );
-      if (!settled) currentVideoJobId.value = receipt.job_id;
+      if (!settled) {
+        if (cancelRequested) {
+          void ipc().cancelVideoImport({ job_id: receipt.job_id }).catch(() => {});
+        } else {
+          currentVideoJobId.value = receipt.job_id;
+        }
+      }
     } catch (e) {
       settled = true;
+      clearActiveCancel();
       importingVideo.value = false;
       currentVideoJobId.value = null;
       importProgressMessage.value = null;
@@ -634,9 +672,88 @@ export const useAiStore = defineStore("ai", () => {
   }
 
   async function cancelVideoImport(): Promise<void> {
+    if (!importingVideo.value) return;
     const jobId = currentVideoJobId.value;
-    if (!jobId) return;
-    await ipc().cancelVideoImport({ job_id: jobId });
+    const markCancelled = cancelActiveImport;
+    cancelActiveImport = null;
+    markCancelled?.();
+    importingVideo.value = false;
+    currentVideoJobId.value = null;
+    importProgressMessage.value = null;
+    importProgressPercent.value = null;
+    importError.value = null;
+    useAppStore().pushToast("已取消视频导入", "info");
+    if (jobId) {
+      await ipc().cancelVideoImport({ job_id: jobId });
+    }
+  }
+
+  function startBackgroundVideoImport(params: {
+    url: string;
+    cookiesBrowser?: string | null;
+    autoOrganize?: boolean;
+  }): void {
+    if (importingVideo.value) return;
+    readyNotification.value = null;
+    const autoOrganize = params.autoOrganize ?? false;
+    const app = useAppStore();
+    void importVideo({
+      url: params.url,
+      cookiesBrowser: params.cookiesBrowser,
+      onCompleted: async (session, usedSubtitles) => {
+        const history = useHistoryStore();
+        await history.loadSessions(true);
+        app.pushToast(
+          usedSubtitles
+            ? `已提取字幕并导入「${session.title}」`
+            : `已离线转写并导入「${session.title}」`,
+          "success",
+        );
+        if (autoOrganize && !configLoaded.value) {
+          await loadConfig().catch(() => {});
+        }
+        if (!autoOrganize || !hasConfiguredProvider.value) {
+          readyNotification.value = {
+            sessionId: session.id,
+            title: session.title,
+            message: `《${session.title}》已导入完成`,
+          };
+          return;
+        }
+        backgroundOrganizingSessionId.value = session.id;
+        let completed = false;
+        const finishUnfinished = (): void => {
+          backgroundOrganizingSessionId.value = null;
+          if (!completed) {
+            readyNotification.value = {
+              sessionId: session.id,
+              title: session.title,
+              message: `《${session.title}》已导入，AI 整理未完成`,
+            };
+          }
+        };
+        try {
+          await generateNote({
+            sessionId: session.id,
+            onCompleted: () => {
+              completed = true;
+              readyNotification.value = {
+                sessionId: session.id,
+                title: session.title,
+                message: `《${session.title}》图文笔记已整理完成`,
+              };
+            },
+            onFinished: finishUnfinished,
+          });
+        } catch {
+          finishUnfinished();
+        }
+      },
+    });
+  }
+
+  function dismissReadyNotification(): void {
+    readyNotification.value = null;
   }
 
   async function appendAssetToLatestNote(
@@ -731,6 +848,8 @@ export const useAiStore = defineStore("ai", () => {
     visualOptions,
     visualOptionsTouched,
     capturingAsset,
+    readyNotification,
+    backgroundOrganizingSessionId,
     activeProfile,
     hasConfiguredProvider,
     notesForSession,
@@ -753,6 +872,8 @@ export const useAiStore = defineStore("ai", () => {
     closeImportModal,
     importVideo,
     cancelVideoImport,
+    startBackgroundVideoImport,
+    dismissReadyNotification,
     setVisualOptions,
     syncImageGenDefault,
     captureFrameAndAppend,

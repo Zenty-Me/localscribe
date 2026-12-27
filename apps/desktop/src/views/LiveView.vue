@@ -102,6 +102,17 @@ const speedLocked = computed(
     session.state === "pausing" ||
     session.state === "stopping",
 );
+const currentSpeedLabel = computed(
+  () => SPEED_OPTIONS.find((opt) => opt.value === app.preferences.playbackSpeedX100)?.label ?? "1×",
+);
+
+function onSpeedChange(event: Event): void {
+  const value = Number((event.target as HTMLSelectElement).value);
+  if (Number.isFinite(value)) {
+    app.updatePreferences({ playbackSpeedX100: value });
+  }
+}
+
 const controlsLocked = computed(
   () =>
     actionKind.value !== null ||
@@ -560,22 +571,31 @@ function dismissConflict(): void {
 
         <div class="recorder-right">
           <div class="speed-inline">
-            <span class="ai-mini-label">倍速</span>
-            <div class="segmented speed-segmented" role="group" aria-label="倍速播放补偿">
-              <button
-                v-for="opt in SPEED_OPTIONS"
-                :key="opt.value"
-                type="button"
-                class="segmented-item num"
-                :class="{ active: app.preferences.playbackSpeedX100 === opt.value }"
-                :aria-pressed="app.preferences.playbackSpeedX100 === opt.value"
-                :disabled="speedLocked"
-                :title="speedLocked ? '倍速补偿仅可在开始录音前调整，下次录音生效' : '倍速补偿仅对下次开始录音生效'"
-                @click="app.updatePreferences({ playbackSpeedX100: opt.value })"
+            <span
+              v-if="speedLocked"
+              class="ai-mini-label speed-readonly"
+              title="倍速补偿仅可在开始录音前调整，下次录音生效"
+            >
+              <span class="num">{{ currentSpeedLabel }}</span> 补偿
+            </span>
+            <label v-else class="speed-select-field">
+              <span class="ai-mini-label">倍速补偿</span>
+              <select
+                class="select select-compact speed-select"
+                aria-label="倍速播放补偿"
+                :value="app.preferences.playbackSpeedX100"
+                title="倍速补偿仅对下次开始录音生效"
+                @change="onSpeedChange"
               >
-                {{ opt.label }}
-              </button>
-            </div>
+                <option
+                  v-for="opt in SPEED_OPTIONS"
+                  :key="opt.value"
+                  :value="opt.value"
+                >
+                  {{ opt.label }}
+                </option>
+              </select>
+            </label>
           </div>
 
           <button
@@ -787,7 +807,7 @@ function dismissConflict(): void {
           >
             {{ exportingFormat ? "导出中…" : "导出 ▾" }}
           </button>
-          <div v-if="showExportMenu" class="dropdown-menu" role="menu">
+          <div v-if="showExportMenu" class="dropdown-menu dropdown-right" role="menu">
             <button
               v-for="item in EXPORT_FORMATS"
               :key="item.format"

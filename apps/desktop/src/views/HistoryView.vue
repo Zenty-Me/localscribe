@@ -38,6 +38,7 @@ const highlightedSegmentId = ref<string | null>(null);
 
 const showListMenu = ref(false);
 const showExportMenu = ref(false);
+const showExportOriginal = ref(false);
 const showMoreMenu = ref(false);
 
 const batchMode = ref(false);
@@ -117,6 +118,7 @@ const revisionSegment = computed<SegmentRow | null>(() => {
 function closeAllMenus(): void {
   showListMenu.value = false;
   showExportMenu.value = false;
+  showExportOriginal.value = false;
   showMoreMenu.value = false;
 }
 
@@ -156,7 +158,8 @@ async function consumePendingOrganize(): Promise<boolean> {
     await nextTick();
     autoStartCounter.value += 1;
   } else {
-    detailMode.value = "transcript";
+    const loaded = await ai.loadNotes(pending.sessionId);
+    detailMode.value = loaded.length > 0 ? "ai" : "transcript";
   }
   return true;
 }
@@ -349,31 +352,12 @@ async function copyFullTranscript(): Promise<void> {
   }
 }
 
-function copyActiveNote(): void {
-  const note = activeNote.value;
-  if (!note) return;
-  void copyText(note.markdown, "已复制 Markdown 笔记");
-}
-
 function copySingleSegment(segment: SegmentRow): void {
   void copyText(segment.text, "已复制该段文字");
 }
 
-async function handleTopPrimaryAction(): Promise<void> {
-  if (detailMode.value === "ai" && activeNote.value) {
-    copyActiveNote();
-    return;
-  }
-  if (!activeNote.value) {
-    detailMode.value = "ai";
-    await nextTick();
-    if (ai.hasConfiguredProvider) {
-      autoStartCounter.value += 1;
-    } else {
-      ai.openConfigModal();
-    }
-    return;
-  }
+function handleTopPrimaryAction(): void {
+  if (activeNote.value || detailMode.value !== "transcript") return;
   detailMode.value = "ai";
 }
 
@@ -856,14 +840,13 @@ async function confirmDelete(): Promise<void> {
 
           <div class="detail-topbar-actions">
             <button
+              v-if="!activeNote && detailMode === 'transcript'"
               class="btn btn-primary btn-small"
               type="button"
               :disabled="history.segments.length === 0 || isGeneratingSelected"
               @click="handleTopPrimaryAction"
             >
-              <template v-if="detailMode === 'ai' && activeNote">复制笔记</template>
-              <template v-else-if="activeNote">查看 AI 笔记</template>
-              <template v-else>AI 整理</template>
+              AI 整理
             </button>
 
             <div class="menu-anchor" @click.stop>
@@ -871,7 +854,7 @@ async function confirmDelete(): Promise<void> {
                 class="btn btn-ghost btn-small"
                 type="button"
                 :disabled="exportingFormat !== null || ai.exportingNote"
-                @click="showExportMenu = !showExportMenu; showMoreMenu = false; showListMenu = false"
+                @click="showExportMenu = !showExportMenu; showExportOriginal = false; showMoreMenu = false; showListMenu = false"
               >
                 导出 ▾
               </button>
@@ -896,15 +879,27 @@ async function confirmDelete(): Promise<void> {
                 </button>
                 <div class="dropdown-sep" role="separator"></div>
                 <button
-                  v-for="item in EXPORT_FORMATS"
-                  :key="item.format"
-                  class="dropdown-item"
+                  class="dropdown-item dropdown-item-toggle"
                   type="button"
                   role="menuitem"
-                  @click="exportFormat(item.format)"
+                  :aria-expanded="showExportOriginal"
+                  @click="showExportOriginal = !showExportOriginal"
                 >
-                  {{ item.label }}
+                  <span>导出原文（Markdown / TXT / JSON / SRT）</span>
+                  <span class="dropdown-caret" aria-hidden="true">{{ showExportOriginal ? "▾" : "▸" }}</span>
                 </button>
+                <div v-if="showExportOriginal" class="dropdown-subgroup" role="group">
+                  <button
+                    v-for="item in EXPORT_FORMATS"
+                    :key="item.format"
+                    class="dropdown-item"
+                    type="button"
+                    role="menuitem"
+                    @click="exportFormat(item.format)"
+                  >
+                    {{ item.label }}
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -950,7 +945,7 @@ async function confirmDelete(): Promise<void> {
         >
           <!-- Original Transcript -->
           <section
-            v-if="detailMode === 'transcript' || detailMode === 'split'"
+            v-show="detailMode === 'transcript' || detailMode === 'split'"
             class="transcript-pane"
             aria-label="录音原文"
           >
@@ -991,7 +986,34 @@ async function confirmDelete(): Promise<void> {
                   highlighted: highlightedSegmentId === segment.segment_id,
                 }"
               >
-                <span class="transcript-ts num">{{ formatTimestamp(segment.start_ms) }}</span>
+                <div class="transcript-row-head">
+                  <span class="transcript-ts num">{{ formatTimestamp(segment.start_ms) }}</span>
+                  <div v-if="editingId !== segment.segment_id" class="row-subtle-group">
+                    <button
+                      class="row-subtle-action"
+                      type="button"
+                      @click="copySingleSegment(segment)"
+                    >
+                      复制
+                    </button>
+                    <button
+                      class="row-subtle-action"
+                      type="button"
+                      :disabled="history.editSaving"
+                      @click="startEdit(segment)"
+                    >
+                      编辑
+                    </button>
+                    <button
+                      v-if="segment.revision_count > 1"
+                      class="row-subtle-action num"
+                      type="button"
+                      @click="openRevisions(segment)"
+                    >
+                      修订({{ segment.revision_count }})
+                    </button>
+                  </div>
+                </div>
                 <div class="transcript-body">
                   <template v-if="editingId === segment.segment_id">
                     <textarea
@@ -1024,38 +1046,13 @@ async function confirmDelete(): Promise<void> {
                     <p class="segment-text">{{ segment.text }}</p>
                   </template>
                 </div>
-                <div v-if="editingId !== segment.segment_id" class="row-subtle-group">
-                  <button
-                    class="row-subtle-action"
-                    type="button"
-                    @click="copySingleSegment(segment)"
-                  >
-                    复制
-                  </button>
-                  <button
-                    class="row-subtle-action"
-                    type="button"
-                    :disabled="history.editSaving"
-                    @click="startEdit(segment)"
-                  >
-                    编辑
-                  </button>
-                  <button
-                    v-if="segment.revision_count > 1"
-                    class="row-subtle-action num"
-                    type="button"
-                    @click="openRevisions(segment)"
-                  >
-                    修订({{ segment.revision_count }})
-                  </button>
-                </div>
               </li>
             </ol>
           </section>
 
           <!-- AI Structured Note -->
           <div
-            v-if="detailMode === 'ai' || detailMode === 'split'"
+            v-show="detailMode === 'ai' || detailMode === 'split'"
             class="note-pane-scroll"
           >
             <AiNotePanel
@@ -1074,7 +1071,7 @@ async function confirmDelete(): Promise<void> {
 
     <ConfirmOverwriteDialog />
     <ConfirmDialog
-      v-if="ai.pendingNoteOverwrite && detailMode === 'transcript'"
+      v-if="ai.pendingNoteOverwrite"
       title="文件已存在"
       :message="`文件 ${ai.pendingNoteOverwrite.path} 已存在，是否覆盖？`"
       confirm-label="覆盖导出"

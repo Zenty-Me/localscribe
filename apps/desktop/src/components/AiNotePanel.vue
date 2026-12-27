@@ -30,6 +30,7 @@ const selectedProfileId = ref<string>("");
 const customInstruction = ref("");
 const showRegenerateDrawer = ref(false);
 const showInsertDrawer = ref(false);
+const showComposerOptions = ref(false);
 const extraPrompt = ref("");
 const extraFrameTs = ref("");
 
@@ -41,7 +42,8 @@ const noteViewMode = ref<"smart" | "source">("smart");
 const sourceDraft = ref("");
 const sourceDirty = ref(false);
 const deleteNoteConfirm = ref<SessionNoteRow | null>(null);
-const termsExpanded = ref(false);
+type IntelSection = "highlights" | "tasks" | "terms" | "outline";
+const openIntelSection = ref<IntelSection | null>(null);
 const articleEl = ref<HTMLElement | null>(null);
 const lightboxImage = ref<{ src: string; alt: string } | null>(null);
 
@@ -109,6 +111,23 @@ const structured = computed(() => currentNote.value?.structured ?? null);
 const doneTaskCount = computed(
   () => structured.value?.action_items.filter((item) => item.done).length ?? 0,
 );
+const hasHighlights = computed(() => (structured.value?.highlights?.length ?? 0) > 0);
+const hasTasks = computed(() => (structured.value?.action_items?.length ?? 0) > 0);
+const hasTerms = computed(() => (structured.value?.terms?.length ?? 0) > 0);
+const hasOutline = computed(() => rendered.value.outline.length >= 2);
+const composerVisualSummary = computed(() => {
+  const parts: string[] = [];
+  if (props.hasVideoSource && includeKeyframes.value) parts.push("视频关键帧");
+  if (includeMermaid.value) parts.push("流程图");
+  if (includeAiImages.value) parts.push("AI 配图");
+  return parts.length > 0
+    ? `已开启视觉增强：${parts.join("、")}`
+    : "未开启视觉增强，仅整理文字";
+});
+
+function toggleIntelSection(section: IntelSection): void {
+  openIntelSection.value = openIntelSection.value === section ? null : section;
+}
 const activeProfileDisplay = computed(() => {
   const chosen =
     (selectedProfileId.value &&
@@ -133,6 +152,7 @@ watch(
     sourceDirty.value = false;
     noteViewMode.value = "smart";
     showRegenerateDrawer.value = false;
+    openIntelSection.value = null;
   },
   { immediate: true },
 );
@@ -413,82 +433,100 @@ defineExpose({ startGenerate, currentNote });
           自动提炼摘要、章节结构、可勾选待办，并保留可点击直跳原文的时间戳。
         </p>
 
-        <div class="segmented" role="group" aria-label="整理风格">
+        <template v-if="ai.hasConfiguredProvider">
+          <div class="segmented" role="group" aria-label="整理风格">
+            <button
+              v-for="opt in AI_TEMPLATE_OPTIONS"
+              :key="opt.value"
+              type="button"
+              class="segmented-item"
+              :class="{ active: selectedTemplate === opt.value }"
+              :aria-pressed="selectedTemplate === opt.value"
+              @click="selectedTemplate = opt.value"
+            >
+              {{ opt.label }}
+            </button>
+          </div>
+
+          <div class="ai-composer-options">
+            <button
+              class="btn-link-inline composer-options-toggle"
+              type="button"
+              :aria-expanded="showComposerOptions"
+              @click="showComposerOptions = !showComposerOptions"
+            >
+              {{ showComposerOptions ? "收起整理选项" : "整理选项" }}
+              <span aria-hidden="true">{{ showComposerOptions ? "▴" : "▾" }}</span>
+            </button>
+            <p v-if="!showComposerOptions" class="field-hint composer-options-summary">
+              {{ composerVisualSummary }}
+            </p>
+            <template v-if="showComposerOptions">
+              <input
+                v-model="customInstruction"
+                class="input ai-composer-input"
+                type="text"
+                placeholder="可选补充要求（如：提炼关键命令、对比优缺点、保留英文术语）"
+              />
+              <div class="visual-chips-row">
+                <label
+                  v-if="props.hasVideoSource"
+                  class="visual-chip"
+                  :class="{ active: includeKeyframes }"
+                >
+                  <input v-model="includeKeyframes" type="checkbox" />
+                  <span>视频原画关键帧</span>
+                </label>
+                <label class="visual-chip" :class="{ active: includeMermaid }">
+                  <input v-model="includeMermaid" type="checkbox" />
+                  <span>矢量流程图</span>
+                </label>
+                <label class="visual-chip" :class="{ active: includeAiImages }">
+                  <input :checked="includeAiImages" type="checkbox" @change="onAiImagesToggle" />
+                  <span>AI 文生配图{{ ai.config.image_gen?.enabled ? "（Magpie）" : "" }}</span>
+                </label>
+              </div>
+            </template>
+          </div>
+
+          <div class="ai-composer-actions">
+            <button
+              class="btn btn-primary btn-large"
+              type="button"
+              :disabled="props.segmentCount === 0 || ai.generating"
+              @click="startGenerate"
+            >
+              <svg
+                class="icon-svg"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2L12 3z" />
+              </svg>
+              开始 AI 整理
+            </button>
+          </div>
+
+          <div class="ai-composer-model-line">
+            <span class="field-hint">当前模型：{{ activeProfileDisplay }}</span>
+            <button class="btn-link-inline" type="button" @click="ai.openConfigModal()">
+              切换模型
+            </button>
+          </div>
+        </template>
+
+        <div v-else class="ai-composer-actions">
           <button
-            v-for="opt in AI_TEMPLATE_OPTIONS"
-            :key="opt.value"
-            type="button"
-            class="segmented-item"
-            :class="{ active: selectedTemplate === opt.value }"
-            :aria-pressed="selectedTemplate === opt.value"
-            @click="selectedTemplate = opt.value"
-          >
-            {{ opt.label }}
-          </button>
-        </div>
-
-        <input
-          v-model="customInstruction"
-          class="input ai-composer-input"
-          type="text"
-          placeholder="可选补充要求（如：提炼关键命令、对比优缺点、保留英文术语）"
-        />
-
-        <div class="visual-chips-row">
-          <label
-            v-if="props.hasVideoSource"
-            class="visual-chip"
-            :class="{ active: includeKeyframes }"
-          >
-            <input v-model="includeKeyframes" type="checkbox" />
-            <span>视频原画关键帧</span>
-          </label>
-          <label class="visual-chip" :class="{ active: includeMermaid }">
-            <input v-model="includeMermaid" type="checkbox" />
-            <span>矢量流程图</span>
-          </label>
-          <label class="visual-chip" :class="{ active: includeAiImages }">
-            <input :checked="includeAiImages" type="checkbox" @change="onAiImagesToggle" />
-            <span>AI 文生配图{{ ai.config.image_gen?.enabled ? "（Magpie）" : "" }}</span>
-          </label>
-        </div>
-
-        <div class="ai-composer-actions">
-          <button
-            v-if="!ai.hasConfiguredProvider"
             class="btn btn-primary btn-large"
             type="button"
             @click="ai.openConfigModal()"
           >
-            先配置 AI 模型
-          </button>
-          <button
-            v-else
-            class="btn btn-primary btn-large"
-            type="button"
-            :disabled="props.segmentCount === 0 || ai.generating"
-            @click="startGenerate"
-          >
-            <svg
-              class="icon-svg"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.8"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              aria-hidden="true"
-            >
-              <path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2L12 3z" />
-            </svg>
-            开始 AI 整理
-          </button>
-        </div>
-
-        <div class="ai-composer-model-line">
-          <span class="field-hint">当前模型：{{ activeProfileDisplay }}</span>
-          <button class="btn-link-inline" type="button" @click="ai.openConfigModal()">
-            切换模型
+            配置 AI 模型
           </button>
         </div>
       </div>
@@ -540,27 +578,50 @@ defineExpose({ startGenerate, currentNote });
               源码
             </button>
           </div>
-          <button
-            class="btn btn-ghost btn-small"
-            type="button"
-            @click="showInsertDrawer = !showInsertDrawer; showRegenerateDrawer = false"
-          >
-            + 补图
-          </button>
-          <button
-            class="btn btn-ghost btn-small"
-            type="button"
-            @click="showRegenerateDrawer = !showRegenerateDrawer; showInsertDrawer = false"
-          >
-            {{ showRegenerateDrawer ? "收起" : "重新整理" }}
-          </button>
-          <button
-            class="btn btn-ghost btn-small"
-            type="button"
-            @click="deleteNoteConfirm = currentNote"
-          >
-            删除
-          </button>
+          <template v-if="noteViewMode === 'source'">
+            <span class="field-hint source-dirty-hint">
+              {{ sourceDirty ? "有未保存修改" : "支持标准 Markdown 与 [mm:ss] 时间戳" }}
+            </span>
+            <button
+              class="btn btn-ghost btn-small"
+              type="button"
+              :disabled="ai.savingNote"
+              @click="discardSourceEdits"
+            >
+              取消
+            </button>
+            <button
+              class="btn btn-primary btn-small"
+              type="button"
+              :disabled="ai.savingNote || !sourceDirty"
+              @click="saveSourceEdits"
+            >
+              {{ ai.savingNote ? "保存中…" : "保存修改" }}
+            </button>
+          </template>
+          <template v-else>
+            <button
+              class="btn btn-ghost btn-small"
+              type="button"
+              @click="showInsertDrawer = !showInsertDrawer; showRegenerateDrawer = false"
+            >
+              + 补图
+            </button>
+            <button
+              class="btn btn-ghost btn-small"
+              type="button"
+              @click="showRegenerateDrawer = !showRegenerateDrawer; showInsertDrawer = false"
+            >
+              {{ showRegenerateDrawer ? "收起" : "重新整理" }}
+            </button>
+            <button
+              class="btn btn-ghost btn-small"
+              type="button"
+              @click="deleteNoteConfirm = currentNote"
+            >
+              删除此笔记
+            </button>
+          </template>
         </div>
       </div>
 
@@ -650,73 +711,98 @@ defineExpose({ startGenerate, currentNote });
       <template v-if="noteViewMode === 'smart'">
         <div class="intel-dashboard">
           <div v-if="currentNote.summary" class="intel-tldr">
-            <span class="intel-card-label">摘要</span>
+            <span class="intel-summary-label">摘要</span>
             <p class="intel-tldr-text">{{ currentNote.summary }}</p>
           </div>
 
           <div
-            v-if="(structured?.highlights?.length ?? 0) > 0 || (structured?.action_items?.length ?? 0) > 0"
-            class="intel-cards-grid"
+            v-if="hasHighlights || hasTasks || hasTerms || hasOutline"
+            class="intel-pill-row"
+            role="tablist"
+            aria-label="笔记概览"
           >
-            <div v-if="(structured?.highlights?.length ?? 0) > 0" class="intel-card">
-              <div class="intel-card-head">
-                <span class="intel-card-label">要点</span>
-                <span class="field-hint num">{{ structured!.highlights.length }}</span>
-              </div>
-              <ul class="intel-bullets">
-                <li v-for="(hl, idx) in structured!.highlights" :key="idx">{{ hl }}</li>
-              </ul>
-            </div>
-
-            <div v-if="(structured?.action_items?.length ?? 0) > 0" class="intel-card">
-              <div class="intel-card-head">
-                <span class="intel-card-label">待办</span>
-                <span class="field-hint num">
-                  {{ doneTaskCount }} / {{ structured!.action_items.length }}
-                </span>
-              </div>
-              <ul class="intel-tasks">
-                <li
-                  v-for="(item, idx) in structured!.action_items"
-                  :key="idx"
-                  class="intel-task-row"
-                  :class="{ done: item.done }"
-                >
-                  <label class="intel-task-label">
-                    <input
-                      type="checkbox"
-                      :checked="item.done"
-                      @change="toggleStructuredAction(idx)"
-                    />
-                    <span>{{ item.text }}</span>
-                  </label>
-                  <button
-                    v-if="item.timestamp_ms !== null && item.timestamp_ms !== undefined"
-                    type="button"
-                    class="md-ts-pill num"
-                    @click="emit('jump-timestamp', item.timestamp_ms)"
-                  >
-                    {{ formatTimestamp(item.timestamp_ms) }}
-                  </button>
-                </li>
-              </ul>
-            </div>
+            <button
+              v-if="hasHighlights"
+              type="button"
+              role="tab"
+              class="intel-pill"
+              :class="{ active: openIntelSection === 'highlights' }"
+              :aria-selected="openIntelSection === 'highlights'"
+              @click="toggleIntelSection('highlights')"
+            >
+              核心要点 <span class="num">{{ structured!.highlights.length }}</span>
+            </button>
+            <button
+              v-if="hasTasks"
+              type="button"
+              role="tab"
+              class="intel-pill"
+              :class="{ active: openIntelSection === 'tasks' }"
+              :aria-selected="openIntelSection === 'tasks'"
+              @click="toggleIntelSection('tasks')"
+            >
+              待办 <span class="num">{{ doneTaskCount }}/{{ structured!.action_items.length }}</span>
+            </button>
+            <button
+              v-if="hasTerms"
+              type="button"
+              role="tab"
+              class="intel-pill"
+              :class="{ active: openIntelSection === 'terms' }"
+              :aria-selected="openIntelSection === 'terms'"
+              @click="toggleIntelSection('terms')"
+            >
+              术语表 <span class="num">{{ structured!.terms.length }}</span>
+            </button>
+            <button
+              v-if="hasOutline"
+              type="button"
+              role="tab"
+              class="intel-pill"
+              :class="{ active: openIntelSection === 'outline' }"
+              :aria-selected="openIntelSection === 'outline'"
+              @click="toggleIntelSection('outline')"
+            >
+              目录 <span class="num">{{ rendered.outline.length }}</span>
+            </button>
           </div>
 
-          <div v-if="(structured?.terms?.length ?? 0) > 0" class="intel-card intel-terms-card">
-            <div class="intel-card-head">
-              <span class="intel-card-label">
-                术语速查（{{ structured!.terms.length }}）
-              </span>
-              <button
-                class="btn btn-ghost btn-small"
-                type="button"
-                @click="termsExpanded = !termsExpanded"
+          <div v-if="openIntelSection === 'highlights'" class="intel-panel">
+            <ul class="intel-bullets">
+              <li v-for="(hl, idx) in structured!.highlights" :key="idx">{{ hl }}</li>
+            </ul>
+          </div>
+
+          <div v-if="openIntelSection === 'tasks'" class="intel-panel">
+            <ul class="intel-tasks">
+              <li
+                v-for="(item, idx) in structured!.action_items"
+                :key="idx"
+                class="intel-task-row"
+                :class="{ done: item.done }"
               >
-                {{ termsExpanded ? "收起" : "展开" }}
-              </button>
-            </div>
-            <dl v-if="termsExpanded" class="intel-terms-grid">
+                <label class="intel-task-label">
+                  <input
+                    type="checkbox"
+                    :checked="item.done"
+                    @change="toggleStructuredAction(idx)"
+                  />
+                  <span>{{ item.text }}</span>
+                </label>
+                <button
+                  v-if="item.timestamp_ms !== null && item.timestamp_ms !== undefined"
+                  type="button"
+                  class="md-ts-pill num"
+                  @click="emit('jump-timestamp', item.timestamp_ms)"
+                >
+                  {{ formatTimestamp(item.timestamp_ms) }}
+                </button>
+              </li>
+            </ul>
+          </div>
+
+          <div v-if="openIntelSection === 'terms'" class="intel-panel">
+            <dl class="intel-terms-grid">
               <div v-for="(t, idx) in structured!.terms" :key="idx" class="intel-term-item">
                 <dt>{{ t.term }}</dt>
                 <dd>{{ t.definition }}</dd>
@@ -725,11 +811,10 @@ defineExpose({ startGenerate, currentNote });
           </div>
 
           <nav
-            v-if="rendered.outline.length >= 2"
-            class="intel-outline"
+            v-if="openIntelSection === 'outline'"
+            class="intel-panel intel-outline"
             aria-label="目录"
           >
-            <span class="intel-outline-label">目录</span>
             <button
               v-for="h in rendered.outline"
               :key="h.id"
@@ -772,29 +857,6 @@ defineExpose({ startGenerate, currentNote });
           aria-label="编辑 Markdown 源码"
           @input="sourceDirty = true"
         ></textarea>
-        <div class="ai-source-foot">
-          <span class="field-hint">
-            {{ sourceDirty ? "有未保存修改" : "支持标准 Markdown 与 [mm:ss] 时间戳" }}
-          </span>
-          <div class="ai-source-actions">
-            <button
-              class="btn btn-ghost btn-small"
-              type="button"
-              :disabled="ai.savingNote"
-              @click="discardSourceEdits"
-            >
-              取消
-            </button>
-            <button
-              class="btn btn-primary btn-small"
-              type="button"
-              :disabled="ai.savingNote || !sourceDirty"
-              @click="saveSourceEdits"
-            >
-              {{ ai.savingNote ? "保存中…" : "保存修改" }}
-            </button>
-          </div>
-        </div>
       </div>
     </div>
 
