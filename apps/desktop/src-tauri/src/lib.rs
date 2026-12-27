@@ -66,6 +66,7 @@ pub fn run() {
             commands::discard_unsaved,
             commands::ack_render,
             commands::list_sessions,
+            commands::rename_session,
             commands::get_snapshot,
             commands::get_changes,
             commands::list_revisions,

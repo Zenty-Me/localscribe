@@ -23,12 +23,14 @@ import type {
   PathGrant,
   PickExportTargetReq,
   PickModelSourceReq,
+  RenameSessionReq,
   ResumeSessionReq,
   RevisionRow,
   RuntimeStatus,
   SelectRevisionReq,
   SessionListPage,
   SessionOpReq,
+  SessionRow,
   SnapshotPage,
   StartSessionReq,
   StatusPayload,
@@ -73,6 +75,8 @@ export class MockTransport implements IpcTransport {
 
   sessionListQueue: SessionListPage[] = [];
   listSessionsRequests: ListSessionsReq[] = [];
+  renameSessionImpl: ((req: RenameSessionReq) => Promise<SessionRow>) | null = null;
+  renameSessionRequests: RenameSessionReq[] = [];
   revisionsByKey: Record<string, RevisionRow[]> = {};
   listRevisionsRequests: ListRevisionsReq[] = [];
   editSegmentImpl: ((req: EditSegmentReq) => Promise<EditSegmentOutcome>) | null = null;
@@ -204,6 +208,30 @@ export class MockTransport implements IpcTransport {
   async listSessions(req: ListSessionsReq): Promise<SessionListPage> {
     this.listSessionsRequests.push(req);
     return this.sessionListQueue.shift() ?? { sessions: [], next_cursor: null };
+  }
+
+  async renameSession(req: RenameSessionReq): Promise<SessionRow> {
+    this.renameSessionRequests.push(req);
+    if (this.renameSessionImpl) return this.renameSessionImpl(req);
+    return {
+      ...makeBootstrap().models[0] ? {
+        id: req.session_id,
+        title: req.title.trim(),
+        started_utc: "2026-12-01T10:00:00Z",
+        ended_utc: "2026-12-01T10:05:00Z",
+        status: "completed" as const,
+        model_id: "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25",
+        model_version: "2026-03-25-68818b23",
+        precision: "int8" as const,
+        backend: "cuda" as const,
+        last_seq: "2",
+        last_committed_ms: 1000,
+        segment_count: 1,
+        gap_count: 0,
+        end_reason: "stop",
+        preview_text: null,
+      } : null!,
+    };
   }
 
   async getSnapshot(req: GetSnapshotReq): Promise<SnapshotPage> {

@@ -230,9 +230,10 @@ fn other_ipc_requests_round_trip_snake_case() {
     assert_eq!(
         serde_json::to_value(ListSessionsReq {
             cursor: None,
-            limit: None
+            limit: None,
+            query: None,
         })
         .expect("list"),
-        serde_json::json!({"cursor": null, "limit": null})
+        serde_json::json!({"cursor": null, "limit": null, "query": null})
     );
 }

@@ -86,6 +86,17 @@ pub struct AckRenderReq {
 pub struct ListSessionsReq {
     pub cursor: Option<String>,
     pub limit: Option<u16>,
+    #[serde(default)]
+    pub query: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct RenameSessionReq {
+    pub session_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub op_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -338,10 +349,21 @@ pub fn list_sessions(
     state: State<'_, Arc<AppState>>,
     req: ListSessionsReq,
 ) -> AppResult<SessionListPage> {
-    state.controller.list_sessions(
+    state.controller.search_sessions(
+        req.query.as_deref(),
         req.cursor.as_deref(),
         req.limit.unwrap_or(DEFAULT_LIST_LIMIT),
     )
+}
+
+#[tauri::command(async)]
+pub fn rename_session(
+    state: State<'_, Arc<AppState>>,
+    req: RenameSessionReq,
+) -> AppResult<localscribe_protocol::SessionRow> {
+    state
+        .controller
+        .rename_session(&req.session_id, req.title, req.op_id)
 }
 
 #[tauri::command(async)]

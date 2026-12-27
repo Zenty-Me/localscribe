@@ -280,11 +280,14 @@ const SPEED_OPTIONS = [
   { label: "2.0×", value: 200 },
 ] as const;
 
+const sessionTitleInput = ref("");
+
 async function start(): Promise<void> {
   if (!canStart.value) return;
   const active = app.activeModel;
   if (!active) return;
   starting.value = true;
+  const customTitle = sessionTitleInput.value.trim();
   try {
     await session.startSession({
       device: deviceChoice(),
@@ -292,7 +295,9 @@ async function start(): Promise<void> {
       precision: active.variant.precision,
       asrThreads: app.preferences.asrThreads,
       playbackSpeedX100: app.preferences.playbackSpeedX100,
+      title: customTitle || null,
     });
+    sessionTitleInput.value = "";
   } catch (e) {
     app.pushToast(`开始转写失败：${toAppError(e).message}`, "error");
   } finally {
@@ -478,6 +483,18 @@ function dismissConflict(): void {
           <p v-if="app.devicesError" class="field-hint field-hint-error">
             设备列表刷新失败：{{ app.devicesError.message }}
           </p>
+          <div class="live-title-row">
+            <label class="field-label" for="live-title">会话标题（可选）</label>
+            <input
+              id="live-title"
+              v-model="sessionTitleInput"
+              class="input live-title-input"
+              type="text"
+              maxlength="120"
+              :disabled="captureLocked"
+              placeholder="留空则按第一句字幕自动命名"
+            />
+          </div>
         </div>
 
         <div class="control-block model-block">

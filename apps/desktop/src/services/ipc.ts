@@ -23,12 +23,14 @@ import type {
   PathGrant,
   PickExportTargetReq,
   PickModelSourceReq,
+  RenameSessionReq,
   ResumeSessionReq,
   RevisionRow,
   RuntimeStatus,
   SelectRevisionReq,
   SessionListPage,
   SessionOpReq,
+  SessionRow,
   SnapshotPage,
   StartSessionReq,
   StatusPayload,
@@ -54,6 +56,7 @@ export interface IpcTransport {
   discardUnsaved(): Promise<number>;
   ackRender(req: AckRenderReq): Promise<void>;
   listSessions(req: ListSessionsReq): Promise<SessionListPage>;
+  renameSession(req: RenameSessionReq): Promise<SessionRow>;
   getSnapshot(req: GetSnapshotReq): Promise<SnapshotPage>;
   getChanges(req: GetChangesReq): Promise<WireEvent[]>;
   listRevisions(req: ListRevisionsReq): Promise<RevisionRow[]>;
@@ -196,6 +199,10 @@ class TauriIpcTransport implements IpcTransport {
 
   listSessions(req: ListSessionsReq): Promise<SessionListPage> {
     return invoke<SessionListPage>("list_sessions", { req });
+  }
+
+  renameSession(req: RenameSessionReq): Promise<SessionRow> {
+    return invoke<SessionRow>("rename_session", { req });
   }
 
   getSnapshot(req: GetSnapshotReq): Promise<SnapshotPage> {

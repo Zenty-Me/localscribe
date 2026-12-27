@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { useAppStore } from "@/stores/app";
 import { useHistoryStore } from "@/stores/history";
 import { useSessionStore } from "@/stores/session";
@@ -8,10 +8,12 @@ import {
   backendDisplayLabel,
   cutReasonLabel,
   formatDateTime,
+  formatDurationShort,
   formatTimestamp,
   precisionLabel,
   sessionStatusBadgeClass,
   sessionStatusLabel,
+  shortModelName,
 } from "@/services/format";
 import type { ExportFormat, SegmentRow, SessionRow } from "@/types/protocol";
 import ConfirmDialog from "@/components/ConfirmDialog.vue";
@@ -30,6 +32,20 @@ const EXPORT_FORMATS: ReadonlyArray<{ format: ExportFormat; label: string }> = [
   { format: "srt", label: "SRT" },
 ];
 
+type ListFilter = "all" | "non_empty" | "empty";
+
+const searchInput = ref(history.searchQuery);
+const filterMode = ref<ListFilter>("all");
+const batchMode = ref(false);
+const selectedBatchIds = ref<string[]>([]);
+const batchDeleteConfirm = ref<{ ids: string[]; label: string } | null>(null);
+
+const renamingTitle = ref(false);
+const titleDraft = ref("");
+const titleError = ref<string | null>(null);
+const titleInputEl = ref<HTMLInputElement | null>(null);
+
+const detailSearch = ref("");
 const editingId = ref<string | null>(null);
 const editText = ref("");
 const editError = ref<string | null>(null);
@@ -38,15 +54,243 @@ const deleteTarget = ref<SessionRow | null>(null);
 const deleteBusy = ref(false);
 const exportingFormat = ref<ExportFormat | null>(null);
 
+let searchTimer: number | null = null;
+
+function isSessionActive(entry: SessionRow): boolean {
+  return (
+    entry.status === "loading" ||
+    entry.status === "live" ||
+    entry.status === "pausing" ||
+    entry.status === "paused" ||
+    entry.status === "stopping"
+  );
+}
+
+const emptySessions = computed(() =>
+  history.sessions.filter((s) => s.segment_count === 0 && !isSessionActive(s)),
+);
+
+const nonEmptyCount = computed(
+  () => history.sessions.filter((s) => s.segment_count > 0).length,
+);
+
+const filteredSessions = computed(() => {
+  switch (filterMode.value) {
+    case "non_empty":
+      return history.sessions.filter((s) => s.segment_count > 0);
+    case "empty":
+      return history.sessions.filter((s) => s.segment_count === 0);
+    default:
+      return history.sessions;
+  }
+});
+
+const selectableBatchIds = computed(() =>
+  filteredSessions.value.filter((s) => !isSessionActive(s)).map((s) => s.id),
+);
+
+const allVisibleSelected = computed(
+  () =>
+    selectableBatchIds.value.length > 0 &&
+    selectableBatchIds.value.every((id) => selectedBatchIds.value.includes(id)),
+);
+
+const filteredSegments = computed(() => {
+  const q = detailSearch.value.trim().toLowerCase();
+  if (!q) return history.segments;
+  return history.segments.filter((seg) => seg.text.toLowerCase().includes(q));
+});
+
 const revisionSegment = computed<SegmentRow | null>(() => {
   const id = history.revisionsSegmentId;
   if (!id) return null;
   return history.segments.find((segment) => segment.segment_id === id) ?? null;
 });
 
-onMounted(() => {
-  void history.loadSessions(true);
+watch(searchInput, (value) => {
+  if (searchTimer !== null) window.clearTimeout(searchTimer);
+  searchTimer = window.setTimeout(() => {
+    void runSearch(value);
+  }, 220);
 });
+
+watch(
+  () => history.selectedSessionId,
+  () => {
+    renamingTitle.value = false;
+    titleError.value = null;
+    detailSearch.value = "";
+    cancelEdit();
+  },
+);
+
+onMounted(async () => {
+  await history.loadSessions(true);
+  autoSelectIfNeeded();
+});
+
+onUnmounted(() => {
+  if (searchTimer !== null) window.clearTimeout(searchTimer);
+});
+
+function autoSelectIfNeeded(): void {
+  const list = filteredSessions.value;
+  if (list.length === 0) return;
+  const currentStillPresent =
+    history.selectedSessionId !== null &&
+    history.sessions.some((s) => s.id === history.selectedSessionId);
+  if (!currentStillPresent) {
+    void history.selectSession(list[0].id);
+  }
+}
+
+async function runSearch(value: string): Promise<void> {
+  await history.setSearchQuery(value);
+  selectedBatchIds.value = selectedBatchIds.value.filter((id) =>
+    history.sessions.some((s) => s.id === id),
+  );
+  autoSelectIfNeeded();
+}
+
+function clearSearch(): void {
+  searchInput.value = "";
+  if (searchTimer !== null) {
+    window.clearTimeout(searchTimer);
+    searchTimer = null;
+  }
+  void runSearch("");
+}
+
+async function refreshList(): Promise<void> {
+  await history.loadSessions(true);
+  autoSelectIfNeeded();
+}
+
+function toggleBatchMode(): void {
+  batchMode.value = !batchMode.value;
+  if (!batchMode.value) selectedBatchIds.value = [];
+}
+
+function toggleBatchItem(id: string): void {
+  if (selectedBatchIds.value.includes(id)) {
+    selectedBatchIds.value = selectedBatchIds.value.filter((x) => x !== id);
+  } else {
+    selectedBatchIds.value = [...selectedBatchIds.value, id];
+  }
+}
+
+function toggleSelectAllVisible(): void {
+  if (allVisibleSelected.value) {
+    selectedBatchIds.value = [];
+  } else {
+    selectedBatchIds.value = [...selectableBatchIds.value];
+  }
+}
+
+function askBatchDeleteSelected(): void {
+  if (selectedBatchIds.value.length === 0) return;
+  batchDeleteConfirm.value = {
+    ids: [...selectedBatchIds.value],
+    label: `确定批量删除所选的 ${selectedBatchIds.value.length} 条历史会话及其全部字幕与修订记录？此操作不可恢复。`,
+  };
+}
+
+function askCleanupEmpty(): void {
+  const ids = emptySessions.value.map((s) => s.id);
+  if (ids.length === 0) return;
+  batchDeleteConfirm.value = {
+    ids,
+    label: `确定清理全部 ${ids.length} 条无字幕的空会话（0 段）？此操作不可恢复。`,
+  };
+}
+
+function cancelBatchDelete(): void {
+  if (!deleteBusy.value) batchDeleteConfirm.value = null;
+}
+
+async function confirmBatchDelete(): Promise<void> {
+  const target = batchDeleteConfirm.value;
+  if (!target) return;
+  deleteBusy.value = true;
+  try {
+    await history.deleteSessionsBatch(target.ids);
+    selectedBatchIds.value = selectedBatchIds.value.filter((id) => !target.ids.includes(id));
+    batchDeleteConfirm.value = null;
+    if (selectedBatchIds.value.length === 0) batchMode.value = false;
+    autoSelectIfNeeded();
+  } finally {
+    deleteBusy.value = false;
+  }
+}
+
+function onCardClick(entry: SessionRow): void {
+  if (batchMode.value) {
+    if (!isSessionActive(entry)) toggleBatchItem(entry.id);
+    return;
+  }
+  void history.selectSession(entry.id);
+}
+
+async function startRename(): Promise<void> {
+  const current = history.snapshotSession;
+  if (!current) return;
+  titleDraft.value = current.title === "未命名会话" ? "" : current.title;
+  titleError.value = null;
+  renamingTitle.value = true;
+  await nextTick();
+  titleInputEl.value?.focus();
+  titleInputEl.value?.select();
+}
+
+function cancelRename(): void {
+  renamingTitle.value = false;
+  titleDraft.value = "";
+  titleError.value = null;
+}
+
+async function saveRename(): Promise<void> {
+  const current = history.snapshotSession;
+  if (!current || history.renaming) return;
+  const trimmed = titleDraft.value.trim();
+  if (!trimmed) {
+    titleError.value = "标题不能为空";
+    return;
+  }
+  if (trimmed.length > 120) {
+    titleError.value = "标题不能超过 120 个字符";
+    return;
+  }
+  titleError.value = null;
+  try {
+    await history.renameSession(current.id, trimmed);
+    renamingTitle.value = false;
+  } catch (e) {
+    titleError.value = toAppError(e).message;
+  }
+}
+
+async function copyText(text: string, successMessage: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text);
+    app.pushToast(successMessage, "success");
+  } catch {
+    app.pushToast("复制到剪贴板失败，请手动选中复制", "error");
+  }
+}
+
+function copyFullTranscript(): void {
+  const list = history.segments;
+  if (list.length === 0) {
+    app.pushToast("当前会话暂无可复制的字幕内容", "info");
+    return;
+  }
+  const full = list.map((s) => s.text).join("\n");
+  void copyText(full, `已复制全部 ${list.length} 段字幕`);
+}
+
+function copySingleSegment(segment: SegmentRow): void {
+  void copyText(segment.text, "已复制该段字幕");
+}
 
 function retryDetail(): void {
   const id = history.selectedSessionId;
@@ -151,6 +395,10 @@ async function selectRevision(rev: number): Promise<void> {
 }
 
 function askDelete(entry: SessionRow): void {
+  if (isSessionActive(entry)) {
+    app.pushToast("进行中的会话不能删除，请先停止转写", "info");
+    return;
+  }
   deleteTarget.value = entry;
 }
 
@@ -167,6 +415,7 @@ async function confirmDelete(): Promise<void> {
   try {
     await history.deleteSession(target.id, expected);
     deleteTarget.value = null;
+    autoSelectIfNeeded();
   } catch {
     // 错误已由 store 写入 actionError 并弹出 Toast
   } finally {
@@ -181,17 +430,35 @@ async function confirmDelete(): Promise<void> {
       <div>
         <h1 class="view-title">历史记录</h1>
         <p class="view-subtitle">
-          浏览已保存的转写会话，分页加载完整字幕，编辑段落、对比修订并导出。
+          搜索、重命名、清理与批量管理历史转写会话，支持全文复制、段落修订与多格式导出。
         </p>
       </div>
       <div class="view-actions">
         <button
-          class="btn btn-ghost"
+          v-if="emptySessions.length > 0"
+          class="btn btn-ghost btn-small"
+          type="button"
+          :disabled="history.deleting"
+          @click="askCleanupEmpty"
+        >
+          清理空会话（{{ emptySessions.length }}）
+        </button>
+        <button
+          class="btn btn-small"
+          :class="batchMode ? 'btn-primary' : 'btn-ghost'"
+          type="button"
+          :disabled="history.sessions.length === 0"
+          @click="toggleBatchMode"
+        >
+          {{ batchMode ? "退出批量管理" : "批量管理" }}
+        </button>
+        <button
+          class="btn btn-ghost btn-small"
           type="button"
           :disabled="history.loadingList"
-          @click="history.loadSessions(true)"
+          @click="refreshList"
         >
-          {{ history.loadingList ? "正在刷新…" : "刷新会话列表" }}
+          {{ history.loadingList ? "正在刷新…" : "刷新" }}
         </button>
       </div>
     </header>
@@ -200,8 +467,79 @@ async function confirmDelete(): Promise<void> {
       <aside class="panel session-list-panel" aria-label="历史会话列表">
         <header class="panel-header">
           <h2 class="panel-title">历史会话</h2>
-          <span class="badge badge-neutral num">{{ history.sessions.length }} 条已加载</span>
+          <span class="badge badge-neutral num">
+            {{ filteredSessions.length }} / {{ history.sessions.length }}
+          </span>
         </header>
+
+        <div class="history-list-controls">
+          <div class="search-box">
+            <input
+              v-model="searchInput"
+              class="input search-input"
+              type="search"
+              placeholder="搜索标题或字幕关键词…"
+              aria-label="搜索历史会话"
+            />
+            <button
+              v-if="searchInput"
+              class="search-clear"
+              type="button"
+              aria-label="清空搜索"
+              @click="clearSearch"
+            >
+              ×
+            </button>
+          </div>
+
+          <div class="filter-pills" role="group" aria-label="会话筛选">
+            <button
+              type="button"
+              class="filter-pill"
+              :class="{ active: filterMode === 'all' }"
+              @click="filterMode = 'all'"
+            >
+              全部 <span class="num">{{ history.sessions.length }}</span>
+            </button>
+            <button
+              type="button"
+              class="filter-pill"
+              :class="{ active: filterMode === 'non_empty' }"
+              @click="filterMode = 'non_empty'"
+            >
+              有字幕 <span class="num">{{ nonEmptyCount }}</span>
+            </button>
+            <button
+              type="button"
+              class="filter-pill"
+              :class="{ active: filterMode === 'empty' }"
+              @click="filterMode = 'empty'"
+            >
+              空会话 <span class="num">{{ emptySessions.length }}</span>
+            </button>
+          </div>
+
+          <div v-if="batchMode" class="batch-toolbar">
+            <label class="batch-check-all">
+              <input
+                type="checkbox"
+                :checked="allVisibleSelected"
+                :disabled="selectableBatchIds.length === 0"
+                @change="toggleSelectAllVisible"
+              />
+              <span>全选（{{ selectedBatchIds.length }}）</span>
+            </label>
+            <button
+              class="btn btn-danger btn-small"
+              type="button"
+              :disabled="selectedBatchIds.length === 0 || history.deleting"
+              @click="askBatchDeleteSelected"
+            >
+              删除所选（{{ selectedBatchIds.length }}）
+            </button>
+          </div>
+        </div>
+
         <div class="session-list-body">
           <div v-if="history.listError" class="banner banner-danger" role="alert">
             <span>{{ history.listError.message }} [{{ history.listError.code }}]</span>
@@ -221,32 +559,91 @@ async function confirmDelete(): Promise<void> {
             正在加载会话列表…
           </div>
           <div
-            v-else-if="!history.loadingList && history.sessions.length === 0"
+            v-else-if="!history.loadingList && filteredSessions.length === 0"
             class="empty-inline"
           >
-            暂无历史会话。完成一次实时转写后，会话会出现在这里。
+            <template v-if="searchInput.trim()">
+              没有匹配「{{ searchInput.trim() }}」的历史会话。
+            </template>
+            <template v-else-if="filterMode === 'empty'">
+              当前没有 0 段的空会话。
+            </template>
+            <template v-else-if="filterMode === 'non_empty'">
+              当前没有包含字幕的会话。
+            </template>
+            <template v-else>
+              暂无历史会话。完成一次实时转写后，会话会自动保存在这里。
+            </template>
           </div>
+
           <ul v-else class="session-list">
-            <li v-for="entry in history.sessions" :key="entry.id">
-              <button
-                type="button"
+            <li
+              v-for="entry in filteredSessions"
+              :key="entry.id"
+              class="session-list-item"
+            >
+              <div
                 class="session-card"
-                :class="{ selected: entry.id === history.selectedSessionId }"
-                :aria-pressed="entry.id === history.selectedSessionId"
-                @click="history.selectSession(entry.id)"
+                :class="{
+                  selected: !batchMode && entry.id === history.selectedSessionId,
+                  checked: batchMode && selectedBatchIds.includes(entry.id),
+                }"
+                role="button"
+                tabindex="0"
+                @click="onCardClick(entry)"
+                @keydown.enter.prevent="onCardClick(entry)"
+                @keydown.space.prevent="onCardClick(entry)"
               >
-                <span class="session-card-title">{{ entry.title || "未命名会话" }}</span>
-                <span class="session-card-meta num">{{ formatDateTime(entry.started_utc) }}</span>
-                <span class="session-card-badges">
+                <div class="session-card-top">
+                  <input
+                    v-if="batchMode"
+                    type="checkbox"
+                    class="session-checkbox"
+                    :checked="selectedBatchIds.includes(entry.id)"
+                    :disabled="isSessionActive(entry)"
+                    :aria-label="`选择会话 ${entry.title || '未命名会话'}`"
+                    @click.stop
+                    @change="toggleBatchItem(entry.id)"
+                  />
+                  <span class="session-card-title">{{ entry.title || "未命名会话" }}</span>
+                  <button
+                    v-if="!batchMode && !isSessionActive(entry)"
+                    type="button"
+                    class="session-quick-del"
+                    title="删除此会话"
+                    aria-label="删除此会话"
+                    @click.stop="askDelete(entry)"
+                  >
+                    删除
+                  </button>
+                </div>
+
+                <p class="session-card-preview" :class="{ muted: !entry.preview_text }">
+                  {{ entry.preview_text || "（无转写字幕）" }}
+                </p>
+
+                <div class="session-card-meta-row num">
+                  <span>{{ formatDateTime(entry.started_utc) }}</span>
+                  <span v-if="entry.last_committed_ms > 0">
+                    · {{ formatDurationShort(entry.last_committed_ms) }}
+                  </span>
+                </div>
+
+                <div class="session-card-badges">
                   <span :class="sessionStatusBadgeClass(entry.status)">
                     {{ sessionStatusLabel(entry.status) }}
                   </span>
-                  <span class="badge badge-neutral">{{ precisionLabel(entry.precision) }}</span>
-                </span>
-                <span class="session-card-stats num">
-                  {{ entry.segment_count }} 段 · 缺口 {{ entry.gap_count }}
-                </span>
-              </button>
+                  <span class="badge badge-neutral">
+                    {{ shortModelName(entry.model_id) }}
+                  </span>
+                  <span class="badge badge-neutral num">
+                    {{ entry.segment_count }} 段
+                  </span>
+                  <span v-if="entry.gap_count > 0" class="badge badge-warn num">
+                    缺口 {{ entry.gap_count }}
+                  </span>
+                </div>
+              </div>
             </li>
           </ul>
 
@@ -266,7 +663,7 @@ async function confirmDelete(): Promise<void> {
         <div v-if="!history.selectedSessionId" class="panel empty-panel">
           <h2 class="empty-title">选择一个历史会话</h2>
           <p class="empty-text">
-            从左侧列表选择会话，查看已确认字幕、修订历史与导出选项。
+            从左侧列表选择会话，即可重命名标题、检索段落、复制全文、对比修订或导出文件。
           </p>
         </div>
 
@@ -286,22 +683,66 @@ async function confirmDelete(): Promise<void> {
         <template v-else-if="history.snapshotSession">
           <section class="panel detail-header-card">
             <div class="detail-heading">
-              <h2 class="detail-title">
-                {{ history.snapshotSession.title || "未命名会话" }}
-              </h2>
+              <div v-if="renamingTitle" class="rename-row">
+                <input
+                  ref="titleInputEl"
+                  v-model="titleDraft"
+                  class="input rename-input"
+                  type="text"
+                  maxlength="120"
+                  placeholder="输入新的会话标题…"
+                  aria-label="编辑会话标题"
+                  @keydown.enter.prevent="saveRename"
+                  @keydown.escape.prevent="cancelRename"
+                />
+                <button
+                  class="btn btn-primary btn-small"
+                  type="button"
+                  :disabled="history.renaming"
+                  @click="saveRename"
+                >
+                  {{ history.renaming ? "保存中…" : "保存" }}
+                </button>
+                <button
+                  class="btn btn-ghost btn-small"
+                  type="button"
+                  :disabled="history.renaming"
+                  @click="cancelRename"
+                >
+                  取消
+                </button>
+              </div>
+              <div v-else class="detail-title-row">
+                <h2 class="detail-title" @dblclick="startRename">
+                  {{ history.snapshotSession.title || "未命名会话" }}
+                </h2>
+                <button
+                  class="btn btn-ghost btn-small"
+                  type="button"
+                  @click="startRename"
+                >
+                  重命名
+                </button>
+              </div>
+              <p v-if="titleError" class="field-hint field-hint-error">{{ titleError }}</p>
+
               <div class="badge-row">
                 <span :class="sessionStatusBadgeClass(history.snapshotSession.status)">
                   {{ sessionStatusLabel(history.snapshotSession.status) }}
                 </span>
-                <span class="badge badge-neutral">
+                <span class="badge badge-teal">
+                  {{ shortModelName(history.snapshotSession.model_id) }} ·
                   {{ precisionLabel(history.snapshotSession.precision) }}
                 </span>
                 <span class="badge badge-neutral">
                   {{ backendDisplayLabel(history.snapshotSession.backend) }}
                 </span>
                 <span class="badge badge-neutral num">
-                  {{ history.snapshotSession.segment_count }} 段 · 缺口
-                  {{ history.snapshotSession.gap_count }}
+                  {{ history.snapshotSession.segment_count }} 段 · 时长
+                  {{ formatDurationShort(history.snapshotSession.last_committed_ms) }}
+                </span>
+                <span v-if="history.snapshotSession.gap_count > 0" class="badge badge-warn num">
+                  缺口 {{ history.snapshotSession.gap_count }}
                 </span>
               </div>
               <p class="detail-meta num">
@@ -309,11 +750,19 @@ async function confirmDelete(): Promise<void> {
                 <template v-if="history.snapshotSession.ended_utc">
                   · 结束于 {{ formatDateTime(history.snapshotSession.ended_utc) }}
                 </template>
-                · 模型 {{ history.snapshotSession.model_id }}
               </p>
             </div>
+
             <div class="detail-actions">
-              <div class="export-group" role="group" aria-label="导出会话">
+              <div class="export-group" role="group" aria-label="复制与导出会话">
+                <button
+                  class="btn btn-primary btn-small"
+                  type="button"
+                  :disabled="history.segments.length === 0"
+                  @click="copyFullTranscript"
+                >
+                  复制全文
+                </button>
                 <button
                   v-for="item in EXPORT_FORMATS"
                   :key="item.format"
@@ -328,7 +777,7 @@ async function confirmDelete(): Promise<void> {
               <button
                 class="btn btn-danger btn-small"
                 type="button"
-                :disabled="history.deleting"
+                :disabled="history.deleting || isSessionActive(history.snapshotSession)"
                 @click="askDelete(history.snapshotSession)"
               >
                 删除会话
@@ -358,26 +807,44 @@ async function confirmDelete(): Promise<void> {
               <div class="toolbar-left">
                 <h3 class="caption-heading">已确认段落</h3>
                 <span class="badge badge-neutral num">
-                  {{ history.segments.length }} 段已加载
+                  <template v-if="detailSearch.trim()">
+                    匹配 {{ filteredSegments.length }} / {{ history.segments.length }} 段
+                  </template>
+                  <template v-else>
+                    {{ history.segments.length }} 段已加载
+                  </template>
                 </span>
               </div>
-              <button
-                v-if="history.segmentCursor"
-                class="btn btn-ghost btn-small"
-                type="button"
-                :disabled="history.loadingOlderSegments"
-                @click="history.loadOlderSegments()"
-              >
-                {{ history.loadingOlderSegments ? "正在加载更早段落…" : "加载更早段落" }}
-              </button>
+              <div class="toolbar-right">
+                <input
+                  v-if="history.segments.length > 0"
+                  v-model="detailSearch"
+                  class="input detail-search-input"
+                  type="search"
+                  placeholder="在当前会话内查找…"
+                  aria-label="在当前会话内搜索字幕段落"
+                />
+                <button
+                  v-if="history.segmentCursor"
+                  class="btn btn-ghost btn-small"
+                  type="button"
+                  :disabled="history.loadingOlderSegments"
+                  @click="history.loadOlderSegments()"
+                >
+                  {{ history.loadingOlderSegments ? "正在加载更早段落…" : "加载更早段落" }}
+                </button>
+              </div>
             </header>
 
             <div v-if="history.segments.length === 0" class="state-inline">
               该会话暂无已确认段落
             </div>
+            <div v-else-if="filteredSegments.length === 0" class="state-inline">
+              未找到包含「{{ detailSearch.trim() }}」的字幕段落
+            </div>
             <ol v-else class="segment-list">
               <li
-                v-for="segment in history.segments"
+                v-for="segment in filteredSegments"
                 :key="segment.segment_id"
                 class="segment-row"
                 :class="{ editing: editingId === segment.segment_id }"
@@ -435,6 +902,13 @@ async function confirmDelete(): Promise<void> {
                     <button
                       class="btn btn-ghost btn-small"
                       type="button"
+                      @click="copySingleSegment(segment)"
+                    >
+                      复制
+                    </button>
+                    <button
+                      class="btn btn-ghost btn-small"
+                      type="button"
                       :disabled="history.editSaving"
                       @click="startEdit(segment)"
                     >
@@ -473,6 +947,16 @@ async function confirmDelete(): Promise<void> {
       :busy="deleteBusy"
       @confirm="confirmDelete"
       @cancel="cancelDelete"
+    />
+    <ConfirmDialog
+      v-if="batchDeleteConfirm"
+      title="批量删除历史会话"
+      :message="batchDeleteConfirm.label"
+      confirm-label="确认删除"
+      danger
+      :busy="deleteBusy"
+      @confirm="confirmBatchDelete"
+      @cancel="cancelBatchDelete"
     />
     <template v-if="revisionSegment">
       <RevisionDrawer

@@ -413,10 +413,38 @@ fn raw_session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawSession>
     ))
 }
 
+fn load_session_preview(conn: &Connection, session_id: &str) -> AppResult<Option<String>> {
+    let text: Option<String> = conn
+        .query_row(
+            "SELECT r.text FROM segments s \
+             JOIN revisions r ON r.session_id = s.session_id AND r.segment_id = s.segment_id AND r.rev = s.selected_rev \
+             WHERE s.session_id = ?1 \
+             ORDER BY s.start_ms ASC, s.created_seq ASC, s.segment_id ASC \
+             LIMIT 1",
+            params![session_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    Ok(text.and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            let mut preview: String = trimmed.chars().take(80).collect();
+            if trimmed.chars().count() > 80 {
+                preview.push('…');
+            }
+            Some(preview)
+        }
+    }))
+}
+
 fn session_from_raw(
     raw: RawSession,
     segment_count: u64,
     gap_count: u64,
+    preview_text: Option<String>,
 ) -> AppResult<SessionRow> {
     let (
         id,
@@ -447,6 +475,7 @@ fn session_from_raw(
         segment_count,
         gap_count,
         end_reason,
+        preview_text,
     })
 }
 
@@ -467,7 +496,8 @@ fn load_session_row(conn: &Connection, session_id: &str) -> AppResult<SessionRow
         "SELECT COUNT(*) FROM timeline_events WHERE session_id = ?1 AND kind = 'gap'",
         params![session_id],
     )?;
-    session_from_raw(raw, segment_count, gap_count)
+    let preview_text = load_session_preview(conn, session_id)?;
+    session_from_raw(raw, segment_count, gap_count, preview_text)
 }
 
 fn load_session_row_as_of(conn: &Connection, session_id: &str, as_of: u64) -> AppResult<SessionRow> {
@@ -488,7 +518,8 @@ fn load_session_row_as_of(conn: &Connection, session_id: &str, as_of: u64) -> Ap
         "SELECT COUNT(*) FROM timeline_events WHERE session_id = ?1 AND kind = 'gap' AND seq <= ?2",
         params![session_id, as_of_sql],
     )?;
-    let mut session = session_from_raw(raw, segment_count, gap_count)?;
+    let preview_text = load_session_preview(conn, session_id)?;
+    let mut session = session_from_raw(raw, segment_count, gap_count, preview_text)?;
     session.last_seq = as_of;
     Ok(session)
 }
@@ -1267,6 +1298,7 @@ fn apply_write_op(
                 segment_count: 0,
                 gap_count: 0,
                 end_reason: None,
+                preview_text: None,
             };
             tx.execute(
                 "INSERT INTO sessions (id, title, started_utc, ended_utc, status, model_id, \
@@ -1360,6 +1392,54 @@ fn apply_write_op(
                 DurableEvent::SessionChanged {
                     session: updated,
                 },
+            )?;
+            let ack = CommitAck {
+                session_id: session_id.clone(),
+                last_seq: seq,
+                events: vec![event],
+            };
+            save_idempotency(&tx, session_id, op_id, &fingerprint, &ack_to_json(&ack)?)?;
+            tx.commit().map_err(sql_err)?;
+            Ok(ack)
+        }
+        WriteOp::RenameSession {
+            op_id,
+            session_id,
+            title,
+        } => {
+            let trimmed = title.trim();
+            if trimmed.is_empty() {
+                return Err(invalid_argument("session title cannot be empty"));
+            }
+            if trimmed.chars().count() > 120 {
+                return Err(invalid_argument("session title exceeds 120 characters"));
+            }
+            let tx = begin_immediate(conn)?;
+            if let Some(ack) = check_ack_idem(&tx, session_id, op_id, &fingerprint)? {
+                return Ok(ack);
+            }
+            let current = load_session_row(&tx, session_id)?;
+            let seq = current.last_seq + 1;
+            tx.execute(
+                "UPDATE sessions SET title = ?1, last_seq = ?2 WHERE id = ?3",
+                params![trimmed, u64_sql(seq)?, session_id],
+            )
+            .map_err(sql_err)?;
+            let updated = load_session_row(&tx, session_id)?;
+            let event = emit_event(
+                &tx,
+                session_id,
+                seq,
+                op_id,
+                0,
+                TimelineEventKind::SessionRenamed,
+                None,
+                None,
+                None,
+                0,
+                updated.last_committed_ms,
+                None,
+                DurableEvent::SessionChanged { session: updated },
             )?;
             let ack = CommitAck {
                 session_id: session_id.clone(),
@@ -2469,7 +2549,94 @@ impl StorageHandle for SqliteStorage {
                     "SELECT COUNT(*) FROM timeline_events WHERE session_id = ?1 AND kind = 'gap'",
                     params![id],
                 )?;
-                sessions.push(session_from_raw(raw, segment_count, gap_count)?);
+                let preview_text = load_session_preview(conn, &id)?;
+                sessions.push(session_from_raw(raw, segment_count, gap_count, preview_text)?);
+            }
+            let next_cursor = if had_more {
+                sessions
+                    .last()
+                    .map(|session| format!("{}|{}", session.started_utc, session.id))
+            } else {
+                None
+            };
+            Ok(SessionListPage {
+                sessions,
+                next_cursor,
+            })
+        })
+    }
+
+    fn search_sessions(
+        &self,
+        query: Option<&str>,
+        cursor: Option<&str>,
+        limit: u16,
+    ) -> AppResult<SessionListPage> {
+        let Some(trimmed) = query.map(str::trim).filter(|s| !s.is_empty()) else {
+            return self.list_sessions(cursor, limit);
+        };
+        let escaped = trimmed
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("%{escaped}%");
+        self.with_reader(|conn| {
+            let parsed_cursor = match cursor {
+                Some(cursor) => {
+                    let (started, id) = cursor.split_once('|').ok_or_else(|| {
+                        invalid_argument(format!("invalid session cursor: {cursor}"))
+                    })?;
+                    Some((started.to_string(), id.to_string()))
+                }
+                None => None,
+            };
+            let limit_i64 = i64::from(limit);
+            let fetch = limit_i64 + 1;
+            let match_clause = "(title LIKE ?1 ESCAPE '\\' OR EXISTS (\
+                SELECT 1 FROM segments seg \
+                JOIN revisions r ON r.session_id = seg.session_id \
+                  AND r.segment_id = seg.segment_id AND r.rev = seg.selected_rev \
+                WHERE seg.session_id = sessions.id AND r.text LIKE ?1 ESCAPE '\\'))";
+            let raws: Vec<RawSession> = if let Some((started, id)) = &parsed_cursor {
+                let sql = format!(
+                    "{SESSION_SELECT} WHERE {match_clause} \
+                     AND (started_utc < ?2 OR (started_utc = ?2 AND id < ?3)) \
+                     ORDER BY started_utc DESC, id DESC LIMIT ?4"
+                );
+                let mut stmt = conn.prepare(&sql).map_err(sql_err)?;
+                let rows = stmt
+                    .query_map(params![pattern, started, id, fetch], raw_session_from_row)
+                    .map_err(sql_err)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(sql_err)?
+            } else {
+                let sql = format!(
+                    "{SESSION_SELECT} WHERE {match_clause} \
+                     ORDER BY started_utc DESC, id DESC LIMIT ?2"
+                );
+                let mut stmt = conn.prepare(&sql).map_err(sql_err)?;
+                let rows = stmt
+                    .query_map(params![pattern, fetch], raw_session_from_row)
+                    .map_err(sql_err)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(sql_err)?
+            };
+            let had_more = raws.len() > usize::from(limit);
+            let mut sessions = Vec::with_capacity(raws.len().min(usize::from(limit) + 1));
+            for raw in raws.into_iter().take(usize::from(limit)) {
+                let id = raw.0.clone();
+                let segment_count = count_query(
+                    conn,
+                    "SELECT COUNT(*) FROM segments WHERE session_id = ?1",
+                    params![id],
+                )?;
+                let gap_count = count_query(
+                    conn,
+                    "SELECT COUNT(*) FROM timeline_events WHERE session_id = ?1 AND kind = 'gap'",
+                    params![id],
+                )?;
+                let preview_text = load_session_preview(conn, &id)?;
+                sessions.push(session_from_raw(raw, segment_count, gap_count, preview_text)?);
             }
             let next_cursor = if had_more {
                 sessions

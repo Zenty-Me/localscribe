@@ -136,6 +136,25 @@ export function backendDisplayLabel(backend: InferenceBackend | null | undefined
   }
 }
 
+export function shortModelName(modelId: string | null | undefined): string {
+  if (!modelId) return "未知模型";
+  if (modelId.includes("qwen3-asr")) return "Qwen3-ASR 0.6B";
+  if (modelId.includes("sense-voice")) return "SenseVoice";
+  if (modelId.includes("whisper-turbo")) return "Whisper Turbo";
+  if (modelId.includes("paraformer")) return "Paraformer";
+  return modelId;
+}
+
+export function formatDurationShort(ms: number | null | undefined): string {
+  if (!ms || ms <= 0) return "00:00";
+  const totalSec = Math.round(ms / 1000);
+  const hours = Math.floor(totalSec / 3600);
+  const minutes = Math.floor((totalSec % 3600) / 60);
+  const seconds = totalSec % 60;
+  if (hours > 0) return `${hours}:${pad2(minutes)}:${pad2(seconds)}`;
+  return `${pad2(minutes)}:${pad2(seconds)}`;
+}
+
 export function modelPhaseLabel(phase: ModelJobPhase): string {
   switch (phase) {
     case "queued":

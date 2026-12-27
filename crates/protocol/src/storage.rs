@@ -33,6 +33,7 @@ pub enum RevisionKind {
 #[serde(rename_all = "snake_case")]
 pub enum TimelineEventKind {
     SessionCreated,
+    SessionRenamed,
     EpochOpened,
     EpochClosed,
     SegmentCommitted,
@@ -85,6 +86,8 @@ pub struct SessionRow {
     pub segment_count: u64,
     pub gap_count: u64,
     pub end_reason: Option<String>,
+    #[serde(default)]
+    pub preview_text: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,6 +215,11 @@ pub enum WriteOp {
         session_id: String,
         status: SessionStatus,
         end_reason: Option<String>,
+    },
+    RenameSession {
+        op_id: String,
+        session_id: String,
+        title: String,
     },
     OpenEpoch {
         op_id: String,
@@ -382,6 +390,15 @@ pub struct ExportReceipt {
 pub trait StorageHandle: Send + Sync {
     fn write(&self, op: WriteOp) -> AppResult<CommitAck>;
     fn list_sessions(&self, cursor: Option<&str>, limit: u16) -> AppResult<SessionListPage>;
+    fn search_sessions(
+        &self,
+        query: Option<&str>,
+        cursor: Option<&str>,
+        limit: u16,
+    ) -> AppResult<SessionListPage> {
+        let _ = query;
+        self.list_sessions(cursor, limit)
+    }
     fn get_session(&self, session_id: &str) -> AppResult<SessionRow>;
     fn snapshot(&self, query: &SnapshotQuery) -> AppResult<SnapshotPage>;
     fn changes(&self, session_id: &str, after_seq: u64, limit: u16) -> AppResult<Vec<CommittedEvent>>;

@@ -204,6 +204,7 @@ export type CutReason =
 
 export type TimelineEventKind =
   | "session_created"
+  | "session_renamed"
   | "epoch_opened"
   | "epoch_closed"
   | "segment_committed"
@@ -241,6 +242,7 @@ export interface SessionRow {
   segment_count: number;
   gap_count: number;
   end_reason: string | null;
+  preview_text?: string | null;
 }
 
 export interface SegmentRow {
@@ -548,6 +550,13 @@ export interface ResumeSessionReq extends SessionOpReq {
 export interface ListSessionsReq {
   cursor?: string | null;
   limit?: number;
+  query?: string | null;
+}
+
+export interface RenameSessionReq {
+  session_id: string;
+  title: string;
+  op_id?: string | null;
 }
 
 export interface GetSnapshotReq {

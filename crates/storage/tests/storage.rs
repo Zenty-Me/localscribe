@@ -1985,3 +1985,63 @@ fn export_formats_overwrite_and_as_of_snapshot() {
         .collect();
     assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
 }
+
+#[test]
+fn rename_and_search_sessions_and_preview() {
+    let dir = TempDir::new().unwrap();
+    let storage = SqliteStorage::open(dir.path()).unwrap();
+
+    create_session_titled(&storage, "s-a", "未命名会话");
+    open_epoch(&storage, "s-a", 0);
+    commit_segment(&storage, "s-a", "seg-1", 0, 2000, "今天讨论 Rust 和 Tauri 架构设计。");
+
+    create_session_titled(&storage, "s-b", "产品周会");
+    open_epoch(&storage, "s-b", 0);
+    commit_segment(&storage, "s-b", "seg-1", 0, 2000, "下周发布移动端版本。");
+
+    // Empty rename rejected.
+    expect_err_code(
+        storage.write(WriteOp::RenameSession {
+            op_id: "ren-empty".into(),
+            session_id: "s-a".into(),
+            title: "   ".into(),
+        }),
+        ErrorCode::InvalidArgument,
+    );
+
+    // Valid rename + idempotency.
+    let ack = storage
+        .write(WriteOp::RenameSession {
+            op_id: "ren-1".into(),
+            session_id: "s-a".into(),
+            title: "  架构评审会议  ".into(),
+        })
+        .unwrap();
+    assert_eq!(ack.events.len(), 1);
+    let replay = storage
+        .write(WriteOp::RenameSession {
+            op_id: "ren-1".into(),
+            session_id: "s-a".into(),
+            title: "  架构评审会议  ".into(),
+        })
+        .unwrap();
+    assert_eq!(replay.last_seq, ack.last_seq);
+
+    let row_a = storage.get_session("s-a").unwrap();
+    assert_eq!(row_a.title, "架构评审会议");
+    assert_eq!(
+        row_a.preview_text.as_deref(),
+        Some("今天讨论 Rust 和 Tauri 架构设计。")
+    );
+
+    // Search by title.
+    let by_title = storage.search_sessions(Some("产品周会"), None, 10).unwrap();
+    assert_eq!(by_title.sessions.len(), 1);
+    assert_eq!(by_title.sessions[0].id, "s-b");
+
+    // Search by transcript content.
+    let by_text = storage.search_sessions(Some("Tauri"), None, 10).unwrap();
+    assert_eq!(by_text.sessions.len(), 1);
+    assert_eq!(by_text.sessions[0].id, "s-a");
+    assert_eq!(by_text.sessions[0].title, "架构评审会议");
+}

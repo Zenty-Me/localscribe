@@ -781,6 +781,58 @@ impl SessionController {
         self.inner.deps.storage.list_sessions(cursor, limit)
     }
 
+    pub fn search_sessions(
+        &self,
+        query: Option<&str>,
+        cursor: Option<&str>,
+        limit: u16,
+    ) -> AppResult<SessionListPage> {
+        self.inner.deps.storage.search_sessions(query, cursor, limit)
+    }
+
+    pub fn rename_session(
+        &self,
+        session_id: &str,
+        title: String,
+        op_id: Option<String>,
+    ) -> AppResult<SessionRow> {
+        let trimmed = title.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(AppError::new(
+                ErrorCode::InvalidArgument,
+                Stage::Session,
+                "会话标题不能为空",
+            ));
+        }
+        let op = WriteOp::RenameSession {
+            op_id: op_id.unwrap_or_else(|| format!("rename:{session_id}:{}", uuid::Uuid::new_v4())),
+            session_id: session_id.to_string(),
+            title: trimmed.clone(),
+        };
+        let ack = self.inner.deps.storage.write(op)?;
+        let mut ctrl = self.inner.control.lock();
+        if let Some(active) = ctrl
+            .active
+            .as_mut()
+            .filter(|a| a.session_id == session_id)
+        {
+            active.last_seq = ack.last_seq;
+            active.config.title = Some(trimmed);
+        }
+        let mut updated_row = None;
+        for ev in &ack.events {
+            if let localscribe_protocol::DurableEvent::SessionChanged { session } = &ev.data {
+                updated_row = Some(session.clone());
+            }
+            ctrl.broadcast(Some(session_id), SessionEvent::Durable(ev.clone()), true);
+        }
+        drop(ctrl);
+        match updated_row {
+            Some(row) => Ok(row),
+            None => self.inner.deps.storage.get_session(session_id),
+        }
+    }
+
     pub fn get_session(&self, session_id: &str) -> AppResult<SessionRow> {
         self.inner.deps.storage.get_session(session_id)
     }
@@ -2623,32 +2675,75 @@ fn asr_thread(
                         match shared.deps.storage.write(op) {
                             Ok(ack) => {
                                 let run_key = run.run_key.clone();
-                                let mut ctrl = shared.control.lock();
-                                if let Some(active) = ctrl
-                                    .active
-                                    .as_mut()
-                                    .filter(|a| a.session_id == session_id)
+                                let mut auto_title: Option<String> = None;
                                 {
-                                    active.last_seq = ack.last_seq;
-                                    active.saved_segments += 1;
-                                    active.partial = None;
-                                }
-                                for ev in &ack.events {
+                                    let mut ctrl = shared.control.lock();
+                                    if let Some(active) = ctrl
+                                        .active
+                                        .as_mut()
+                                        .filter(|a| a.session_id == session_id)
+                                    {
+                                        active.last_seq = ack.last_seq;
+                                        let is_first = active.saved_segments == 0;
+                                        active.saved_segments += 1;
+                                        active.partial = None;
+                                        if is_first {
+                                            let unnamed = active
+                                                .config
+                                                .title
+                                                .as_deref()
+                                                .map(|t| t.trim().is_empty() || t.trim() == "未命名会话")
+                                                .unwrap_or(true);
+                                            if unnamed {
+                                                let derived = derive_auto_title(&text);
+                                                if !derived.is_empty() {
+                                                    active.config.title = Some(derived.clone());
+                                                    auto_title = Some(derived);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    for ev in &ack.events {
+                                        ctrl.broadcast(
+                                            Some(&session_id),
+                                            SessionEvent::Durable(ev.clone()),
+                                            true,
+                                        );
+                                    }
                                     ctrl.broadcast(
                                         Some(&session_id),
-                                        SessionEvent::Durable(ev.clone()),
+                                        SessionEvent::PartialCleared {
+                                            run: run_key,
+                                            segment_id,
+                                        },
                                         true,
                                     );
+                                    shared.cv.notify_all();
                                 }
-                                ctrl.broadcast(
-                                    Some(&session_id),
-                                    SessionEvent::PartialCleared {
-                                        run: run_key,
-                                        segment_id,
-                                    },
-                                    true,
-                                );
-                                shared.cv.notify_all();
+                                if let Some(derived_title) = auto_title {
+                                    let rename_op = WriteOp::RenameSession {
+                                        op_id: format!("autotitle:{session_id}"),
+                                        session_id: session_id.clone(),
+                                        title: derived_title,
+                                    };
+                                    if let Ok(rename_ack) = shared.deps.storage.write(rename_op) {
+                                        let mut ctrl = shared.control.lock();
+                                        if let Some(active) = ctrl
+                                            .active
+                                            .as_mut()
+                                            .filter(|a| a.session_id == session_id)
+                                        {
+                                            active.last_seq = rename_ack.last_seq;
+                                        }
+                                        for ev in &rename_ack.events {
+                                            ctrl.broadcast(
+                                                Some(&session_id),
+                                                SessionEvent::Durable(ev.clone()),
+                                                true,
+                                            );
+                                        }
+                                    }
+                                }
                             }
                             Err(err) => {
                                 let unsaved = UnsavedSegment {
@@ -2762,6 +2857,25 @@ fn asr_thread(
         }
         dsp_queue_metric(&queue, &run);
     }
+}
+
+fn derive_auto_title(text: &str) -> String {
+    let cleaned = text.trim();
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    let mut out: String = cleaned.chars().take(24).collect();
+    let truncated = cleaned.chars().count() > 24;
+    while matches!(
+        out.chars().last(),
+        Some('，' | '。' | '、' | '！' | '？' | ',' | '.' | '!' | '?' | ' ' | ';' | '；')
+    ) {
+        out.pop();
+    }
+    if truncated && !out.is_empty() {
+        out.push('…');
+    }
+    out
 }
 
 fn dsp_queue_metric(queue: &AsrQueue, run: &RunRuntime) {

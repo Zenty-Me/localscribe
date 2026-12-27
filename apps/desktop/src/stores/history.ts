@@ -30,10 +30,12 @@ function compareRevisions(a: RevisionRow, b: RevisionRow): number {
 
 export const useHistoryStore = defineStore("history", () => {
   const sessions = ref<SessionRow[]>([]);
+  const searchQuery = ref("");
   const listCursor = ref<string | null>(null);
   const listLoaded = ref(false);
   const loadingList = ref(false);
   const listError = ref<AppError | null>(null);
+  const renaming = ref(false);
 
   const selectedSessionId = ref<string | null>(null);
   const snapshotSession = ref<SessionRow | null>(null);
@@ -94,10 +96,12 @@ export const useHistoryStore = defineStore("history", () => {
     if (!reset && listLoaded.value && !listCursor.value) return;
     loadingList.value = true;
     listError.value = null;
+    const query = searchQuery.value.trim() || null;
     try {
       const page = await ipc().listSessions({
         cursor: reset ? null : listCursor.value,
         limit: LIST_LIMIT,
+        query,
       });
       if (reset) {
         sessions.value = [...page.sessions];
@@ -111,6 +115,41 @@ export const useHistoryStore = defineStore("history", () => {
       listError.value = toAppError(e);
     } finally {
       loadingList.value = false;
+    }
+  }
+
+  async function setSearchQuery(next: string): Promise<void> {
+    searchQuery.value = next;
+    await loadSessions(true);
+  }
+
+  async function renameSession(id: string, title: string): Promise<SessionRow> {
+    const trimmed = title.trim();
+    if (!trimmed) {
+      throw makeAppError("invalid_argument", "session", "会话标题不能为空");
+    }
+    renaming.value = true;
+    actionError.value = null;
+    try {
+      const updated = await ipc().renameSession({
+        session_id: id,
+        title: trimmed,
+        op_id: newOpId(),
+      });
+      sessions.value = sessions.value.map((s) => (s.id === id ? { ...s, ...updated } : s));
+      if (snapshotSession.value?.id === id) {
+        snapshotSession.value = { ...snapshotSession.value, ...updated };
+        const nextSeq = BigInt(updated.last_seq);
+        if (nextSeq > detailLastSeq.value) detailLastSeq.value = nextSeq;
+      }
+      useAppStore().pushToast("会话标题已更新", "success");
+      return updated;
+    } catch (e) {
+      actionError.value = toAppError(e);
+      useAppStore().pushToast(`重命名失败：${actionError.value.message}`, "error");
+      throw e;
+    } finally {
+      renaming.value = false;
     }
   }
 
@@ -291,16 +330,57 @@ export const useHistoryStore = defineStore("history", () => {
     }
   }
 
+  async function deleteSessionsBatch(ids: string[]): Promise<{ deleted: number; failed: number }> {
+    if (ids.length === 0) return { deleted: 0, failed: 0 };
+    deleting.value = true;
+    actionError.value = null;
+    let deleted = 0;
+    let failed = 0;
+    const deletedSet = new Set<string>();
+    try {
+      for (const id of ids) {
+        deletingSessionId.value = id;
+        try {
+          await ipc().deleteSession({ session_id: id, expected_last_seq: null });
+          deletedSet.add(id);
+          deleted += 1;
+        } catch (e) {
+          failed += 1;
+          actionError.value = toAppError(e);
+        }
+      }
+      if (deletedSet.size > 0) {
+        sessions.value = sessions.value.filter((s) => !deletedSet.has(s.id));
+        if (selectedSessionId.value && deletedSet.has(selectedSessionId.value)) {
+          detailToken += 1;
+          selectedSessionId.value = null;
+          clearDetail();
+        }
+      }
+      if (failed === 0) {
+        useAppStore().pushToast(`已删除 ${deleted} 条历史会话`, "info");
+      } else {
+        useAppStore().pushToast(`已删除 ${deleted} 条，${failed} 条删除失败`, "error");
+      }
+      return { deleted, failed };
+    } finally {
+      deleting.value = false;
+      deletingSessionId.value = null;
+    }
+  }
+
   function clearActionError(): void {
     actionError.value = null;
   }
 
   return {
     sessions,
+    searchQuery,
     listCursor,
     listLoaded,
     loadingList,
     listError,
+    renaming,
     selectedSessionId,
     snapshotSession,
     segments,
@@ -322,6 +402,8 @@ export const useHistoryStore = defineStore("history", () => {
     editSaving: editor.saving,
     loadSessions,
     loadMoreSessions,
+    setSearchQuery,
+    renameSession,
     selectSession,
     loadOlderSegments,
     editSegment,
@@ -332,6 +414,7 @@ export const useHistoryStore = defineStore("history", () => {
     openRevisions,
     closeRevisions,
     deleteSession,
+    deleteSessionsBatch,
     clearActionError,
   };
 });
