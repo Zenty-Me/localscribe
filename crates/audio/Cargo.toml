@@ -6,9 +6,7 @@ license.workspace = true
 
 [dependencies]
 localscribe-protocol.workspace = true
-rtrb.workspace = true
 rubato.workspace = true
-tracing.workspace = true
 
 [dev-dependencies]
 hound.workspace = true

@@ -1,0 +1,670 @@
+use std::sync::Arc;
+
+use localscribe_protocol::{
+    AppError, AppResult, BootstrapPayload, CommittedEvent, DeviceChoice, DeviceInfo,
+    EditSegmentOutcome, EditSegmentRequest, ErrorCode, ExportFormat, ExportReceipt,
+    ExportRequest, InstallModelRequest, ModelInfo, ModelInstallSource, ModelJobPhase,
+    ModelJobState, ModelManager, ModelProgress, ModelSet, OpReceipt, Precision, RevisionRow,
+    RuntimeStatus, SelectRevisionRequest, SessionListPage, SnapshotPage, SnapshotQuery, Stage,
+    StartSessionConfig, StatusPayload, SubscriptionAck, WireEvent,
+};
+use serde::{Deserialize, Serialize};
+use tauri::ipc::Channel;
+use tauri::{State, WebviewWindow};
+use tauri_plugin_dialog::DialogExt;
+
+use crate::grant::{GrantPurpose, PathGrant};
+use crate::state::AppState;
+
+const DEFAULT_LIST_LIMIT: u16 = 50;
+const DEFAULT_SNAPSHOT_LIMIT: u16 = 100;
+const DEFAULT_CHANGES_LIMIT: u16 = 200;
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct SubscribeReq {
+    pub client_id: String,
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct UnsubscribeReq {
+    pub subscription_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct StartSessionReq {
+    pub client_id: String,
+    pub request_id: String,
+    pub device: DeviceChoice,
+    pub model_id: String,
+    pub precision: Precision,
+    pub asr_threads: Option<u16>,
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct SessionOpReq {
+    pub client_id: String,
+    pub request_id: String,
+    pub session_id: String,
+    pub generation: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ResumeSessionReq {
+    pub client_id: String,
+    pub request_id: String,
+    pub session_id: String,
+    pub generation: u64,
+    pub device: Option<DeviceChoice>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ExportUnsavedReq {
+    pub grant_id: String,
+    pub overwrite_confirmed: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct AckRenderReq {
+    pub session_id: String,
+    pub generation: u64,
+    pub segment_id: String,
+    pub update: u32,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ListSessionsReq {
+    pub cursor: Option<String>,
+    pub limit: Option<u16>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct GetSnapshotReq {
+    pub session_id: String,
+    pub before_cursor: Option<String>,
+    pub limit: Option<u16>,
+    #[serde(default, with = "localscribe_protocol::opt_seq_serde")]
+    pub as_of_seq: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct GetChangesReq {
+    pub session_id: String,
+    #[serde(with = "localscribe_protocol::seq_serde")]
+    pub after_seq: u64,
+    pub limit: Option<u16>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ListRevisionsReq {
+    pub session_id: String,
+    pub segment_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct EditSegmentReq {
+    pub session_id: String,
+    pub segment_id: String,
+    pub base_rev: u32,
+    #[serde(with = "localscribe_protocol::seq_serde")]
+    pub expected_selection_seq: u64,
+    pub text: String,
+    pub op_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct SelectRevisionReq {
+    pub session_id: String,
+    pub segment_id: String,
+    pub target_rev: u32,
+    #[serde(with = "localscribe_protocol::seq_serde")]
+    pub expected_selection_seq: u64,
+    pub op_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct DeleteSessionReq {
+    pub session_id: String,
+    #[serde(default, with = "localscribe_protocol::opt_seq_serde")]
+    pub expected_last_seq: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct PickExportTargetReq {
+    pub format: ExportFormat,
+    pub default_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ExportSessionReq {
+    pub session_id: String,
+    pub format: ExportFormat,
+    pub grant_id: String,
+    #[serde(default, with = "localscribe_protocol::opt_seq_serde")]
+    pub expected_last_seq: Option<u64>,
+    pub overwrite_confirmed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelSourceKind {
+    Archive,
+    Folder,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct PickModelSourceReq {
+    pub kind: ModelSourceKind,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InstallModelSourceInput {
+    Official,
+    HfMirror,
+    CustomHttps { base_url: String },
+    Grant { grant_id: String },
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct InstallModelReq {
+    pub model_id: String,
+    pub precision: Precision,
+    pub source: InstallModelSourceInput,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ModelJobReq {
+    pub job_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ActivateModelReq {
+    pub model_id: String,
+    pub version: String,
+    pub precision: Precision,
+}
+
+#[tauri::command(async)]
+pub fn get_bootstrap(state: State<'_, Arc<AppState>>) -> AppResult<BootstrapPayload> {
+    state.controller.bootstrap()
+}
+
+#[tauri::command(async)]
+pub fn get_status(state: State<'_, Arc<AppState>>) -> AppResult<StatusPayload> {
+    state.controller.get_status()
+}
+
+#[tauri::command(async)]
+pub fn list_devices(state: State<'_, Arc<AppState>>) -> AppResult<Vec<DeviceInfo>> {
+    state.controller.list_devices()
+}
+
+#[tauri::command(async)]
+pub fn check_runtime(state: State<'_, Arc<AppState>>) -> AppResult<RuntimeStatus> {
+    Ok(state.controller.runtime_status())
+}
+
+#[tauri::command]
+pub fn subscribe(
+    state: State<'_, Arc<AppState>>,
+    req: SubscribeReq,
+    on_event: Channel<WireEvent>,
+) -> AppResult<SubscriptionAck> {
+    state.inner().subscribe(req, on_event)
+}
+
+#[tauri::command(async)]
+pub fn unsubscribe(state: State<'_, Arc<AppState>>, req: UnsubscribeReq) -> AppResult<()> {
+    state.unsubscribe(&req.subscription_id)
+}
+
+#[tauri::command(async)]
+pub fn start_session(
+    state: State<'_, Arc<AppState>>,
+    req: StartSessionReq,
+) -> AppResult<OpReceipt> {
+    let config = StartSessionConfig {
+        device: req.device,
+        model_id: req.model_id,
+        precision: req.precision,
+        asr_threads: req.asr_threads.unwrap_or(2),
+        title: req.title,
+    };
+    state
+        .controller
+        .start_session(&req.client_id, &req.request_id, config)
+}
+
+#[tauri::command(async)]
+pub fn pause_session(state: State<'_, Arc<AppState>>, req: SessionOpReq) -> AppResult<OpReceipt> {
+    state.controller.pause_session(
+        &req.client_id,
+        &req.request_id,
+        &req.session_id,
+        req.generation,
+    )
+}
+
+#[tauri::command(async)]
+pub fn resume_session(
+    state: State<'_, Arc<AppState>>,
+    req: ResumeSessionReq,
+) -> AppResult<OpReceipt> {
+    state.controller.resume_session(
+        &req.client_id,
+        &req.request_id,
+        &req.session_id,
+        req.generation,
+        req.device,
+    )
+}
+
+#[tauri::command(async)]
+pub fn stop_session(state: State<'_, Arc<AppState>>, req: SessionOpReq) -> AppResult<OpReceipt> {
+    state.controller.stop_session(
+        &req.client_id,
+        &req.request_id,
+        &req.session_id,
+        req.generation,
+    )
+}
+
+#[tauri::command(async)]
+pub fn retry_save(state: State<'_, Arc<AppState>>) -> AppResult<u64> {
+    state.controller.retry_save()
+}
+
+#[tauri::command(async)]
+pub fn export_unsaved(
+    state: State<'_, Arc<AppState>>,
+    window: WebviewWindow,
+    req: ExportUnsavedReq,
+) -> AppResult<ExportReceipt> {
+    let token = state
+        .grants
+        .consume(&req.grant_id, window.label(), GrantPurpose::Export)?;
+    match state
+        .controller
+        .export_unsaved(token.path.clone(), req.overwrite_confirmed)
+    {
+        Ok(receipt) => Ok(receipt),
+        Err(err) => {
+            if err.code == ErrorCode::ExportTargetExists && !req.overwrite_confirmed {
+                state.grants.restore(token);
+            }
+            Err(err)
+        }
+    }
+}
+
+#[tauri::command(async)]
+pub fn discard_unsaved(state: State<'_, Arc<AppState>>) -> AppResult<u64> {
+    state.controller.discard_unsaved()
+}
+
+#[tauri::command(async)]
+pub fn ack_render(state: State<'_, Arc<AppState>>, req: AckRenderReq) -> AppResult<()> {
+    state
+        .controller
+        .ack_render(&req.session_id, req.generation, &req.segment_id, req.update)
+}
+
+#[tauri::command(async)]
+pub fn list_sessions(
+    state: State<'_, Arc<AppState>>,
+    req: ListSessionsReq,
+) -> AppResult<SessionListPage> {
+    state.controller.list_sessions(
+        req.cursor.as_deref(),
+        req.limit.unwrap_or(DEFAULT_LIST_LIMIT),
+    )
+}
+
+#[tauri::command(async)]
+pub fn get_snapshot(
+    state: State<'_, Arc<AppState>>,
+    req: GetSnapshotReq,
+) -> AppResult<SnapshotPage> {
+    let query = SnapshotQuery {
+        session_id: req.session_id,
+        before_cursor: req.before_cursor,
+        limit: req.limit.unwrap_or(DEFAULT_SNAPSHOT_LIMIT),
+        as_of_seq: req.as_of_seq,
+    };
+    state.controller.get_snapshot(&query)
+}
+
+#[tauri::command(async)]
+pub fn get_changes(
+    state: State<'_, Arc<AppState>>,
+    req: GetChangesReq,
+) -> AppResult<Vec<CommittedEvent>> {
+    state.controller.get_changes(
+        &req.session_id,
+        req.after_seq,
+        req.limit.unwrap_or(DEFAULT_CHANGES_LIMIT),
+    )
+}
+
+#[tauri::command(async)]
+pub fn list_revisions(
+    state: State<'_, Arc<AppState>>,
+    req: ListRevisionsReq,
+) -> AppResult<Vec<RevisionRow>> {
+    state
+        .controller
+        .list_revisions(&req.session_id, &req.segment_id)
+}
+
+#[tauri::command(async)]
+pub fn edit_segment(
+    state: State<'_, Arc<AppState>>,
+    req: EditSegmentReq,
+) -> AppResult<EditSegmentOutcome> {
+    let request = EditSegmentRequest {
+        session_id: req.session_id,
+        segment_id: req.segment_id,
+        base_rev: req.base_rev,
+        expected_selection_seq: req.expected_selection_seq,
+        text: req.text,
+        op_id: req.op_id,
+    };
+    state.controller.edit_segment(&request)
+}
+
+#[tauri::command(async)]
+pub fn select_revision(
+    state: State<'_, Arc<AppState>>,
+    req: SelectRevisionReq,
+) -> AppResult<EditSegmentOutcome> {
+    let request = SelectRevisionRequest {
+        session_id: req.session_id,
+        segment_id: req.segment_id,
+        target_rev: req.target_rev,
+        expected_selection_seq: req.expected_selection_seq,
+        op_id: req.op_id,
+    };
+    state.controller.select_revision(&request)
+}
+
+#[tauri::command(async)]
+pub fn delete_session(state: State<'_, Arc<AppState>>, req: DeleteSessionReq) -> AppResult<()> {
+    state
+        .controller
+        .delete_session(&req.session_id, req.expected_last_seq)
+}
+
+#[tauri::command]
+pub async fn pick_export_target(
+    state: State<'_, Arc<AppState>>,
+    window: WebviewWindow,
+    req: PickExportTargetReq,
+) -> AppResult<Option<PathGrant>> {
+    let format = req.format;
+    let filter_name = match format {
+        ExportFormat::Markdown => "Markdown",
+        ExportFormat::Txt => "Text",
+        ExportFormat::Json => "JSON",
+        ExportFormat::Srt => "SubRip Subtitle",
+    };
+    let mut builder = window
+        .dialog()
+        .file()
+        .add_filter(filter_name, &[format.extension()]);
+    if let Some(name) = req.default_name.as_deref().filter(|n| !n.is_empty()) {
+        builder = builder.set_file_name(name);
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    builder.set_parent(&window).save_file(move |picked| {
+        let _ = tx.send(picked);
+    });
+    let picked = rx.await.map_err(|_| {
+        AppError::new(
+            ErrorCode::Internal,
+            Stage::Ipc,
+            "save dialog closed without returning a result",
+        )
+    })?;
+    let Some(file_path) = picked else {
+        return Ok(None);
+    };
+    let path = file_path.into_path().map_err(|e| {
+        AppError::new(
+            ErrorCode::InvalidArgument,
+            Stage::Ipc,
+            format!("invalid export path returned by dialog: {e}"),
+        )
+    })?;
+    state
+        .grants
+        .issue(window.label(), GrantPurpose::Export, Some(format), path)
+        .map(Some)
+}
+
+#[tauri::command(async)]
+pub fn export_session(
+    state: State<'_, Arc<AppState>>,
+    window: WebviewWindow,
+    req: ExportSessionReq,
+) -> AppResult<ExportReceipt> {
+    let token = state
+        .grants
+        .consume(&req.grant_id, window.label(), GrantPurpose::Export)?;
+    if token.format != Some(req.format) {
+        state.grants.restore(token);
+        return Err(AppError::new(
+            ErrorCode::GrantInvalid,
+            Stage::Ipc,
+            "export grant was issued for a different format",
+        ));
+    }
+    let export_req = ExportRequest {
+        session_id: req.session_id,
+        format: req.format,
+        target_path: token.path.clone(),
+        expected_last_seq: req.expected_last_seq,
+        overwrite_confirmed: req.overwrite_confirmed,
+    };
+    match state.controller.export_session(&export_req) {
+        Ok(receipt) => Ok(receipt),
+        Err(err) => {
+            if err.code == ErrorCode::ExportTargetExists && !export_req.overwrite_confirmed {
+                state.grants.restore(token);
+            }
+            Err(err)
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn pick_model_source(
+    state: State<'_, Arc<AppState>>,
+    window: WebviewWindow,
+    req: PickModelSourceReq,
+) -> AppResult<Option<PathGrant>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let builder = window.dialog().file();
+    match req.kind {
+        ModelSourceKind::Archive => builder
+            .add_filter("Model archive", &["tar.bz2", "bz2"])
+            .pick_file(move |picked| {
+                let _ = tx.send(picked);
+            }),
+        ModelSourceKind::Folder => builder.pick_folder(move |picked| {
+            let _ = tx.send(picked);
+        }),
+    }
+    let picked = rx.await.map_err(|_| {
+        AppError::new(
+            ErrorCode::Internal,
+            Stage::Ipc,
+            "model source dialog closed without returning a result",
+        )
+    })?;
+    let Some(file_path) = picked else {
+        return Ok(None);
+    };
+    let path = file_path.into_path().map_err(|e| {
+        AppError::new(
+            ErrorCode::InvalidArgument,
+            Stage::Ipc,
+            format!("invalid model source path returned by dialog: {e}"),
+        )
+    })?;
+    let purpose = match req.kind {
+        ModelSourceKind::Archive => GrantPurpose::ModelSourceArchive,
+        ModelSourceKind::Folder => GrantPurpose::ModelSourceFolder,
+    };
+    state
+        .grants
+        .issue(window.label(), purpose, None, path)
+        .map(Some)
+}
+
+#[tauri::command(async)]
+pub fn list_models(state: State<'_, Arc<AppState>>) -> AppResult<Vec<ModelInfo>> {
+    state.models.list_models()
+}
+
+#[tauri::command(async)]
+pub fn install_model(
+    state: State<'_, Arc<AppState>>,
+    window: WebviewWindow,
+    req: InstallModelReq,
+    on_progress: Channel<ModelProgress>,
+) -> AppResult<ModelJobState> {
+    let source = match req.source {
+        InstallModelSourceInput::Official => ModelInstallSource::Official,
+        InstallModelSourceInput::HfMirror => ModelInstallSource::HfMirror,
+        InstallModelSourceInput::CustomHttps { base_url } => {
+            ModelInstallSource::CustomHttps { base_url }
+        }
+        InstallModelSourceInput::Grant { grant_id } => {
+            let token = state
+                .grants
+                .consume_model_source(&grant_id, window.label())?;
+            let path = token.path.to_string_lossy().into_owned();
+            match token.purpose {
+                GrantPurpose::ModelSourceArchive => ModelInstallSource::LocalArchive { path },
+                GrantPurpose::ModelSourceFolder => ModelInstallSource::LocalDirectory { path },
+                GrantPurpose::Export => {
+                    return Err(AppError::new(
+                        ErrorCode::GrantInvalid,
+                        Stage::Ipc,
+                        "export grant cannot be used as a model source",
+                    ));
+                }
+            }
+        }
+    };
+    let install_req = InstallModelRequest {
+        model_id: req.model_id,
+        precision: req.precision,
+        source,
+    };
+    let active_jobs = state.active_model_jobs.clone();
+    let progress_channel = on_progress;
+    let job_id = state.models.start_install(install_req, move |progress| {
+        if is_terminal_phase(progress.phase) {
+            active_jobs.lock().remove(&progress.job_id);
+        }
+        let _ = progress_channel.send(progress);
+    })?;
+    let job = state.models.get_job(&job_id)?;
+    if !is_terminal_phase(job.phase) {
+        state.active_model_jobs.lock().insert(job_id);
+    }
+    Ok(job)
+}
+
+#[tauri::command(async)]
+pub fn get_model_job(
+    state: State<'_, Arc<AppState>>,
+    req: ModelJobReq,
+) -> AppResult<ModelJobState> {
+    state.models.get_job(&req.job_id)
+}
+
+#[tauri::command(async)]
+pub fn cancel_model_job(
+    state: State<'_, Arc<AppState>>,
+    req: ModelJobReq,
+) -> AppResult<ModelJobState> {
+    state.models.cancel_job(&req.job_id)?;
+    state.models.get_job(&req.job_id)
+}
+
+#[tauri::command(async)]
+pub fn activate_model(state: State<'_, Arc<AppState>>, req: ActivateModelReq) -> AppResult<()> {
+    state
+        .models
+        .activate(&req.model_id, &req.version, req.precision)
+        .map(|_: ModelSet| ())
+}
+
+fn is_terminal_phase(phase: ModelJobPhase) -> bool {
+    matches!(
+        phase,
+        ModelJobPhase::Completed | ModelJobPhase::Cancelled | ModelJobPhase::Failed
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_decimal_string_and_numeric_seq_fields() {
+        let from_strings: EditSegmentReq = serde_json::from_str(
+            r#"{
+                "session_id": "s1",
+                "segment_id": "seg1",
+                "base_rev": 1,
+                "expected_selection_seq": "17",
+                "text": "hello",
+                "op_id": "op1"
+            }"#,
+        )
+        .expect("string seq");
+        assert_eq!(from_strings.expected_selection_seq, 17);
+
+        let from_number: EditSegmentReq = serde_json::from_str(
+            r#"{
+                "session_id": "s1",
+                "segment_id": "seg1",
+                "base_rev": 1,
+                "expected_selection_seq": 18,
+                "text": "hello",
+                "op_id": "op1"
+            }"#,
+        )
+        .expect("numeric seq");
+        assert_eq!(from_number.expected_selection_seq, 18);
+
+        let changes: GetChangesReq =
+            serde_json::from_str(r#"{"session_id":"s1","after_seq":"42"}"#).expect("changes");
+        assert_eq!(changes.after_seq, 42);
+    }
+}

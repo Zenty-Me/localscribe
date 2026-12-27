@@ -8,7 +8,6 @@ license.workspace = true
 localscribe-protocol.workspace = true
 hound.workspace = true
 tracing.workspace = true
-parking_lot.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true

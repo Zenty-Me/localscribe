@@ -28,7 +28,6 @@ directories.workspace = true
 parking_lot.workspace = true
 uuid.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -6,10 +6,7 @@ license.workspace = true
 
 [dependencies]
 localscribe-protocol.workspace = true
-localscribe-capture.workspace = true
 localscribe-audio.workspace = true
-localscribe-asr.workspace = true
-localscribe-storage.workspace = true
 localscribe-models.workspace = true
 crossbeam-channel.workspace = true
 parking_lot.workspace = true
@@ -21,5 +18,8 @@ serde_json.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+localscribe-capture.workspace = true
+localscribe-asr.workspace = true
+localscribe-storage.workspace = true
 tempfile.workspace = true
 hound.workspace = true
