@@ -1,0 +1,534 @@
+import { computed, ref } from "vue";
+import { defineStore } from "pinia";
+import { ipc } from "@/services/ipc";
+import { toAppError } from "@/services/errors";
+import { toggleMarkdownTask } from "@/services/markdown";
+import { useAppStore } from "@/stores/app";
+import type {
+  AiConfig,
+  AiConnectionTestResult,
+  AiNoteTemplate,
+  AiProviderProfile,
+  AiProviderProtocol,
+  AppError,
+  ExportReceipt,
+  SessionNoteRow,
+} from "@/types/protocol";
+
+export interface AiProviderPreset {
+  key: string;
+  name: string;
+  protocol: AiProviderProtocol;
+  baseUrl: string;
+  defaultModel: string;
+  modelExamples: string[];
+  needsKey: boolean;
+  hint: string;
+}
+
+export const AI_PROVIDER_PRESETS: ReadonlyArray<AiProviderPreset> = [
+  {
+    key: "deepseek",
+    name: "DeepSeek",
+    protocol: "openai_compatible",
+    baseUrl: "https://api.deepseek.com/v1",
+    defaultModel: "deepseek-chat",
+    modelExamples: ["deepseek-chat", "deepseek-reasoner"],
+    needsKey: true,
+    hint: "性价比极高，中文结构化整理表现优秀",
+  },
+  {
+    key: "openai",
+    name: "OpenAI",
+    protocol: "openai_compatible",
+    baseUrl: "https://api.openai.com/v1",
+    defaultModel: "gpt-4.1-mini",
+    modelExamples: ["gpt-4.1", "gpt-4.1-mini", "gpt-4o", "o4-mini"],
+    needsKey: true,
+    hint: "官方 OpenAI 接口（也支持自定义中转 Base URL）",
+  },
+  {
+    key: "anthropic",
+    name: "Anthropic Claude",
+    protocol: "anthropic",
+    baseUrl: "https://api.anthropic.com",
+    defaultModel: "claude-sonnet-4-5",
+    modelExamples: ["claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-4-5"],
+    needsKey: true,
+    hint: "Anthropic 原生 Messages API，长文总结与排版质量顶尖",
+  },
+  {
+    key: "gemini",
+    name: "Google Gemini",
+    protocol: "gemini",
+    baseUrl: "https://generativelanguage.googleapis.com",
+    defaultModel: "gemini-2.5-flash",
+    modelExamples: ["gemini-2.5-pro", "gemini-2.5-flash"],
+    needsKey: true,
+    hint: "Google Gemini 原生 API，超大上下文窗口适合数小时录音",
+  },
+  {
+    key: "qwen",
+    name: "通义千问 (DashScope)",
+    protocol: "openai_compatible",
+    baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    defaultModel: "qwen-plus",
+    modelExamples: ["qwen-max", "qwen-plus", "qwen-turbo", "qwen3-235b-a22b"],
+    needsKey: true,
+    hint: "阿里云百炼 OpenAI 兼容模式，国内直连稳定高速",
+  },
+  {
+    key: "kimi",
+    name: "月之暗面 Kimi",
+    protocol: "openai_compatible",
+    baseUrl: "https://api.moonshot.cn/v1",
+    defaultModel: "kimi-k2-0711-preview",
+    modelExamples: ["kimi-k2-0711-preview", "moonshot-v1-128k"],
+    needsKey: true,
+    hint: "Moonshot 长文本理解能力强，国内直连",
+  },
+  {
+    key: "glm",
+    name: "智谱 GLM",
+    protocol: "openai_compatible",
+    baseUrl: "https://open.bigmodel.cn/api/paas/v4",
+    defaultModel: "glm-4-plus",
+    modelExamples: ["glm-4-plus", "glm-4-flash"],
+    needsKey: true,
+    hint: "智谱开放平台 OpenAI 兼容接口",
+  },
+  {
+    key: "doubao",
+    name: "火山方舟 豆包",
+    protocol: "openai_compatible",
+    baseUrl: "https://ark.cn-beijing.volces.com/api/v3",
+    defaultModel: "doubao-1-5-pro-32k-250115",
+    modelExamples: ["doubao-1-5-pro-32k-250115", "ep-你的推理接入点ID"],
+    needsKey: true,
+    hint: "火山引擎方舟接口，模型名可填模型 ID 或推理接入点 ep-xxx",
+  },
+  {
+    key: "siliconflow",
+    name: "硅基流动 SiliconFlow",
+    protocol: "openai_compatible",
+    baseUrl: "https://api.siliconflow.cn/v1",
+    defaultModel: "Qwen/Qwen3-32B",
+    modelExamples: ["Qwen/Qwen3-32B", "deepseek-ai/DeepSeek-V3"],
+    needsKey: true,
+    hint: "聚合主流开源旗舰模型，国内高速直连",
+  },
+  {
+    key: "openrouter",
+    name: "OpenRouter",
+    protocol: "openai_compatible",
+    baseUrl: "https://openrouter.ai/api/v1",
+    defaultModel: "anthropic/claude-sonnet-4",
+    modelExamples: ["anthropic/claude-sonnet-4", "google/gemini-2.5-pro", "openai/gpt-4.1"],
+    needsKey: true,
+    hint: "一个 Key 调用全球所有主流模型",
+  },
+  {
+    key: "ollama",
+    name: "本地 Ollama（完全离线）",
+    protocol: "openai_compatible",
+    baseUrl: "http://localhost:11434/v1",
+    defaultModel: "qwen2.5:7b",
+    modelExamples: ["qwen2.5:7b", "qwen3:8b", "deepseek-r1:8b"],
+    needsKey: false,
+    hint: "连接本机 Ollama 服务，API Key 可留空，数据不出本机",
+  },
+  {
+    key: "lmstudio",
+    name: "本地 LM Studio（完全离线）",
+    protocol: "openai_compatible",
+    baseUrl: "http://localhost:1234/v1",
+    defaultModel: "local-model",
+    modelExamples: ["local-model"],
+    needsKey: false,
+    hint: "连接本机 LM Studio Local Server，API Key 可留空",
+  },
+  {
+    key: "custom",
+    name: "自定义 OpenAI 兼容 / 中转站",
+    protocol: "openai_compatible",
+    baseUrl: "https://",
+    defaultModel: "",
+    modelExamples: [],
+    needsKey: true,
+    hint: "支持任意自建或第三方 OpenAI / Claude / Gemini 代理接口",
+  },
+];
+
+export const AI_TEMPLATE_OPTIONS: ReadonlyArray<{
+  value: AiNoteTemplate;
+  label: string;
+  desc: string;
+}> = [
+  { value: "auto", label: "智能识别", desc: "自动判断内容类型并匹配最佳结构" },
+  { value: "tech_video", label: "技术视频学习", desc: "原理架构、命令步骤与术语纠错" },
+  { value: "meeting", label: "会议纪要与待办", desc: "共识结论、议题拆解与可勾选行动项" },
+  { value: "interview", label: "访谈与播客精要", desc: "核心观点、问答脉络与金句摘录" },
+  { value: "general", label: "通用结构化笔记", desc: "摘要、主题分节要点与核心结论" },
+];
+
+export interface PendingNoteOverwrite {
+  noteId: string;
+  grantId: string;
+  path: string;
+}
+
+export const useAiStore = defineStore("ai", () => {
+  const config = ref<AiConfig>({
+    active_profile_id: null,
+    default_template: "auto",
+    auto_rename_unnamed: true,
+    profiles: [],
+  });
+  const configLoaded = ref(false);
+  const configSaving = ref(false);
+  const testingConnection = ref(false);
+  const lastTestResult = ref<AiConnectionTestResult | null>(null);
+  const configModalOpen = ref(false);
+
+  const notesBySession = ref<Record<string, SessionNoteRow[]>>({});
+  const loadingNotes = ref(false);
+  const selectedNoteId = ref<string | null>(null);
+
+  const generating = ref(false);
+  const generatingSessionId = ref<string | null>(null);
+  const currentJobId = ref<string | null>(null);
+  const streamingMarkdown = ref("");
+  const progressMessage = ref<string | null>(null);
+  const generateError = ref<AppError | null>(null);
+  const savingNote = ref(false);
+  const exportingNote = ref(false);
+  const pendingNoteOverwrite = ref<PendingNoteOverwrite | null>(null);
+
+  const activeProfile = computed<AiProviderProfile | null>(() => {
+    const id = config.value.active_profile_id;
+    if (id) {
+      const found = config.value.profiles.find((p) => p.id === id);
+      if (found) return found;
+    }
+    return config.value.profiles[0] ?? null;
+  });
+
+  const hasConfiguredProvider = computed(() => config.value.profiles.length > 0);
+
+  function notesForSession(sessionId: string | null): SessionNoteRow[] {
+    if (!sessionId) return [];
+    return notesBySession.value[sessionId] ?? [];
+  }
+
+  async function loadConfig(): Promise<AiConfig> {
+    const loaded = await ipc().getAiConfig();
+    config.value = loaded;
+    configLoaded.value = true;
+    return loaded;
+  }
+
+  async function saveConfig(next: AiConfig): Promise<AiConfig> {
+    configSaving.value = true;
+    try {
+      const saved = await ipc().saveAiConfig(next);
+      config.value = saved;
+      configLoaded.value = true;
+      useAppStore().pushToast("AI 模型配置已保存", "success");
+      return saved;
+    } catch (e) {
+      useAppStore().pushToast(`保存 AI 配置失败：${toAppError(e).message}`, "error");
+      throw e;
+    } finally {
+      configSaving.value = false;
+    }
+  }
+
+  async function testConnection(profile: AiProviderProfile): Promise<AiConnectionTestResult> {
+    testingConnection.value = true;
+    lastTestResult.value = null;
+    try {
+      const res = await ipc().testAiConnection(profile);
+      lastTestResult.value = res;
+      return res;
+    } catch (e) {
+      const err = toAppError(e);
+      const failed: AiConnectionTestResult = {
+        ok: false,
+        latency_ms: 0,
+        model: profile.model,
+        message: err.message,
+      };
+      lastTestResult.value = failed;
+      return failed;
+    } finally {
+      testingConnection.value = false;
+    }
+  }
+
+  async function loadNotes(sessionId: string): Promise<SessionNoteRow[]> {
+    loadingNotes.value = true;
+    try {
+      const list = await ipc().listNotes({ session_id: sessionId });
+      notesBySession.value = { ...notesBySession.value, [sessionId]: list };
+      if (!selectedNoteId.value || !list.some((n) => n.note_id === selectedNoteId.value)) {
+        selectedNoteId.value = list[0]?.note_id ?? null;
+      }
+      return list;
+    } finally {
+      loadingNotes.value = false;
+    }
+  }
+
+  async function generateNote(params: {
+    sessionId: string;
+    profileId?: string | null;
+    template?: AiNoteTemplate;
+    customInstruction?: string | null;
+    onCompleted?: (note: SessionNoteRow) => void;
+  }): Promise<void> {
+    if (generating.value) return;
+    if (!configLoaded.value) {
+      await loadConfig();
+    }
+    if (!hasConfiguredProvider.value) {
+      configModalOpen.value = true;
+      useAppStore().pushToast("请先配置一个 AI 模型（支持 DeepSeek / OpenAI / Claude / Gemini / Ollama 等）", "info");
+      return;
+    }
+
+    generating.value = true;
+    generatingSessionId.value = params.sessionId;
+    streamingMarkdown.value = "";
+    progressMessage.value = "正在连接 AI 模型并分析转写内容…";
+    generateError.value = null;
+
+    try {
+      const receipt = await ipc().generateAiNote(
+        {
+          session_id: params.sessionId,
+          profile_id: params.profileId ?? activeProfile.value?.id ?? null,
+          template: params.template ?? config.value.default_template,
+          custom_instruction: params.customInstruction?.trim() || null,
+        },
+        (ev) => {
+          if (currentJobId.value && ev.job_id !== currentJobId.value) return;
+          switch (ev.type) {
+            case "started":
+              progressMessage.value = `正在使用 ${ev.model} 流式整理笔记…`;
+              break;
+            case "progress":
+              progressMessage.value = ev.message;
+              break;
+            case "chunk":
+              progressMessage.value = null;
+              streamingMarkdown.value += ev.delta;
+              break;
+            case "completed": {
+              generating.value = false;
+              generatingSessionId.value = null;
+              currentJobId.value = null;
+              progressMessage.value = null;
+              streamingMarkdown.value = "";
+              const existing = notesBySession.value[ev.note.session_id] ?? [];
+              notesBySession.value = {
+                ...notesBySession.value,
+                [ev.note.session_id]: [
+                  ev.note,
+                  ...existing.filter((n) => n.note_id !== ev.note.note_id),
+                ],
+              };
+              selectedNoteId.value = ev.note.note_id;
+              useAppStore().pushToast("AI 结构化笔记已生成并保存", "success");
+              params.onCompleted?.(ev.note);
+              break;
+            }
+            case "cancelled":
+              generating.value = false;
+              generatingSessionId.value = null;
+              currentJobId.value = null;
+              progressMessage.value = null;
+              streamingMarkdown.value = "";
+              useAppStore().pushToast("已取消 AI 整理", "info");
+              break;
+            case "error":
+              generating.value = false;
+              generatingSessionId.value = null;
+              currentJobId.value = null;
+              progressMessage.value = null;
+              generateError.value = ev.error;
+              useAppStore().pushToast(`AI 整理失败：${ev.error.message}`, "error");
+              break;
+          }
+        },
+      );
+      currentJobId.value = receipt.job_id;
+    } catch (e) {
+      generating.value = false;
+      generatingSessionId.value = null;
+      currentJobId.value = null;
+      progressMessage.value = null;
+      generateError.value = toAppError(e);
+      useAppStore().pushToast(`启动 AI 整理失败：${generateError.value.message}`, "error");
+    }
+  }
+
+  async function cancelGeneration(): Promise<void> {
+    const jobId = currentJobId.value;
+    if (!jobId) return;
+    await ipc().cancelAiNote({ job_id: jobId });
+  }
+
+  async function updateNote(
+    note: SessionNoteRow,
+    patch: { title?: string; summary?: string; markdown: string; structured?: SessionNoteRow["structured"] },
+  ): Promise<SessionNoteRow> {
+    savingNote.value = true;
+    try {
+      const updated = await ipc().updateNote({
+        note_id: note.note_id,
+        title: patch.title ?? note.title,
+        summary: patch.summary ?? note.summary,
+        markdown: patch.markdown,
+        structured: patch.structured ?? note.structured,
+      });
+      const list = notesBySession.value[updated.session_id] ?? [];
+      notesBySession.value = {
+        ...notesBySession.value,
+        [updated.session_id]: list.map((n) => (n.note_id === updated.note_id ? updated : n)),
+      };
+      return updated;
+    } finally {
+      savingNote.value = false;
+    }
+  }
+
+  async function toggleTaskInNote(note: SessionNoteRow, taskIndex: number): Promise<SessionNoteRow> {
+    const nextMarkdown = toggleMarkdownTask(note.markdown, taskIndex);
+    const nextStructured = note.structured ? structuredClone(note.structured) : null;
+    if (nextStructured && nextStructured.action_items[taskIndex]) {
+      nextStructured.action_items[taskIndex].done = !nextStructured.action_items[taskIndex].done;
+    }
+    return updateNote(note, { markdown: nextMarkdown, structured: nextStructured });
+  }
+
+  async function deleteNote(note: SessionNoteRow): Promise<void> {
+    await ipc().deleteNote({ note_id: note.note_id });
+    const next = (notesBySession.value[note.session_id] ?? []).filter(
+      (n) => n.note_id !== note.note_id,
+    );
+    notesBySession.value = { ...notesBySession.value, [note.session_id]: next };
+    if (selectedNoteId.value === note.note_id) {
+      selectedNoteId.value = next[0]?.note_id ?? null;
+    }
+    useAppStore().pushToast("已删除该 AI 笔记版本", "info");
+  }
+
+  async function exportNote(note: SessionNoteRow): Promise<ExportReceipt | null> {
+    exportingNote.value = true;
+    try {
+      const safeName = `${note.title || "ai-note"}-AI笔记`.replace(/[\\/:*?"<>|]/g, "_");
+      const grant = await ipc().pickExportTarget({
+        format: "markdown",
+        default_name: safeName,
+      });
+      if (!grant) return null;
+      try {
+        const receipt = await ipc().exportNote({
+          note_id: note.note_id,
+          grant_id: grant.grant_id,
+          overwrite_confirmed: false,
+        });
+        useAppStore().pushToast(`AI 笔记已导出：${receipt.path}`, "success");
+        return receipt;
+      } catch (e) {
+        const err = toAppError(e);
+        if (err.code === "export_target_exists") {
+          pendingNoteOverwrite.value = {
+            noteId: note.note_id,
+            grantId: grant.grant_id,
+            path: grant.display_name,
+          };
+          return null;
+        }
+        throw err;
+      }
+    } catch (e) {
+      useAppStore().pushToast(`导出 AI 笔记失败：${toAppError(e).message}`, "error");
+      throw e;
+    } finally {
+      exportingNote.value = false;
+    }
+  }
+
+  async function confirmNoteOverwrite(): Promise<ExportReceipt | null> {
+    const pending = pendingNoteOverwrite.value;
+    if (!pending) return null;
+    exportingNote.value = true;
+    try {
+      const receipt = await ipc().exportNote({
+        note_id: pending.noteId,
+        grant_id: pending.grantId,
+        overwrite_confirmed: true,
+      });
+      pendingNoteOverwrite.value = null;
+      useAppStore().pushToast(`AI 笔记已覆盖导出：${receipt.path}`, "success");
+      return receipt;
+    } catch (e) {
+      useAppStore().pushToast(`覆盖导出失败：${toAppError(e).message}`, "error");
+      throw e;
+    } finally {
+      exportingNote.value = false;
+    }
+  }
+
+  function cancelNoteOverwrite(): void {
+    pendingNoteOverwrite.value = null;
+  }
+
+  function openConfigModal(): void {
+    lastTestResult.value = null;
+    configModalOpen.value = true;
+  }
+
+  function closeConfigModal(): void {
+    configModalOpen.value = false;
+  }
+
+  return {
+    config,
+    configLoaded,
+    configSaving,
+    testingConnection,
+    lastTestResult,
+    configModalOpen,
+    notesBySession,
+    loadingNotes,
+    selectedNoteId,
+    generating,
+    generatingSessionId,
+    currentJobId,
+    streamingMarkdown,
+    progressMessage,
+    generateError,
+    savingNote,
+    exportingNote,
+    pendingNoteOverwrite,
+    activeProfile,
+    hasConfiguredProvider,
+    notesForSession,
+    loadConfig,
+    saveConfig,
+    testConnection,
+    loadNotes,
+    generateNote,
+    cancelGeneration,
+    updateNote,
+    toggleTaskInNote,
+    deleteNote,
+    exportNote,
+    confirmNoteOverwrite,
+    cancelNoteOverwrite,
+    openConfigModal,
+    closeConfigModal,
+  };
+});

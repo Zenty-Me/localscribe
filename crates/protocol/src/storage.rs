@@ -407,4 +407,36 @@ pub trait StorageHandle: Send + Sync {
     fn select_revision(&self, req: &SelectRevisionRequest) -> AppResult<EditSegmentOutcome>;
     fn export(&self, req: &ExportRequest) -> AppResult<ExportReceipt>;
     fn recover_interrupted(&self) -> AppResult<Vec<String>>;
+
+    fn list_notes(&self, _session_id: &str) -> AppResult<Vec<crate::SessionNoteRow>> {
+        Ok(Vec::new())
+    }
+    fn save_note(&self, _req: crate::SaveNoteRequest) -> AppResult<crate::SessionNoteRow> {
+        Err(crate::AppError::new(
+            crate::ErrorCode::Internal,
+            crate::Stage::Storage,
+            "notes storage not implemented",
+        ))
+    }
+    fn update_note(&self, _req: crate::UpdateNoteRequest) -> AppResult<crate::SessionNoteRow> {
+        Err(crate::AppError::new(
+            crate::ErrorCode::Internal,
+            crate::Stage::Storage,
+            "notes storage not implemented",
+        ))
+    }
+    fn delete_note(&self, _note_id: &str) -> AppResult<()> {
+        Err(crate::AppError::new(
+            crate::ErrorCode::Internal,
+            crate::Stage::Storage,
+            "notes storage not implemented",
+        ))
+    }
+    fn export_note(&self, _req: &crate::ExportNoteRequest) -> AppResult<ExportReceipt> {
+        Err(crate::AppError::new(
+            crate::ErrorCode::Internal,
+            crate::Stage::Export,
+            "note export not implemented",
+        ))
+    }
 }

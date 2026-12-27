@@ -2,17 +2,27 @@ import type { IpcTransport } from "@/services/ipc";
 import type {
   AckRenderReq,
   ActivateModelReq,
+  AiConfig,
+  AiConnectionTestResult,
+  AiJobReceipt,
+  AiNoteStreamEvent,
+  AiProviderProfile,
   BootstrapPayload,
+  CancelAiNoteReq,
+  DeleteNoteReq,
   DeleteSessionReq,
   DeviceInfo,
   EditSegmentOutcome,
   EditSegmentReq,
+  ExportNoteReq,
   ExportReceipt,
   ExportSessionReq,
   ExportUnsavedReq,
+  GenerateAiNoteReq,
   GetChangesReq,
   GetSnapshotReq,
   InstallModelReq,
+  ListNotesReq,
   ListRevisionsReq,
   ListSessionsReq,
   ModelInfo,
@@ -29,6 +39,7 @@ import type {
   RuntimeStatus,
   SelectRevisionReq,
   SessionListPage,
+  SessionNoteRow,
   SessionOpReq,
   SessionRow,
   SnapshotPage,
@@ -37,6 +48,7 @@ import type {
   SubscribeReq,
   SubscriptionAck,
   UnsubscribeReq,
+  UpdateNoteReq,
   WireEvent,
 } from "@/types/protocol";
 import {
@@ -108,6 +120,21 @@ export class MockTransport implements IpcTransport {
   cancelModelJobImpl: ((req: ModelJobReq) => Promise<ModelJobState | null>) | null = null;
   cancelModelJobRequests: ModelJobReq[] = [];
   activateModelRequests: ActivateModelReq[] = [];
+  aiConfig: AiConfig = {
+    active_profile_id: null,
+    default_template: "auto",
+    auto_rename_unnamed: true,
+    profiles: [],
+  };
+  notesBySession: Record<string, SessionNoteRow[]> = {};
+  generateAiNoteImpl:
+    | ((req: GenerateAiNoteReq, onEvent: (ev: AiNoteStreamEvent) => void) => Promise<AiJobReceipt>)
+    | null = null;
+  cancelAiNoteRequests: CancelAiNoteReq[] = [];
+  updateNoteRequests: UpdateNoteReq[] = [];
+  deleteNoteRequests: DeleteNoteReq[] = [];
+  exportNoteImpl: ((req: ExportNoteReq) => Promise<ExportReceipt>) | null = null;
+  exportNoteRequests: ExportNoteReq[] = [];
 
   subscribePendingSnapshots?: () => void;
 
@@ -320,5 +347,71 @@ export class MockTransport implements IpcTransport {
 
   async activateModel(req: ActivateModelReq): Promise<void> {
     this.activateModelRequests.push(req);
+  }
+
+  async getAiConfig(): Promise<AiConfig> {
+    return structuredClone(this.aiConfig);
+  }
+
+  async saveAiConfig(req: AiConfig): Promise<AiConfig> {
+    this.aiConfig = structuredClone(req);
+    return structuredClone(this.aiConfig);
+  }
+
+  async testAiConnection(req: AiProviderProfile): Promise<AiConnectionTestResult> {
+    return { ok: true, latency_ms: 42, model: req.model, message: "连接成功（42 ms）" };
+  }
+
+  async listNotes(req: ListNotesReq): Promise<SessionNoteRow[]> {
+    return [...(this.notesBySession[req.session_id] ?? [])];
+  }
+
+  async generateAiNote(
+    req: GenerateAiNoteReq,
+    onEvent: (ev: AiNoteStreamEvent) => void,
+  ): Promise<AiJobReceipt> {
+    if (this.generateAiNoteImpl) return this.generateAiNoteImpl(req, onEvent);
+    return { job_id: "ai-mock-1" };
+  }
+
+  async cancelAiNote(req: CancelAiNoteReq): Promise<void> {
+    this.cancelAiNoteRequests.push(req);
+  }
+
+  async updateNote(req: UpdateNoteReq): Promise<SessionNoteRow> {
+    this.updateNoteRequests.push(req);
+    for (const list of Object.values(this.notesBySession)) {
+      const idx = list.findIndex((n) => n.note_id === req.note_id);
+      if (idx >= 0) {
+        const updated: SessionNoteRow = {
+          ...list[idx],
+          title: req.title ?? list[idx].title,
+          summary: req.summary ?? list[idx].summary,
+          markdown: req.markdown,
+          structured: req.structured ?? list[idx].structured,
+        };
+        list[idx] = updated;
+        return updated;
+      }
+    }
+    throw new Error("MockTransport: note not found");
+  }
+
+  async deleteNote(req: DeleteNoteReq): Promise<void> {
+    this.deleteNoteRequests.push(req);
+    for (const [sid, list] of Object.entries(this.notesBySession)) {
+      this.notesBySession[sid] = list.filter((n) => n.note_id !== req.note_id);
+    }
+  }
+
+  async exportNote(req: ExportNoteReq): Promise<ExportReceipt> {
+    this.exportNoteRequests.push(req);
+    if (this.exportNoteImpl) return this.exportNoteImpl(req);
+    return {
+      path: "C:\\exports\\note.md",
+      format: "markdown",
+      last_seq: "1",
+      segment_count: 1,
+    };
   }
 }

@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { useAppStore } from "@/stores/app";
 import { useHistoryStore } from "@/stores/history";
 import { useSessionStore } from "@/stores/session";
+import { useAiStore } from "@/stores/ai";
 import { toAppError } from "@/services/errors";
 import {
   backendDisplayLabel,
@@ -16,6 +17,7 @@ import {
   shortModelName,
 } from "@/services/format";
 import type { ExportFormat, SegmentRow, SessionRow } from "@/types/protocol";
+import AiNotePanel from "@/components/AiNotePanel.vue";
 import ConfirmDialog from "@/components/ConfirmDialog.vue";
 import ConfirmOverwriteDialog from "@/components/ConfirmOverwriteDialog.vue";
 import EditConflictDialog from "@/components/EditConflictDialog.vue";
@@ -24,6 +26,7 @@ import RevisionDrawer from "@/components/RevisionDrawer.vue";
 const app = useAppStore();
 const history = useHistoryStore();
 const session = useSessionStore();
+const ai = useAiStore();
 
 const EXPORT_FORMATS: ReadonlyArray<{ format: ExportFormat; label: string }> = [
   { format: "markdown", label: "Markdown" },
@@ -33,9 +36,12 @@ const EXPORT_FORMATS: ReadonlyArray<{ format: ExportFormat; label: string }> = [
 ];
 
 type ListFilter = "all" | "non_empty" | "empty";
+type DetailMode = "transcript" | "ai" | "split";
 
 const searchInput = ref(history.searchQuery);
 const filterMode = ref<ListFilter>("all");
+const detailMode = ref<DetailMode>("transcript");
+const highlightedSegmentId = ref<string | null>(null);
 const batchMode = ref(false);
 const selectedBatchIds = ref<string[]>([]);
 const batchDeleteConfirm = ref<{ ids: string[]; label: string } | null>(null);
@@ -55,6 +61,18 @@ const deleteBusy = ref(false);
 const exportingFormat = ref<ExportFormat | null>(null);
 
 let searchTimer: number | null = null;
+let highlightTimer: number | null = null;
+
+const sessionNotes = computed(() =>
+  history.selectedSessionId ? ai.notesForSession(history.selectedSessionId) : [],
+);
+
+const isGeneratingSelected = computed(
+  () =>
+    ai.generating &&
+    history.selectedSessionId !== null &&
+    ai.generatingSessionId === history.selectedSessionId,
+);
 
 function isSessionActive(entry: SessionRow): boolean {
   return (
@@ -116,22 +134,82 @@ watch(searchInput, (value) => {
 
 watch(
   () => history.selectedSessionId,
-  () => {
+  (id) => {
     renamingTitle.value = false;
     titleError.value = null;
     detailSearch.value = "";
+    highlightedSegmentId.value = null;
     cancelEdit();
+    if (id) {
+      void ai.loadNotes(id);
+    }
   },
+  { immediate: true },
 );
 
 onMounted(async () => {
+  if (!ai.configLoaded) {
+    void ai.loadConfig().catch(() => {});
+  }
   await history.loadSessions(true);
   autoSelectIfNeeded();
 });
 
 onUnmounted(() => {
   if (searchTimer !== null) window.clearTimeout(searchTimer);
+  if (highlightTimer !== null) window.clearTimeout(highlightTimer);
 });
+
+async function jumpToTimestamp(ms: number): Promise<void> {
+  const list = history.segments;
+  if (list.length === 0) return;
+  let target =
+    list.find((seg) => seg.start_ms <= ms && ms <= seg.end_ms) ?? null;
+  if (!target) {
+    let best: SegmentRow = list[0];
+    let bestDiff = Math.abs(list[0].start_ms - ms);
+    for (const seg of list) {
+      const diff = Math.abs(seg.start_ms - ms);
+      if (diff < bestDiff) {
+        best = seg;
+        bestDiff = diff;
+      }
+    }
+    target = best;
+  }
+
+  detailSearch.value = "";
+  if (detailMode.value === "ai") {
+    detailMode.value = window.innerWidth >= 1120 ? "split" : "transcript";
+  }
+
+  highlightedSegmentId.value = target.segment_id;
+  if (highlightTimer !== null) window.clearTimeout(highlightTimer);
+  highlightTimer = window.setTimeout(() => {
+    highlightedSegmentId.value = null;
+  }, 2400);
+
+  await nextTick();
+  const el = document.querySelector<HTMLElement>(
+    `[data-segment-id="${CSS.escape(target.segment_id)}"]`,
+  );
+  el?.scrollIntoView({ behavior: "smooth", block: "center" });
+}
+
+async function syncTitleFromAi(title: string): Promise<void> {
+  const current = history.snapshotSession;
+  const trimmed = title.trim();
+  if (!current || !trimmed || current.title === trimmed) return;
+  try {
+    await history.renameSession(current.id, trimmed);
+  } catch (e) {
+    app.pushToast(`同步标题失败：${toAppError(e).message}`, "error");
+  }
+}
+
+function toggleSplitMode(): void {
+  detailMode.value = detailMode.value === "split" ? "ai" : "split";
+}
 
 function autoSelectIfNeeded(): void {
   const list = filteredSessions.value;
@@ -434,6 +512,13 @@ async function confirmDelete(): Promise<void> {
         </p>
       </div>
       <div class="view-actions">
+        <button
+          class="btn btn-ghost btn-small"
+          type="button"
+          @click="ai.openConfigModal()"
+        >
+          配置 AI 模型
+        </button>
         <button
           v-if="emptySessions.length > 0"
           class="btn btn-ghost btn-small"
@@ -754,9 +839,17 @@ async function confirmDelete(): Promise<void> {
             </div>
 
             <div class="detail-actions">
-              <div class="export-group" role="group" aria-label="复制与导出会话">
+              <div class="export-group" role="group" aria-label="AI 整理、复制与导出会话">
                 <button
                   class="btn btn-primary btn-small"
+                  type="button"
+                  :disabled="history.segments.length === 0"
+                  @click="detailMode = detailMode === 'ai' ? 'split' : 'ai'"
+                >
+                  {{ sessionNotes.length > 0 ? "✨ 查看 AI 笔记" : "✨ AI 整理笔记" }}
+                </button>
+                <button
+                  class="btn btn-ghost btn-small"
                   type="button"
                   :disabled="history.segments.length === 0"
                   @click="copyFullTranscript"
@@ -785,6 +878,44 @@ async function confirmDelete(): Promise<void> {
             </div>
           </section>
 
+          <div class="detail-mode-tabs" role="tablist" aria-label="详情内容视图">
+            <button
+              type="button"
+              role="tab"
+              class="detail-tab"
+              :class="{ active: detailMode === 'transcript' }"
+              :aria-selected="detailMode === 'transcript'"
+              @click="detailMode = 'transcript'"
+            >
+              <span>原始字幕</span>
+              <span class="badge badge-neutral num">{{ history.snapshotSession.segment_count }}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="detail-tab"
+              :class="{ active: detailMode === 'ai' }"
+              :aria-selected="detailMode === 'ai'"
+              @click="detailMode = 'ai'"
+            >
+              <span v-if="isGeneratingSelected" class="status-dot dot-live" aria-hidden="true"></span>
+              <span>✨ AI 结构化笔记</span>
+              <span v-if="sessionNotes.length > 0" class="badge badge-teal num">
+                {{ sessionNotes.length }}
+              </span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="detail-tab"
+              :class="{ active: detailMode === 'split' }"
+              :aria-selected="detailMode === 'split'"
+              @click="detailMode = 'split'"
+            >
+              <span>分栏对照</span>
+            </button>
+          </div>
+
           <div v-if="history.actionError" class="banner banner-danger" role="alert">
             <span>{{ history.actionError.message }} [{{ history.actionError.code }}]</span>
             <button
@@ -802,130 +933,150 @@ async function confirmDelete(): Promise<void> {
             </button>
           </div>
 
-          <section class="panel caption-panel">
-            <header class="caption-toolbar">
-              <div class="toolbar-left">
-                <h3 class="caption-heading">已确认段落</h3>
-                <span class="badge badge-neutral num">
-                  <template v-if="detailSearch.trim()">
-                    匹配 {{ filteredSegments.length }} / {{ history.segments.length }} 段
+          <div :class="{ 'detail-split-layout': detailMode === 'split' }">
+            <section
+              v-if="detailMode === 'transcript' || detailMode === 'split'"
+              class="panel caption-panel"
+            >
+              <header class="caption-toolbar">
+                <div class="toolbar-left">
+                  <h3 class="caption-heading">已确认段落</h3>
+                  <span class="badge badge-neutral num">
+                    <template v-if="detailSearch.trim()">
+                      匹配 {{ filteredSegments.length }} / {{ history.segments.length }} 段
+                    </template>
+                    <template v-else>
+                      {{ history.segments.length }} 段已加载
+                    </template>
+                  </span>
+                </div>
+                <div class="toolbar-right">
+                  <input
+                    v-if="history.segments.length > 0"
+                    v-model="detailSearch"
+                    class="input detail-search-input"
+                    type="search"
+                    placeholder="在当前会话内查找…"
+                    aria-label="在当前会话内搜索字幕段落"
+                  />
+                  <button
+                    v-if="history.segmentCursor"
+                    class="btn btn-ghost btn-small"
+                    type="button"
+                    :disabled="history.loadingOlderSegments"
+                    @click="history.loadOlderSegments()"
+                  >
+                    {{ history.loadingOlderSegments ? "正在加载更早段落…" : "加载更早段落" }}
+                  </button>
+                </div>
+              </header>
+
+              <div v-if="history.segments.length === 0" class="state-inline">
+                该会话暂无已确认段落
+              </div>
+              <div v-else-if="filteredSegments.length === 0" class="state-inline">
+                未找到包含「{{ detailSearch.trim() }}」的字幕段落
+              </div>
+              <ol v-else class="segment-list">
+                <li
+                  v-for="segment in filteredSegments"
+                  :key="segment.segment_id"
+                  :data-segment-id="segment.segment_id"
+                  class="segment-row"
+                  :class="{
+                    editing: editingId === segment.segment_id,
+                    highlighted: highlightedSegmentId === segment.segment_id,
+                  }"
+                >
+                  <template v-if="editingId === segment.segment_id">
+                    <div class="segment-row-head">
+                      <span class="segment-time num">
+                        [{{ formatTimestamp(segment.start_ms) }}]
+                      </span>
+                      <span class="badge badge-neutral num">
+                        基于修订 #{{ segment.selected_rev }}
+                      </span>
+                    </div>
+                    <textarea
+                      v-model="editText"
+                      class="textarea segment-editor"
+                      rows="3"
+                      aria-label="编辑字幕段落"
+                    ></textarea>
+                    <p v-if="editError" class="field-hint field-hint-error">{{ editError }}</p>
+                    <div class="segment-actions">
+                      <button
+                        class="btn btn-ghost btn-small"
+                        type="button"
+                        :disabled="history.editSaving"
+                        @click="cancelEdit"
+                      >
+                        取消
+                      </button>
+                      <button
+                        class="btn btn-primary btn-small"
+                        type="button"
+                        :disabled="history.editSaving"
+                        @click="saveEdit(segment)"
+                      >
+                        {{ history.editSaving ? "正在保存…" : "保存修改" }}
+                      </button>
+                    </div>
                   </template>
                   <template v-else>
-                    {{ history.segments.length }} 段已加载
+                    <div class="segment-row-head">
+                      <span class="segment-time num">
+                        [{{ formatTimestamp(segment.start_ms) }}]
+                      </span>
+                      <span class="badge badge-neutral num">
+                        修订 {{ segment.revision_count }}
+                      </span>
+                      <span v-if="segment.estimated" class="badge badge-warn">估算</span>
+                      <span v-if="segment.cut_reason !== 'silence'" class="segment-cut">
+                        {{ cutReasonLabel(segment.cut_reason) }}
+                      </span>
+                    </div>
+                    <p class="segment-text">{{ segment.text }}</p>
+                    <div class="segment-actions">
+                      <button
+                        class="btn btn-ghost btn-small"
+                        type="button"
+                        @click="copySingleSegment(segment)"
+                      >
+                        复制
+                      </button>
+                      <button
+                        class="btn btn-ghost btn-small"
+                        type="button"
+                        :disabled="history.editSaving"
+                        @click="startEdit(segment)"
+                      >
+                        编辑
+                      </button>
+                      <button
+                        class="btn btn-ghost btn-small"
+                        type="button"
+                        @click="openRevisions(segment)"
+                      >
+                        修订历史（{{ segment.revision_count }}）
+                      </button>
+                    </div>
                   </template>
-                </span>
-              </div>
-              <div class="toolbar-right">
-                <input
-                  v-if="history.segments.length > 0"
-                  v-model="detailSearch"
-                  class="input detail-search-input"
-                  type="search"
-                  placeholder="在当前会话内查找…"
-                  aria-label="在当前会话内搜索字幕段落"
-                />
-                <button
-                  v-if="history.segmentCursor"
-                  class="btn btn-ghost btn-small"
-                  type="button"
-                  :disabled="history.loadingOlderSegments"
-                  @click="history.loadOlderSegments()"
-                >
-                  {{ history.loadingOlderSegments ? "正在加载更早段落…" : "加载更早段落" }}
-                </button>
-              </div>
-            </header>
+                </li>
+              </ol>
+            </section>
 
-            <div v-if="history.segments.length === 0" class="state-inline">
-              该会话暂无已确认段落
-            </div>
-            <div v-else-if="filteredSegments.length === 0" class="state-inline">
-              未找到包含「{{ detailSearch.trim() }}」的字幕段落
-            </div>
-            <ol v-else class="segment-list">
-              <li
-                v-for="segment in filteredSegments"
-                :key="segment.segment_id"
-                class="segment-row"
-                :class="{ editing: editingId === segment.segment_id }"
-              >
-                <template v-if="editingId === segment.segment_id">
-                  <div class="segment-row-head">
-                    <span class="segment-time num">
-                      [{{ formatTimestamp(segment.start_ms) }}]
-                    </span>
-                    <span class="badge badge-neutral num">
-                      基于修订 #{{ segment.selected_rev }}
-                    </span>
-                  </div>
-                  <textarea
-                    v-model="editText"
-                    class="textarea segment-editor"
-                    rows="3"
-                    aria-label="编辑字幕段落"
-                  ></textarea>
-                  <p v-if="editError" class="field-hint field-hint-error">{{ editError }}</p>
-                  <div class="segment-actions">
-                    <button
-                      class="btn btn-ghost btn-small"
-                      type="button"
-                      :disabled="history.editSaving"
-                      @click="cancelEdit"
-                    >
-                      取消
-                    </button>
-                    <button
-                      class="btn btn-primary btn-small"
-                      type="button"
-                      :disabled="history.editSaving"
-                      @click="saveEdit(segment)"
-                    >
-                      {{ history.editSaving ? "正在保存…" : "保存修改" }}
-                    </button>
-                  </div>
-                </template>
-                <template v-else>
-                  <div class="segment-row-head">
-                    <span class="segment-time num">
-                      [{{ formatTimestamp(segment.start_ms) }}]
-                    </span>
-                    <span class="badge badge-neutral num">
-                      修订 {{ segment.revision_count }}
-                    </span>
-                    <span v-if="segment.estimated" class="badge badge-warn">估算</span>
-                    <span v-if="segment.cut_reason !== 'silence'" class="segment-cut">
-                      {{ cutReasonLabel(segment.cut_reason) }}
-                    </span>
-                  </div>
-                  <p class="segment-text">{{ segment.text }}</p>
-                  <div class="segment-actions">
-                    <button
-                      class="btn btn-ghost btn-small"
-                      type="button"
-                      @click="copySingleSegment(segment)"
-                    >
-                      复制
-                    </button>
-                    <button
-                      class="btn btn-ghost btn-small"
-                      type="button"
-                      :disabled="history.editSaving"
-                      @click="startEdit(segment)"
-                    >
-                      编辑
-                    </button>
-                    <button
-                      class="btn btn-ghost btn-small"
-                      type="button"
-                      @click="openRevisions(segment)"
-                    >
-                      修订历史（{{ segment.revision_count }}）
-                    </button>
-                  </div>
-                </template>
-              </li>
-            </ol>
-          </section>
+            <AiNotePanel
+              v-if="detailMode === 'ai' || detailMode === 'split'"
+              :session-id="history.snapshotSession.id"
+              :session-title="history.snapshotSession.title || '未命名会话'"
+              :segment-count="history.snapshotSession.segment_count"
+              :split-mode="detailMode === 'split'"
+              @jump-timestamp="jumpToTimestamp"
+              @sync-title="syncTitleFromAi"
+              @toggle-split="toggleSplitMode"
+            />
+          </div>
         </template>
       </section>
     </div>

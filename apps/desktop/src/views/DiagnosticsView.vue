@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import { useAppStore } from "@/stores/app";
+import { useAiStore } from "@/stores/ai";
 import { backendDisplayLabel } from "@/services/format";
 
 const app = useAppStore();
+const ai = useAiStore();
 const checking = ref(false);
 
 const runtime = computed(() => app.runtime);
@@ -45,6 +47,9 @@ function onThreadsChange(event: Event): void {
 
 onMounted(() => {
   void checkRuntime();
+  if (!ai.configLoaded) {
+    void ai.loadConfig().catch(() => {});
+  }
 });
 </script>
 
@@ -258,6 +263,39 @@ onMounted(() => {
       </div>
     </section>
 
+    <section class="panel">
+      <header class="panel-header">
+        <div>
+          <h2 class="panel-title">AI 结构化笔记模型</h2>
+          <p class="panel-subtitle">
+            配置用于将历史转写稿整理为结构化 Markdown 笔记的大模型（支持全部主流云端与本地 Ollama）。
+          </p>
+        </div>
+        <button class="btn btn-primary btn-small" type="button" @click="ai.openConfigModal()">
+          配置 AI 模型
+        </button>
+      </header>
+      <div class="panel-body">
+        <div class="kv-grid">
+          <div class="kv">
+            <span class="kv-label">当前默认模型</span>
+            <span class="kv-value">
+              <template v-if="ai.activeProfile">
+                {{ ai.activeProfile.name }}（{{ ai.activeProfile.model }}）
+              </template>
+              <template v-else>
+                <span class="muted">尚未配置，可点击右上角按钮选择厂商预设</span>
+              </template>
+            </span>
+          </div>
+          <div class="kv">
+            <span class="kv-label">已保存配置数</span>
+            <span class="kv-value num">{{ ai.config.profiles.length }} 个</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <section class="panel privacy-panel">
       <header class="panel-header">
         <h2 class="panel-title">本地隐私边界说明</h2>
@@ -269,7 +307,7 @@ onMounted(() => {
           </li>
           <li>仅保存识别文字与必要元数据，不保留原始音频；检测到本机 NVIDIA CUDA GPU 时自动启用 GPU 加速，否则回退 CPU。</li>
           <li>
-            音频与转写文字不会上传到任何服务器；仅在你主动确认在线下载模型时访问所选模型来源。
+            音频与转写文字默认不上传到任何服务器；仅在你主动下载模型或点击「AI 整理笔记」时，按你配置的接口访问对应模型服务（使用本地 Ollama 时全程离线）。
           </li>
           <li>导出仅写入你通过系统文件选择框授权的目标路径。</li>
         </ul>

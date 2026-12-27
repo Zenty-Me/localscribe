@@ -643,6 +643,118 @@ export interface ActivateModelReq {
   precision: Precision;
 }
 
+// ============================================================================
+// AI Structured Markdown Notes & Multi-Provider LLM Config
+// ============================================================================
+
+export type AiProviderProtocol = "openai_compatible" | "anthropic" | "gemini";
+export type AiNoteTemplate = "auto" | "general" | "tech_video" | "meeting" | "interview";
+
+export interface AiProviderProfile {
+  id: string;
+  name: string;
+  protocol: AiProviderProtocol;
+  base_url: string;
+  api_key: string;
+  model: string;
+  temperature: number;
+}
+
+export interface AiConfig {
+  active_profile_id: string | null;
+  default_template: AiNoteTemplate;
+  auto_rename_unnamed: boolean;
+  profiles: AiProviderProfile[];
+}
+
+export interface AiConnectionTestResult {
+  ok: boolean;
+  latency_ms: number;
+  model: string;
+  message: string;
+}
+
+export interface NoteActionItem {
+  text: string;
+  owner: string | null;
+  done: boolean;
+  timestamp_ms: number | null;
+}
+
+export interface NoteTermItem {
+  term: string;
+  definition: string;
+}
+
+export interface NoteStructuredMeta {
+  scene: string | null;
+  tags: string[];
+  highlights: string[];
+  action_items: NoteActionItem[];
+  terms: NoteTermItem[];
+}
+
+export interface SessionNoteRow {
+  note_id: string;
+  session_id: string;
+  template: AiNoteTemplate;
+  provider_id: string;
+  model: string;
+  title: string;
+  summary: string;
+  markdown: string;
+  structured: NoteStructuredMeta | null;
+  custom_instruction: string | null;
+  source_last_seq: SeqString;
+  created_utc: string;
+  updated_utc: string;
+}
+
+export type AiNoteStreamEvent =
+  | { type: "started"; job_id: string; session_id: string; model: string; template: AiNoteTemplate }
+  | { type: "chunk"; job_id: string; delta: string }
+  | { type: "progress"; job_id: string; message: string }
+  | { type: "completed"; job_id: string; note: SessionNoteRow }
+  | { type: "cancelled"; job_id: string }
+  | { type: "error"; job_id: string; error: AppError };
+
+export interface ListNotesReq {
+  session_id: string;
+}
+
+export interface GenerateAiNoteReq {
+  session_id: string;
+  profile_id?: string | null;
+  template?: AiNoteTemplate;
+  custom_instruction?: string | null;
+}
+
+export interface CancelAiNoteReq {
+  job_id: string;
+}
+
+export interface UpdateNoteReq {
+  note_id: string;
+  title?: string | null;
+  summary?: string | null;
+  markdown: string;
+  structured?: NoteStructuredMeta | null;
+}
+
+export interface DeleteNoteReq {
+  note_id: string;
+}
+
+export interface ExportNoteReq {
+  note_id: string;
+  grant_id: string;
+  overwrite_confirmed: boolean;
+}
+
+export interface AiJobReceipt {
+  job_id: string;
+}
+
 export interface AckRenderReq {
   session_id: string;
   generation: number;

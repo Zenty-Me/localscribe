@@ -150,7 +150,7 @@ fn open_creates_schema_lock_wal_and_foreign_keys() {
     let user_version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(user_version, 1);
+    assert_eq!(user_version, 2);
     let tables: Vec<String> = {
         let mut stmt = conn
             .prepare(
@@ -169,6 +169,7 @@ fn open_creates_schema_lock_wal_and_foreign_keys() {
             "idempotency_ops",
             "revisions",
             "segments",
+            "session_notes",
             "sessions",
             "timeline_events",
         ]
@@ -2044,4 +2045,90 @@ fn rename_and_search_sessions_and_preview() {
     assert_eq!(by_text.sessions.len(), 1);
     assert_eq!(by_text.sessions[0].id, "s-a");
     assert_eq!(by_text.sessions[0].title, "架构评审会议");
+}
+
+#[test]
+fn session_notes_crud_export_and_cascade() {
+    let dir = TempDir::new().unwrap();
+    let out = TempDir::new().unwrap();
+    let storage = SqliteStorage::open(dir.path()).unwrap();
+
+    create_session_titled(&storage, "s-note", "AI 整理测试");
+    open_epoch(&storage, "s-note", 0);
+    commit_segment(&storage, "s-note", "seg-1", 0, 2000, "这是一段测试语音。");
+
+    let saved = storage
+        .save_note(localscribe_protocol::SaveNoteRequest {
+            note_id: "note-1".into(),
+            session_id: "s-note".into(),
+            template: localscribe_protocol::AiNoteTemplate::TechVideo,
+            provider_id: "deepseek".into(),
+            model: "deepseek-chat".into(),
+            title: "技术笔记".into(),
+            summary: "核心摘要".into(),
+            markdown: "# 技术笔记\n\n- 要点一 [00:00]\n".into(),
+            structured: Some(localscribe_protocol::NoteStructuredMeta {
+                scene: Some("技术视频".into()),
+                tags: vec!["Rust".into(), "AI".into()],
+                highlights: vec!["支持流式生成".into()],
+                action_items: vec![localscribe_protocol::NoteActionItem {
+                    text: "验证导出".into(),
+                    owner: None,
+                    done: false,
+                    timestamp_ms: Some(0),
+                }],
+                terms: vec![],
+            }),
+            custom_instruction: None,
+            source_last_seq: 3,
+        })
+        .unwrap();
+    assert_eq!(saved.note_id, "note-1");
+    assert_eq!(saved.structured.as_ref().unwrap().tags, vec!["Rust", "AI"]);
+
+    let listed = storage.list_notes("s-note").unwrap();
+    assert_eq!(listed.len(), 1);
+
+    let updated = storage
+        .update_note(localscribe_protocol::UpdateNoteRequest {
+            note_id: "note-1".into(),
+            title: Some("技术笔记（修订）".into()),
+            summary: None,
+            markdown: "# 技术笔记（修订）\n\n- [x] 验证导出\n".into(),
+            structured: None,
+        })
+        .unwrap();
+    assert_eq!(updated.title, "技术笔记（修订）");
+    assert!(updated.markdown.contains("[x] 验证导出"));
+
+    let md_path = out.path().join("note.md");
+    let receipt = storage
+        .export_note(&localscribe_protocol::ExportNoteRequest {
+            note_id: "note-1".into(),
+            target_path: md_path.clone(),
+            overwrite_confirmed: false,
+        })
+        .unwrap();
+    assert_eq!(receipt.format, ExportFormat::Markdown);
+    assert!(fs::read_to_string(&md_path).unwrap().contains("技术笔记（修订）"));
+
+    // Finish and delete session -> note cascades cleanly.
+    storage
+        .write(WriteOp::FinishSession {
+            op_id: "fin-note".into(),
+            session_id: "s-note".into(),
+            epoch: Some(1),
+            end_ms: 2000,
+            status: SessionStatus::Completed,
+            end_reason: "stop".into(),
+        })
+        .unwrap();
+    storage
+        .write(WriteOp::DeleteSession {
+            op_id: "del-note".into(),
+            session_id: "s-note".into(),
+            expected_last_seq: None,
+        })
+        .unwrap();
+    expect_err_code(storage.delete_note("note-1"), ErrorCode::NotFound);
 }

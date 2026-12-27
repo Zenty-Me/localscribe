@@ -1,0 +1,1014 @@
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use localscribe_protocol::{
+    AiConfig, AiConnectionTestResult, AiNoteStreamEvent, AiNoteTemplate, AiProviderProfile,
+    AiProviderProtocol, AppError, AppResult, ErrorCode, NoteActionItem, NoteStructuredMeta,
+    NoteTermItem, SaveNoteRequest, SegmentRow, SessionNoteRow, SessionRow, SnapshotQuery, Stage,
+};
+use localscribe_session::SessionController;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+const AI_CONFIG_FILE: &str = "ai_config.json";
+const MAX_SINGLE_PASS_CHARS: usize = 36_000;
+const CHUNK_TARGET_CHARS: usize = 26_000;
+
+fn ai_err(code: ErrorCode, msg: impl Into<String>) -> AppError {
+    AppError::new(code, Stage::Ipc, msg)
+}
+
+pub fn config_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(AI_CONFIG_FILE)
+}
+
+pub fn load_config(data_dir: &Path) -> AppResult<AiConfig> {
+    let path = config_path(data_dir);
+    if !path.is_file() {
+        return Ok(AiConfig::default());
+    }
+    let raw = fs::read_to_string(&path).map_err(|e| {
+        ai_err(
+            ErrorCode::StorageIoFailed,
+            format!("读取 AI 配置失败（{}）：{e}", path.display()),
+        )
+    })?;
+    serde_json::from_str::<AiConfig>(&raw).map_err(|e| {
+        ai_err(
+            ErrorCode::InvalidArgument,
+            format!("解析 AI 配置失败：{e}"),
+        )
+    })
+}
+
+pub fn save_config(data_dir: &Path, config: &AiConfig) -> AppResult<AiConfig> {
+    validate_config(config)?;
+    fs::create_dir_all(data_dir).map_err(|e| {
+        ai_err(
+            ErrorCode::StorageIoFailed,
+            format!("创建数据目录失败：{e}"),
+        )
+    })?;
+    let path = config_path(data_dir);
+    let tmp = data_dir.join(format!(".{AI_CONFIG_FILE}.tmp-{}", uuid::Uuid::new_v4()));
+    let bytes = serde_json::to_vec_pretty(config)
+        .map_err(|e| ai_err(ErrorCode::Internal, format!("序列化 AI 配置失败：{e}")))?;
+    let res = (|| -> std::io::Result<()> {
+        let mut f = File::create(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        drop(f);
+        if path.exists() {
+            let _ = fs::remove_file(&path);
+        }
+        fs::rename(&tmp, &path)
+    })();
+    if let Err(err) = res {
+        let _ = fs::remove_file(&tmp);
+        return Err(ai_err(
+            ErrorCode::StorageIoFailed,
+            format!("保存 AI 配置失败：{err}"),
+        ));
+    }
+    Ok(config.clone())
+}
+
+pub fn validate_config(config: &AiConfig) -> AppResult<()> {
+    for p in &config.profiles {
+        validate_profile(p)?;
+    }
+    if let Some(active) = &config.active_profile_id
+        && !active.trim().is_empty()
+        && !config.profiles.iter().any(|p| p.id == *active)
+    {
+        return Err(ai_err(
+            ErrorCode::InvalidArgument,
+            format!("激活的 AI 配置不存在：{active}"),
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_profile(p: &AiProviderProfile) -> AppResult<()> {
+    if p.id.trim().is_empty() || p.name.trim().is_empty() {
+        return Err(ai_err(ErrorCode::InvalidArgument, "模型配置名称不能为空"));
+    }
+    if p.model.trim().is_empty() {
+        return Err(ai_err(
+            ErrorCode::InvalidArgument,
+            format!("配置「{}」未填写模型名称", p.name),
+        ));
+    }
+    validate_base_url(&p.base_url)?;
+    Ok(())
+}
+
+pub fn validate_base_url(raw: &str) -> AppResult<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ai_err(ErrorCode::InvalidArgument, "API Base URL 不能为空"));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        return Ok(());
+    }
+    if lower.starts_with("http://localhost")
+        || lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("http://[::1]")
+    {
+        return Ok(());
+    }
+    Err(ai_err(
+        ErrorCode::InvalidArgument,
+        "远程接口仅允许 https://，本地模型可使用 http://localhost 或 http://127.0.0.1",
+    ))
+}
+
+fn build_http_client(timeout_secs: u64) -> AppResult<reqwest::blocking::Client> {
+    reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(timeout_secs))
+        .build()
+        .map_err(|e| ai_err(ErrorCode::Internal, format!("构建 HTTP 客户端失败：{e}")))
+}
+
+pub fn openai_endpoint(base_url: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.ends_with("/chat/completions") {
+        base.to_string()
+    } else {
+        format!("{base}/chat/completions")
+    }
+}
+
+pub fn anthropic_endpoint(base_url: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.ends_with("/v1/messages") {
+        base.to_string()
+    } else if base.ends_with("/v1") {
+        format!("{base}/messages")
+    } else {
+        format!("{base}/v1/messages")
+    }
+}
+
+pub fn gemini_endpoint(base_url: &str, model: &str, stream: bool) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    let model = model.trim().trim_start_matches("models/");
+    let suffix = if stream {
+        "streamGenerateContent?alt=sse"
+    } else {
+        "generateContent"
+    };
+    if base.ends_with("/v1beta") || base.ends_with("/v1") {
+        format!("{base}/models/{model}:{suffix}")
+    } else {
+        format!("{base}/v1beta/models/{model}:{suffix}")
+    }
+}
+
+pub fn test_connection(profile: &AiProviderProfile) -> AppResult<AiConnectionTestResult> {
+    validate_profile(profile)?;
+    let started = Instant::now();
+    let cancel = AtomicBool::new(false);
+    let mut reply = String::new();
+    let mut on_delta = |delta: &str| {
+        reply.push_str(delta);
+    };
+    call_llm_streaming(
+        profile,
+        "You are a connectivity test assistant. Reply with 'OK' only.",
+        "ping",
+        false,
+        Some(16),
+        &cancel,
+        &mut on_delta,
+    )?;
+    let latency_ms = started.elapsed().as_millis() as u64;
+    let preview: String = reply.trim().chars().take(40).collect();
+    Ok(AiConnectionTestResult {
+        ok: true,
+        latency_ms,
+        model: profile.model.clone(),
+        message: if preview.is_empty() {
+            format!("连接成功（{latency_ms} ms）")
+        } else {
+            format!("连接成功（{latency_ms} ms）· 返回：{preview}")
+        },
+    })
+}
+
+pub fn generate_session_note(
+    controller: &Arc<SessionController>,
+    data_dir: &Path,
+    job_id: &str,
+    session_id: &str,
+    profile_id: Option<&str>,
+    template: AiNoteTemplate,
+    custom_instruction: Option<&str>,
+    cancel: &Arc<AtomicBool>,
+    emit: &mut dyn FnMut(AiNoteStreamEvent),
+) -> AppResult<SessionNoteRow> {
+    let config = load_config(data_dir)?;
+    let profile = resolve_profile(&config, profile_id)?;
+    validate_profile(&profile)?;
+
+    let (session, segments) = load_full_transcript(controller, session_id)?;
+    if segments.is_empty() {
+        return Err(ai_err(
+            ErrorCode::InvalidState,
+            "该会话暂无已确认字幕，无法进行 AI 整理",
+        ));
+    }
+
+    emit(AiNoteStreamEvent::Started {
+        job_id: job_id.to_string(),
+        session_id: session_id.to_string(),
+        model: profile.model.clone(),
+        template,
+    });
+
+    let transcript = format_transcript(&segments);
+    let system_prompt = build_system_prompt(template);
+    let user_prompt = if transcript.chars().count() > MAX_SINGLE_PASS_CHARS {
+        let chunks = split_transcript_chunks(&segments, CHUNK_TARGET_CHARS);
+        let total = chunks.len();
+        let mut partials = Vec::with_capacity(total);
+        for (idx, chunk_text) in chunks.into_iter().enumerate() {
+            if cancel.load(Ordering::Acquire) {
+                emit(AiNoteStreamEvent::Cancelled {
+                    job_id: job_id.to_string(),
+                });
+                return Err(ai_err(ErrorCode::Cancelled, "已取消 AI 整理"));
+            }
+            emit(AiNoteStreamEvent::Progress {
+                job_id: job_id.to_string(),
+                message: format!("长文分段提炼中（{}/{total}）…", idx + 1),
+            });
+            let mut summary_part = String::new();
+            let chunk_prompt = format!(
+                "以下是长录音的第 {}/{total} 段转写原文。请忠实提炼本段全部重要观点、步骤、结论、术语和待办，并务必保留关键原话的 [mm:ss] 时间戳，不要遗漏技术细节：\n\n{chunk_text}",
+                idx + 1
+            );
+            call_llm_streaming(
+                &profile,
+                "你是一位严谨的知识整理专家，负责将长录音分段高保真提炼为带时间戳的中文结构化要点。",
+                &chunk_prompt,
+                false,
+                Some(2048),
+                cancel,
+                &mut |d| summary_part.push_str(d),
+            )?;
+            partials.push(format!("### 第 {} 段提炼\n{}", idx + 1, summary_part.trim()));
+        }
+        emit(AiNoteStreamEvent::Progress {
+            job_id: job_id.to_string(),
+            message: "正在融合全篇并生成结构化 Markdown 笔记…".to_string(),
+        });
+        build_user_prompt(&session, &partials.join("\n\n"), custom_instruction, true)
+    } else {
+        build_user_prompt(&session, &transcript, custom_instruction, false)
+    };
+
+    let mut raw_output = String::new();
+    let mut visible_emitted = 0usize;
+    let call_res = call_llm_streaming(
+        &profile,
+        &system_prompt,
+        &user_prompt,
+        true,
+        Some(4096),
+        cancel,
+        &mut |delta| {
+            raw_output.push_str(delta);
+            // Hide the trailing ```localscribe-meta metadata fence from live UI streaming.
+            let safe_end = raw_output
+                .find("```localscribe-meta")
+                .unwrap_or_else(|| {
+                    // Hold back a tiny tail if it might be the start of "```localscribe-meta".
+                    const MARKER: &str = "```localscribe-meta";
+                    let mut hold = 0usize;
+                    for len in 1..MARKER.len() {
+                        if raw_output.ends_with(&MARKER[..len]) {
+                            hold = len;
+                        }
+                    }
+                    raw_output.len().saturating_sub(hold)
+                });
+            if safe_end > visible_emitted {
+                let slice = &raw_output[visible_emitted..safe_end];
+                if !slice.is_empty() {
+                    emit(AiNoteStreamEvent::Chunk {
+                        job_id: job_id.to_string(),
+                        delta: slice.to_string(),
+                    });
+                }
+                visible_emitted = safe_end;
+            }
+        },
+    );
+
+    if cancel.load(Ordering::Acquire) {
+        emit(AiNoteStreamEvent::Cancelled {
+            job_id: job_id.to_string(),
+        });
+        return Err(ai_err(ErrorCode::Cancelled, "已取消 AI 整理"));
+    }
+    call_res?;
+
+    let parsed = parse_ai_note_output(&raw_output, &session.title);
+    if parsed.markdown.trim().is_empty() {
+        return Err(ai_err(ErrorCode::Internal, "模型返回内容为空，请重试或更换模型"));
+    }
+
+    let note = controller.save_note(SaveNoteRequest {
+        note_id: format!("note-{}", uuid::Uuid::new_v4()),
+        session_id: session_id.to_string(),
+        template,
+        provider_id: profile.id.clone(),
+        model: profile.model.clone(),
+        title: parsed.title.clone(),
+        summary: parsed.summary.clone(),
+        markdown: parsed.markdown.clone(),
+        structured: Some(parsed.structured),
+        custom_instruction: custom_instruction
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        source_last_seq: session.last_seq,
+    })?;
+
+    if config.auto_rename_unnamed
+        && (session.title.trim().is_empty() || session.title.trim() == "未命名会话")
+        && !parsed.title.trim().is_empty()
+    {
+        let _ = controller.rename_session(session_id, parsed.title.clone(), None);
+    }
+
+    emit(AiNoteStreamEvent::Completed {
+        job_id: job_id.to_string(),
+        note: note.clone(),
+    });
+    Ok(note)
+}
+
+fn resolve_profile(config: &AiConfig, profile_id: Option<&str>) -> AppResult<AiProviderProfile> {
+    if let Some(id) = profile_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return config
+            .profiles
+            .iter()
+            .find(|p| p.id == id)
+            .cloned()
+            .ok_or_else(|| ai_err(ErrorCode::NotFound, format!("未找到指定的 AI 模型配置：{id}")));
+    }
+    if let Some(active) = &config.active_profile_id
+        && let Some(p) = config.profiles.iter().find(|p| p.id == *active)
+    {
+        return Ok(p.clone());
+    }
+    config.profiles.first().cloned().ok_or_else(|| {
+        ai_err(
+            ErrorCode::InvalidState,
+            "尚未配置 AI 模型，请先点击「配置 AI 模型」添加 DeepSeek / OpenAI / Claude / Gemini / Ollama 等任意主流模型",
+        )
+    })
+}
+
+fn load_full_transcript(
+    controller: &Arc<SessionController>,
+    session_id: &str,
+) -> AppResult<(SessionRow, Vec<SegmentRow>)> {
+    let mut all_segments = Vec::new();
+    let first = controller.get_snapshot(&SnapshotQuery {
+        session_id: session_id.to_string(),
+        before_cursor: None,
+        limit: 500,
+        as_of_seq: None,
+    })?;
+    let session = first.session.clone();
+    let as_of = first.last_seq;
+    all_segments.extend(first.segments);
+    let mut cursor = first.next_cursor;
+    while let Some(cur) = cursor {
+        let page = controller.get_snapshot(&SnapshotQuery {
+            session_id: session_id.to_string(),
+            before_cursor: Some(cur),
+            limit: 500,
+            as_of_seq: Some(as_of),
+        })?;
+        all_segments.extend(page.segments);
+        cursor = page.next_cursor;
+    }
+    all_segments.sort_by(|a, b| {
+        a.start_ms
+            .cmp(&b.start_ms)
+            .then_with(|| a.created_seq.cmp(&b.created_seq))
+            .then_with(|| a.segment_id.cmp(&b.segment_id))
+    });
+    Ok((session, all_segments))
+}
+
+fn format_mmss(ms: u64) -> String {
+    let total_sec = ms / 1000;
+    let mins = total_sec / 60;
+    let secs = total_sec % 60;
+    format!("{mins:02}:{secs:02}")
+}
+
+fn format_transcript(segments: &[SegmentRow]) -> String {
+    let mut out = String::new();
+    for seg in segments {
+        let t = seg.text.trim();
+        if !t.is_empty() {
+            out.push_str(&format!("[{}] {}\n", format_mmss(seg.start_ms), t));
+        }
+    }
+    out
+}
+
+fn split_transcript_chunks(segments: &[SegmentRow], max_chars: usize) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut current_len = 0usize;
+    for seg in segments {
+        let line = format!("[{}] {}\n", format_mmss(seg.start_ms), seg.text.trim());
+        let line_len = line.chars().count();
+        if current_len + line_len > max_chars && !current.is_empty() {
+            chunks.push(std::mem::take(&mut current));
+            current_len = 0;
+        }
+        current.push_str(&line);
+        current_len += line_len;
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+fn build_system_prompt(template: AiNoteTemplate) -> String {
+    let scene_guide = match template {
+        AiNoteTemplate::Auto => {
+            "请先自动判断内容属于「技术视频/教程」「会议讨论」「访谈播客」还是「通用分享」，再选择最贴切的结构组织章节。"
+        }
+        AiNoteTemplate::General => {
+            "按「核心摘要 -> 主题分节要点 -> 关键结论与启发」组织成清晰易读的结构化知识笔记。"
+        }
+        AiNoteTemplate::TechVideo => {
+            "按技术学习笔记整理：突出「背景与痛点 -> 核心原理/架构 -> 操作步骤与命令/工具 -> 关键对比与注意事项 -> 实战总结」，修正口语识别中的英文技术专有名词（如 Claude Code / Agent / Docker / Rust / Tauri 等）。"
+        }
+        AiNoteTemplate::Meeting => {
+            "按专业会议纪要整理：突出「会议结论与共识 -> 议题分节讨论 -> 行动项与待办（使用 `- [ ]` 复选框标注） -> 待跟进风险与问题」。"
+        }
+        AiNoteTemplate::Interview => {
+            "按深度访谈/播客精要整理：突出「核心观点速览 -> 按话题拆分的问答/观点脉络 -> 金句摘录（引用块） -> 延伸思考」。"
+        }
+    };
+
+    format!(
+        "你是 LocalScribe 的专业知识整理助手，擅长把口语语音转写稿整理为一篇高密度、结构化、可直接收入 Obsidian / Notion / 飞书知识库的简体中文 Markdown 笔记。\n\n\
+写作规范：\n\
+1. {scene_guide}\n\
+2. 必须严格忠于原文事实，不凭空编造未提及的数字或结论；对明显由语音识别导致的同音错字或英文术语拼写（如把 Claude 识别成 Cloud / Core，把 Agent 识别成 A卷）可根据上下文合理修正。\n\
+3. 去除口水词、重复与卡顿，把零散口语重组为逻辑连贯的标题层级（`#` 标题、`##` 分节、`###` 小节）、无序/有序列表、必要时使用 GFM 表格或引用块（`>`）。\n\
+4. 在关键分节或要点末尾保留对应原话的时间戳（格式必须严格为 `[mm:ss]`，例如 `[00:18]`、`[03:42]`），方便用户在软件内点击直跳原话。\n\
+5. 若存在明确的行动项/待办，使用 `- [ ] 待办内容 [mm:ss]`。\n\
+6. 在整篇 Markdown 笔记的**最末尾**，追加一个紧凑的元数据围栏块用于驱动软件的智能 UI 卡片（字段务必简明准确，不要重复长文）：\n\
+```localscribe-meta\n\
+{{\n\
+  \"title\": \"精炼的笔记标题（不超过28字）\",\n\
+  \"scene\": \"技术分享 / 会议纪要 / 访谈精要 / 通用笔记\",\n\
+  \"summary\": \"2到3句话的核心 TL;DR 摘要\",\n\
+  \"tags\": [\"标签1\", \"标签2\", \"标签3\"],\n\
+  \"highlights\": [\"核心收获1\", \"核心收获2\", \"核心收获3\"],\n\
+  \"action_items\": [{{\"text\": \"行动项\", \"owner\": null, \"done\": false, \"timestamp_ms\": 18000}}],\n\
+  \"terms\": [{{\"term\": \"关键术语\", \"definition\": \"一句话解释\"}}]\n\
+}}\n\
+```\n\
+注意：正文直接从 `# 标题` 开始输出，不要在正文前加寒暄语，也不要用外层 ```markdown 包裹整篇文章。"
+    )
+}
+
+fn build_user_prompt(
+    session: &SessionRow,
+    transcript: &str,
+    custom_instruction: Option<&str>,
+    is_merged_chunks: bool,
+) -> String {
+    let mut prompt = String::new();
+    prompt.push_str(&format!("会话原名：{}\n", session.title));
+    if let Some(extra) = custom_instruction.map(str::trim).filter(|s| !s.is_empty()) {
+        prompt.push_str(&format!("用户补充要求：{extra}\n"));
+    }
+    prompt.push('\n');
+    if is_merged_chunks {
+        prompt.push_str("以下是长录音各分段提炼结果，请整合为一篇完整连贯的结构化 Markdown 笔记：\n\n");
+    } else {
+        prompt.push_str("以下是带时间戳的语音转写原文，请整理为结构化 Markdown 笔记：\n\n");
+    }
+    prompt.push_str(transcript);
+    prompt
+}
+
+fn call_llm_streaming(
+    profile: &AiProviderProfile,
+    system: &str,
+    user: &str,
+    stream: bool,
+    max_tokens: Option<u32>,
+    cancel: &AtomicBool,
+    on_delta: &mut dyn FnMut(&str),
+) -> AppResult<()> {
+    let client = build_http_client(180)?;
+    let temp = profile.temperature.clamp(0.0, 2.0);
+    let api_key = profile.api_key.trim();
+
+    let response = match profile.protocol {
+        AiProviderProtocol::OpenaiCompatible => {
+            let url = openai_endpoint(&profile.base_url);
+            let mut body = json!({
+                "model": profile.model.trim(),
+                "messages": [
+                    { "role": "system", "content": system },
+                    { "role": "user", "content": user }
+                ],
+                "temperature": temp,
+                "stream": stream,
+            });
+            if let Some(mt) = max_tokens {
+                body["max_tokens"] = json!(mt);
+            }
+            let mut req = client
+                .post(&url)
+                .header("Content-Type", "application/json");
+            if !api_key.is_empty() {
+                req = req.header("Authorization", format!("Bearer {api_key}"));
+            }
+            req.body(body.to_string()).send()
+        }
+        AiProviderProtocol::Anthropic => {
+            let url = anthropic_endpoint(&profile.base_url);
+            let body = json!({
+                "model": profile.model.trim(),
+                "system": system,
+                "messages": [{ "role": "user", "content": user }],
+                "max_tokens": max_tokens.unwrap_or(4096),
+                "temperature": temp.min(1.0),
+                "stream": stream,
+            });
+            let mut req = client
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .header("anthropic-version", "2023-06-01");
+            if !api_key.is_empty() {
+                req = req.header("x-api-key", api_key);
+            }
+            req.body(body.to_string()).send()
+        }
+        AiProviderProtocol::Gemini => {
+            let url = gemini_endpoint(&profile.base_url, &profile.model, stream);
+            let mut gen_cfg = json!({ "temperature": temp });
+            if let Some(mt) = max_tokens {
+                gen_cfg["maxOutputTokens"] = json!(mt);
+            }
+            let body = json!({
+                "systemInstruction": { "parts": [{ "text": system }] },
+                "contents": [{ "role": "user", "parts": [{ "text": user }] }],
+                "generationConfig": gen_cfg,
+            });
+            let mut req = client
+                .post(&url)
+                .header("Content-Type", "application/json");
+            if !api_key.is_empty() {
+                req = req.header("x-goog-api-key", api_key);
+            }
+            req.body(body.to_string()).send()
+        }
+    }
+    .map_err(|e| {
+        let mut err = ai_err(
+            ErrorCode::Internal,
+            format!("请求 AI 接口失败（{}）：{}", profile.name, e.without_url()),
+        );
+        err.retryable = true;
+        err
+    })?;
+
+    let status = response.status();
+    if !status.is_success() {
+        let body_text = response.text().unwrap_or_default();
+        let snippet: String = body_text.trim().chars().take(320).collect();
+        let hint = match status.as_u16() {
+            401 => "API Key 无效或未填写",
+            403 => "无权限访问该模型或账号余额不足",
+            404 => "接口路径或模型名不存在，请检查 Base URL 与模型 ID",
+            429 => "触发限流或额度耗尽，请稍后重试",
+            _ => "服务端返回错误",
+        };
+        let mut err = ai_err(
+            ErrorCode::Internal,
+            format!("AI 接口 HTTP {}（{hint}）：{snippet}", status.as_u16()),
+        );
+        err.retryable = matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504);
+        return Err(err);
+    }
+
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if !stream || content_type.contains("application/json") {
+        let body_text = response
+            .text()
+            .map_err(|e| ai_err(ErrorCode::Internal, format!("读取响应失败：{e}")))?;
+        if let Some(text) = extract_non_stream_text(profile.protocol, &body_text) {
+            on_delta(&text);
+            return Ok(());
+        }
+        return Err(ai_err(
+            ErrorCode::Internal,
+            format!(
+                "无法解析模型返回 JSON：{}",
+                body_text.chars().take(240).collect::<String>()
+            ),
+        ));
+    }
+
+    let mut reader = BufReader::new(response);
+    let mut line = String::new();
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| ai_err(ErrorCode::Internal, format!("读取流式响应中断：{e}")))?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(':') || trimmed.starts_with("event:") {
+            continue;
+        }
+        let payload = trimmed.strip_prefix("data:").map(str::trim).unwrap_or(trimmed);
+        if payload == "[DONE]" {
+            break;
+        }
+        if let Some(delta) = extract_sse_delta(profile.protocol, payload)
+            && !delta.is_empty()
+        {
+            on_delta(&delta);
+        }
+    }
+    Ok(())
+}
+
+pub fn extract_sse_delta(protocol: AiProviderProtocol, payload: &str) -> Option<String> {
+    let val: Value = serde_json::from_str(payload).ok()?;
+    match protocol {
+        AiProviderProtocol::OpenaiCompatible => val
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("delta"))
+            .and_then(|d| d.get("content"))
+            .and_then(|s| s.as_str())
+            .map(str::to_string),
+        AiProviderProtocol::Anthropic => {
+            if val.get("type").and_then(|t| t.as_str()) == Some("content_block_delta") {
+                val.get("delta")
+                    .and_then(|d| d.get("text"))
+                    .and_then(|s| s.as_str())
+                    .map(str::to_string)
+            } else {
+                None
+            }
+        }
+        AiProviderProtocol::Gemini => {
+            let parts = val
+                .get("candidates")
+                .and_then(|c| c.get(0))
+                .and_then(|c| c.get("content"))
+                .and_then(|c| c.get("parts"))
+                .and_then(|p| p.as_array())?;
+            let mut acc = String::new();
+            for part in parts {
+                if let Some(t) = part.get("text").and_then(|s| s.as_str()) {
+                    acc.push_str(t);
+                }
+            }
+            (!acc.is_empty()).then_some(acc)
+        }
+    }
+}
+
+fn extract_non_stream_text(protocol: AiProviderProtocol, body: &str) -> Option<String> {
+    let val: Value = serde_json::from_str(body).ok()?;
+    match protocol {
+        AiProviderProtocol::OpenaiCompatible => val
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("message"))
+            .and_then(|m| m.get("content"))
+            .and_then(|s| s.as_str())
+            .map(str::to_string),
+        AiProviderProtocol::Anthropic => {
+            let blocks = val.get("content").and_then(|c| c.as_array())?;
+            let mut acc = String::new();
+            for b in blocks {
+                if let Some(t) = b.get("text").and_then(|s| s.as_str()) {
+                    acc.push_str(t);
+                }
+            }
+            (!acc.is_empty()).then_some(acc)
+        }
+        AiProviderProtocol::Gemini => extract_sse_delta(AiProviderProtocol::Gemini, body),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedAiNote {
+    pub title: String,
+    pub summary: String,
+    pub markdown: String,
+    pub structured: NoteStructuredMeta,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawMetaBlock {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    scene: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    highlights: Vec<String>,
+    #[serde(default)]
+    action_items: Vec<NoteActionItem>,
+    #[serde(default)]
+    terms: Vec<NoteTermItem>,
+}
+
+pub fn parse_ai_note_output(raw: &str, fallback_title: &str) -> ParsedAiNote {
+    let mut markdown = raw.trim().to_string();
+    let mut raw_meta: Option<RawMetaBlock> = None;
+
+    if let Some(start) = markdown.find("```localscribe-meta") {
+        let after_marker = &markdown[start + "```localscribe-meta".len()..];
+        let json_start = after_marker.find('\n').map(|i| i + 1).unwrap_or(0);
+        let rest = &after_marker[json_start..];
+        if let Some(end_rel) = rest.find("```") {
+            let json_str = rest[..end_rel].trim();
+            if let Ok(parsed) = serde_json::from_str::<RawMetaBlock>(json_str) {
+                raw_meta = Some(parsed);
+            }
+            let before = markdown[..start].trim_end();
+            let after = rest[end_rel + 3..].trim_start();
+            markdown = if after.is_empty() {
+                before.to_string()
+            } else {
+                format!("{before}\n\n{after}")
+            };
+        } else {
+            markdown = markdown[..start].trim_end().to_string();
+        }
+    }
+
+    // Strip accidental outer ```markdown ... ``` fence if a model wrapped the entire response.
+    if markdown.starts_with("```markdown\n") && markdown.ends_with("\n```") {
+        markdown = markdown["```markdown\n".len()..markdown.len() - 4]
+            .trim()
+            .to_string();
+    }
+
+    let heading_title = markdown
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("# ").map(str::trim))
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let fallback_summary = extract_fallback_summary(&markdown);
+
+    let (title, summary, mut structured) = if let Some(meta) = raw_meta {
+        let title = meta
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(heading_title)
+            .unwrap_or_else(|| fallback_title.to_string());
+        let summary = meta
+            .summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or(fallback_summary);
+        let structured = NoteStructuredMeta {
+            scene: meta.scene.filter(|s| !s.trim().is_empty()),
+            tags: meta
+                .tags
+                .into_iter()
+                .map(|s| s.trim().trim_start_matches('#').to_string())
+                .filter(|s| !s.is_empty())
+                .take(8)
+                .collect(),
+            highlights: meta
+                .highlights
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .take(6)
+                .collect(),
+            action_items: meta
+                .action_items
+                .into_iter()
+                .filter(|item| !item.text.trim().is_empty())
+                .collect(),
+            terms: meta
+                .terms
+                .into_iter()
+                .filter(|t| !t.term.trim().is_empty() && !t.definition.trim().is_empty())
+                .take(12)
+                .collect(),
+        };
+        (title, summary, structured)
+    } else {
+        let title = heading_title.unwrap_or_else(|| fallback_title.to_string());
+        (title, fallback_summary, NoteStructuredMeta::default())
+    };
+
+    if structured.action_items.is_empty() {
+        structured.action_items = extract_checkbox_items(&markdown);
+    }
+
+    ParsedAiNote {
+        title,
+        summary,
+        markdown,
+        structured,
+    }
+}
+
+fn extract_fallback_summary(markdown: &str) -> String {
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.starts_with("```")
+            || trimmed.starts_with('|')
+            || trimmed.starts_with("---")
+        {
+            continue;
+        }
+        let clean = trimmed
+            .trim_start_matches('>')
+            .trim_start_matches('-')
+            .trim_start_matches('*')
+            .trim();
+        if !clean.is_empty() {
+            return clean.chars().take(180).collect();
+        }
+    }
+    String::new()
+}
+
+fn extract_checkbox_items(markdown: &str) -> Vec<NoteActionItem> {
+    let mut items = Vec::new();
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        let (done, rest) = if let Some(r) = trimmed.strip_prefix("- [ ] ") {
+            (false, r)
+        } else if let Some(r) = trimmed
+            .strip_prefix("- [x] ")
+            .or_else(|| trimmed.strip_prefix("- [X] "))
+        {
+            (true, r)
+        } else {
+            continue;
+        };
+        let text = rest.trim();
+        if !text.is_empty() {
+            items.push(NoteActionItem {
+                text: text.to_string(),
+                owner: None,
+                done,
+                timestamp_ms: None,
+            });
+        }
+    }
+    items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_remote_https_and_local_http_urls() {
+        assert!(validate_base_url("https://api.deepseek.com/v1").is_ok());
+        assert!(validate_base_url("http://localhost:11434/v1").is_ok());
+        assert!(validate_base_url("http://127.0.0.1:1234/v1").is_ok());
+        assert!(validate_base_url("http://example.com/v1").is_err());
+        assert!(validate_base_url("").is_err());
+    }
+
+    #[test]
+    fn normalizes_provider_endpoints() {
+        assert_eq!(
+            openai_endpoint("https://api.openai.com/v1/"),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            anthropic_endpoint("https://api.anthropic.com"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            anthropic_endpoint("https://proxy.example.com/v1"),
+            "https://proxy.example.com/v1/messages"
+        );
+        assert_eq!(
+            gemini_endpoint("https://generativelanguage.googleapis.com", "gemini-2.5-flash", true),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
+        );
+    }
+
+    #[test]
+    fn parses_sse_deltas_for_all_three_protocols() {
+        assert_eq!(
+            extract_sse_delta(
+                AiProviderProtocol::OpenaiCompatible,
+                r#"{"choices":[{"delta":{"content":"你好"}}]}"#
+            )
+            .as_deref(),
+            Some("你好")
+        );
+        assert_eq!(
+            extract_sse_delta(
+                AiProviderProtocol::Anthropic,
+                r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"世界"}}"#
+            )
+            .as_deref(),
+            Some("世界")
+        );
+        assert_eq!(
+            extract_sse_delta(
+                AiProviderProtocol::Gemini,
+                r#"{"candidates":[{"content":{"parts":[{"text":"笔记"}]}}]}"#
+            )
+            .as_deref(),
+            Some("笔记")
+        );
+    }
+
+    #[test]
+    fn strips_meta_fence_and_extracts_structured_fields() {
+        let raw = r##"# 多 Agent 终端管理工具实战
+
+> 核心介绍了一款同时管理六个 Coding Agent 的终端面板。
+
+## 核心功能 [00:01]
+- 实时状态标记 [00:10]
+- [ ] 试用远程部署 [01:20]
+
+```localscribe-meta
+{
+  "title": "多 Agent 终端管理实战",
+  "scene": "技术分享",
+  "summary": "演示了同时并行调度六个 Coding Agent 的工作流。",
+  "tags": ["#Agent", "Claude Code"],
+  "highlights": ["单屏总览全部 Agent 状态"],
+  "action_items": [{"text": "试用远程部署", "owner": null, "done": false, "timestamp_ms": 80000}],
+  "terms": [{"term": "Coding Agent", "definition": "自主编写与调试代码的 AI 智能体"}]
+}
+```"##;
+        let parsed = parse_ai_note_output(raw, "未命名会话");
+        assert_eq!(parsed.title, "多 Agent 终端管理实战");
+        assert_eq!(parsed.structured.scene.as_deref(), Some("技术分享"));
+        assert_eq!(parsed.structured.tags, vec!["Agent", "Claude Code"]);
+        assert_eq!(parsed.structured.terms.len(), 1);
+        assert!(!parsed.markdown.contains("localscribe-meta"));
+        assert!(parsed.markdown.contains("## 核心功能 [00:01]"));
+    }
+
+    #[test]
+    fn falls_back_cleanly_when_meta_fence_is_missing() {
+        let raw = "# 会议纪要\n\n本次会议敲定了下周发布节奏。\n\n- [ ] 完成回归测试\n";
+        let parsed = parse_ai_note_output(raw, "旧标题");
+        assert_eq!(parsed.title, "会议纪要");
+        assert_eq!(parsed.summary, "本次会议敲定了下周发布节奏。");
+        assert_eq!(parsed.structured.action_items.len(), 1);
+        assert_eq!(parsed.structured.action_items[0].text, "完成回归测试");
+    }
+}

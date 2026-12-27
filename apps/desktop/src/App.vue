@@ -5,16 +5,19 @@ import { useAppStore } from "@/stores/app";
 import type { ViewId } from "@/stores/app";
 import { useSessionStore } from "@/stores/session";
 import { useModelsStore } from "@/stores/models";
+import { useAiStore } from "@/stores/ai";
 import { backendDisplayLabel } from "@/services/format";
 import LiveView from "@/views/LiveView.vue";
 import HistoryView from "@/views/HistoryView.vue";
 import ModelsView from "@/views/ModelsView.vue";
 import DiagnosticsView from "@/views/DiagnosticsView.vue";
 import AppToastStack from "@/components/AppToastStack.vue";
+import AiConfigModal from "@/components/AiConfigModal.vue";
 
 const app = useAppStore();
 const session = useSessionStore();
 const models = useModelsStore();
+const ai = useAiStore();
 
 const booting = ref(true);
 
@@ -75,6 +78,7 @@ async function boot(): Promise<void> {
     if (app.initialized && app.bootstrap) {
       session.hydrate(app.bootstrap);
       await models.restorePendingJob();
+      void ai.loadConfig().catch(() => {});
     }
   } finally {
     booting.value = false;
@@ -193,4 +197,5 @@ onMounted(() => {
   </div>
 
   <AppToastStack />
+  <AiConfigModal />
 </template>

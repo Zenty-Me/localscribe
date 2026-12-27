@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod asr;
 pub mod audio;
 pub mod error;
@@ -72,6 +73,7 @@ pub mod opt_seq_serde {
     }
 }
 
+pub use ai::*;
 pub use asr::*;
 pub use audio::*;
 pub use error::*;

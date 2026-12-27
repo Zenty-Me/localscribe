@@ -37,6 +37,7 @@ pub struct AppState {
     pub grants: Arc<GrantManager>,
     subscriptions: Mutex<HashMap<String, SubscriptionEntry>>,
     pub active_model_jobs: Arc<Mutex<HashSet<String>>>,
+    pub active_ai_jobs: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pub allow_close: AtomicBool,
     pub closing_in_progress: AtomicBool,
 }
@@ -100,6 +101,7 @@ impl AppState {
             grants,
             subscriptions: Mutex::new(HashMap::new()),
             active_model_jobs: Arc::new(Mutex::new(HashSet::new())),
+            active_ai_jobs: Arc::new(Mutex::new(HashMap::new())),
             allow_close: AtomicBool::new(false),
             closing_in_progress: AtomicBool::new(false),
         }))

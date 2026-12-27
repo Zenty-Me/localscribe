@@ -73,6 +73,18 @@ enum WriteMsg {
     Recover {
         reply: Sender<AppResult<Vec<String>>>,
     },
+    SaveNote {
+        req: localscribe_protocol::SaveNoteRequest,
+        reply: Sender<AppResult<localscribe_protocol::SessionNoteRow>>,
+    },
+    UpdateNote {
+        req: localscribe_protocol::UpdateNoteRequest,
+        reply: Sender<AppResult<localscribe_protocol::SessionNoteRow>>,
+    },
+    DeleteNote {
+        note_id: String,
+        reply: Sender<AppResult<()>>,
+    },
 }
 
 /// Single-writer SQLite storage handle with independent read connection and process writer lock.
@@ -196,6 +208,18 @@ fn writer_loop(mut conn: Connection, data_dir: PathBuf, rx: Receiver<WriteMsg>) 
                 let result = apply_recover_interrupted(&mut conn);
                 let _ = reply.send(result);
             }
+            WriteMsg::SaveNote { req, reply } => {
+                let result = apply_save_note(&mut conn, &req);
+                let _ = reply.send(result);
+            }
+            WriteMsg::UpdateNote { req, reply } => {
+                let result = apply_update_note(&mut conn, &req);
+                let _ = reply.send(result);
+            }
+            WriteMsg::DeleteNote { note_id, reply } => {
+                let result = apply_delete_note(&mut conn, &note_id);
+                let _ = reply.send(result);
+            }
         }
     }
 }
@@ -218,6 +242,8 @@ fn open_writer_connection(db_path: &Path) -> AppResult<Connection> {
     conn.pragma_update(None, "synchronous", "FULL")
         .map_err(sql_err)?;
     conn.execute_batch(include_str!("../migrations/0001_init.sql"))
+        .map_err(sql_err)?;
+    conn.execute_batch(include_str!("../migrations/0002_ai_notes.sql"))
         .map_err(sql_err)?;
     Ok(conn)
 }
@@ -2839,4 +2865,272 @@ impl StorageHandle for SqliteStorage {
     fn recover_interrupted(&self) -> AppResult<Vec<String>> {
         self.send_write_msg(|reply| WriteMsg::Recover { reply })
     }
+
+    fn list_notes(&self, session_id: &str) -> AppResult<Vec<localscribe_protocol::SessionNoteRow>> {
+        self.with_reader(|conn| {
+            if !session_exists(conn, session_id)? {
+                return Err(not_found("session", session_id));
+            }
+            load_session_notes(conn, session_id)
+        })
+    }
+
+    fn save_note(
+        &self,
+        req: localscribe_protocol::SaveNoteRequest,
+    ) -> AppResult<localscribe_protocol::SessionNoteRow> {
+        self.send_write_msg(|reply| WriteMsg::SaveNote { req, reply })
+    }
+
+    fn update_note(
+        &self,
+        req: localscribe_protocol::UpdateNoteRequest,
+    ) -> AppResult<localscribe_protocol::SessionNoteRow> {
+        self.send_write_msg(|reply| WriteMsg::UpdateNote { req, reply })
+    }
+
+    fn delete_note(&self, note_id: &str) -> AppResult<()> {
+        let note_id = note_id.to_string();
+        self.send_write_msg(|reply| WriteMsg::DeleteNote { note_id, reply })
+    }
+
+    fn export_note(&self, req: &localscribe_protocol::ExportNoteRequest) -> AppResult<ExportReceipt> {
+        if !req.overwrite_confirmed && req.target_path.symlink_metadata().is_ok() {
+            return Err(AppError::new(
+                ErrorCode::ExportTargetExists,
+                Stage::Export,
+                format!(
+                    "export target already exists: {}",
+                    req.target_path.display()
+                ),
+            ));
+        }
+        let note = self.with_reader(|conn| load_single_note(conn, &req.note_id))?;
+        let mut content = note.markdown.clone();
+        if !content.ends_with('\n') {
+            content.push('\n');
+        }
+        export::write_atomic(&req.target_path, content.as_bytes(), req.overwrite_confirmed)?;
+        Ok(ExportReceipt {
+            path: req.target_path.to_string_lossy().into_owned(),
+            format: localscribe_protocol::ExportFormat::Markdown,
+            last_seq: note.source_last_seq,
+            segment_count: 1,
+        })
+    }
+}
+
+fn note_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    i64,
+    String,
+    String,
+)> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
+        row.get(11)?,
+        row.get(12)?,
+    ))
+}
+
+fn decode_note_tuple(
+    raw: (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        i64,
+        String,
+        String,
+    ),
+) -> AppResult<localscribe_protocol::SessionNoteRow> {
+    let (
+        note_id,
+        session_id,
+        template,
+        provider_id,
+        model,
+        title,
+        summary,
+        markdown,
+        structured_json,
+        custom_instruction,
+        source_last_seq,
+        created_utc,
+        updated_utc,
+    ) = raw;
+    let structured = match structured_json {
+        Some(json) if !json.trim().is_empty() => Some(
+            serde_json::from_str::<localscribe_protocol::NoteStructuredMeta>(&json)
+                .map_err(|e| corrupt(format!("invalid note structured_json: {e}")))?,
+        ),
+        _ => None,
+    };
+    Ok(localscribe_protocol::SessionNoteRow {
+        note_id,
+        session_id,
+        template: parse_enum(&template)?,
+        provider_id,
+        model,
+        title,
+        summary,
+        markdown,
+        structured,
+        custom_instruction,
+        source_last_seq: sql_u64(source_last_seq)?,
+        created_utc,
+        updated_utc,
+    })
+}
+
+const NOTE_SELECT: &str = "SELECT note_id, session_id, template, provider_id, model, title, \
+    summary, markdown, structured_json, custom_instruction, source_last_seq, created_utc, updated_utc \
+    FROM session_notes";
+
+fn load_session_notes(
+    conn: &Connection,
+    session_id: &str,
+) -> AppResult<Vec<localscribe_protocol::SessionNoteRow>> {
+    let sql = format!(
+        "{NOTE_SELECT} WHERE session_id = ?1 ORDER BY updated_utc DESC, note_id DESC"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(sql_err)?;
+    let rows = stmt
+        .query_map(params![session_id], note_from_row)
+        .map_err(sql_err)?;
+    let raws = rows
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql_err)?;
+    raws.into_iter().map(decode_note_tuple).collect()
+}
+
+fn load_single_note(
+    conn: &Connection,
+    note_id: &str,
+) -> AppResult<localscribe_protocol::SessionNoteRow> {
+    let sql = format!("{NOTE_SELECT} WHERE note_id = ?1");
+    let raw = conn
+        .query_row(&sql, params![note_id], note_from_row)
+        .optional()
+        .map_err(sql_err)?
+        .ok_or_else(|| not_found("note", note_id))?;
+    decode_note_tuple(raw)
+}
+
+fn apply_save_note(
+    conn: &mut Connection,
+    req: &localscribe_protocol::SaveNoteRequest,
+) -> AppResult<localscribe_protocol::SessionNoteRow> {
+    if req.markdown.trim().is_empty() {
+        return Err(invalid_argument("note markdown cannot be empty"));
+    }
+    let tx = begin_immediate(conn)?;
+    if !session_exists(&tx, &req.session_id)? {
+        return Err(not_found("session", &req.session_id));
+    }
+    let now = now_utc();
+    let structured_json = req
+        .structured
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(json_err)?;
+    tx.execute(
+        "INSERT INTO session_notes (note_id, session_id, template, provider_id, model, title, \
+         summary, markdown, structured_json, custom_instruction, source_last_seq, created_utc, updated_utc) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            req.note_id,
+            req.session_id,
+            enum_to_str(&req.template)?,
+            req.provider_id,
+            req.model,
+            req.title.trim(),
+            req.summary.trim(),
+            req.markdown,
+            structured_json,
+            req.custom_instruction.as_deref(),
+            u64_sql(req.source_last_seq)?,
+            now,
+            now
+        ],
+    )
+    .map_err(sql_err)?;
+    let row = load_single_note(&tx, &req.note_id)?;
+    tx.commit().map_err(sql_err)?;
+    Ok(row)
+}
+
+fn apply_update_note(
+    conn: &mut Connection,
+    req: &localscribe_protocol::UpdateNoteRequest,
+) -> AppResult<localscribe_protocol::SessionNoteRow> {
+    if req.markdown.trim().is_empty() {
+        return Err(invalid_argument("note markdown cannot be empty"));
+    }
+    let tx = begin_immediate(conn)?;
+    let existing = load_single_note(&tx, &req.note_id)?;
+    let now = now_utc();
+    let title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&existing.title);
+    let summary = req
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or(&existing.summary);
+    let structured = req.structured.as_ref().or(existing.structured.as_ref());
+    let structured_json = structured
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(json_err)?;
+    tx.execute(
+        "UPDATE session_notes SET title = ?1, summary = ?2, markdown = ?3, \
+         structured_json = ?4, updated_utc = ?5 WHERE note_id = ?6",
+        params![title, summary, req.markdown, structured_json, now, req.note_id],
+    )
+    .map_err(sql_err)?;
+    let updated = load_single_note(&tx, &req.note_id)?;
+    tx.commit().map_err(sql_err)?;
+    Ok(updated)
+}
+
+fn apply_delete_note(conn: &mut Connection, note_id: &str) -> AppResult<()> {
+    let tx = begin_immediate(conn)?;
+    let affected = tx
+        .execute("DELETE FROM session_notes WHERE note_id = ?1", params![note_id])
+        .map_err(sql_err)?;
+    if affected == 0 {
+        return Err(not_found("note", note_id));
+    }
+    tx.commit().map_err(sql_err)?;
+    Ok(())
 }

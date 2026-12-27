@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod commands;
 pub mod grant;
 pub mod paths;
@@ -81,6 +82,15 @@ pub fn run() {
             commands::get_model_job,
             commands::cancel_model_job,
             commands::activate_model,
+            commands::get_ai_config,
+            commands::save_ai_config,
+            commands::test_ai_connection,
+            commands::list_notes,
+            commands::generate_ai_note,
+            commands::cancel_ai_note,
+            commands::update_note,
+            commands::delete_note,
+            commands::export_note,
         ])
         .run(tauri::generate_context!())
         .expect("error while running localscribe desktop");

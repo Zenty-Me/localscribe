@@ -1,12 +1,15 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use localscribe_protocol::{
+    AiConfig, AiConnectionTestResult, AiNoteStreamEvent, AiNoteTemplate, AiProviderProfile,
     AppError, AppResult, BootstrapPayload, CommittedEvent, DeviceChoice, DeviceInfo,
-    EditSegmentOutcome, EditSegmentRequest, ErrorCode, ExportFormat, ExportReceipt,
-    ExportRequest, InstallModelRequest, ModelInfo, ModelInstallSource, ModelJobPhase,
-    ModelJobState, ModelManager, ModelProgress, ModelSet, OpReceipt, Precision, RevisionRow,
-    RuntimeStatus, SelectRevisionRequest, SessionListPage, SnapshotPage, SnapshotQuery, Stage,
-    StartSessionConfig, StatusPayload, SubscriptionAck, WireEvent,
+    EditSegmentOutcome, EditSegmentRequest, ErrorCode, ExportFormat, ExportNoteRequest,
+    ExportReceipt, ExportRequest, InstallModelRequest, ModelInfo, ModelInstallSource,
+    ModelJobPhase, ModelJobState, ModelManager, ModelProgress, ModelSet, NoteStructuredMeta,
+    OpReceipt, Precision, RevisionRow, RuntimeStatus, SelectRevisionRequest, SessionListPage,
+    SessionNoteRow, SnapshotPage, SnapshotQuery, Stage, StartSessionConfig, StatusPayload,
+    SubscriptionAck, UpdateNoteRequest, WireEvent,
 };
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
@@ -216,6 +219,63 @@ pub struct ActivateModelReq {
     pub model_id: String,
     pub version: String,
     pub precision: Precision,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ListNotesReq {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct GenerateAiNoteReq {
+    pub session_id: String,
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    #[serde(default)]
+    pub template: AiNoteTemplate,
+    #[serde(default)]
+    pub custom_instruction: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct CancelAiNoteReq {
+    pub job_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct UpdateNoteReq {
+    pub note_id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    pub markdown: String,
+    #[serde(default)]
+    pub structured: Option<NoteStructuredMeta>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct DeleteNoteReq {
+    pub note_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ExportNoteReq {
+    pub note_id: String,
+    pub grant_id: String,
+    pub overwrite_confirmed: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct AiJobReceipt {
+    pub job_id: String,
 }
 
 #[tauri::command(async)]
@@ -646,6 +706,147 @@ pub fn activate_model(state: State<'_, Arc<AppState>>, req: ActivateModelReq) ->
         .models
         .activate(&req.model_id, &req.version, req.precision)
         .map(|_: ModelSet| ())
+}
+
+#[tauri::command(async)]
+pub fn get_ai_config(state: State<'_, Arc<AppState>>) -> AppResult<AiConfig> {
+    crate::ai::load_config(&state.paths.data_dir)
+}
+
+#[tauri::command(async)]
+pub fn save_ai_config(state: State<'_, Arc<AppState>>, req: AiConfig) -> AppResult<AiConfig> {
+    crate::ai::save_config(&state.paths.data_dir, &req)
+}
+
+#[tauri::command(async)]
+pub fn test_ai_connection(req: AiProviderProfile) -> AppResult<AiConnectionTestResult> {
+    crate::ai::test_connection(&req)
+}
+
+#[tauri::command(async)]
+pub fn list_notes(
+    state: State<'_, Arc<AppState>>,
+    req: ListNotesReq,
+) -> AppResult<Vec<SessionNoteRow>> {
+    state.controller.list_notes(&req.session_id)
+}
+
+#[tauri::command]
+pub fn generate_ai_note(
+    state: State<'_, Arc<AppState>>,
+    req: GenerateAiNoteReq,
+    on_event: Channel<AiNoteStreamEvent>,
+) -> AppResult<AiJobReceipt> {
+    // Validate config presence synchronously so UI gets immediate feedback if unconfigured.
+    let cfg = crate::ai::load_config(&state.paths.data_dir)?;
+    if cfg.profiles.is_empty() {
+        return Err(AppError::new(
+            ErrorCode::InvalidState,
+            Stage::Ipc,
+            "尚未配置 AI 模型，请先点击「配置 AI 模型」完成设置",
+        ));
+    }
+    let job_id = format!("ai-{}", uuid::Uuid::new_v4());
+    let cancel = Arc::new(AtomicBool::new(false));
+    state
+        .active_ai_jobs
+        .lock()
+        .insert(job_id.clone(), cancel.clone());
+
+    let controller = state.controller.clone();
+    let data_dir = state.paths.data_dir.clone();
+    let jobs = state.active_ai_jobs.clone();
+    let jid = job_id.clone();
+
+    std::thread::Builder::new()
+        .name(format!("ai-note-{jid}"))
+        .spawn(move || {
+            let mut emit = |ev: AiNoteStreamEvent| {
+                let _ = on_event.send(ev);
+            };
+            let result = crate::ai::generate_session_note(
+                &controller,
+                &data_dir,
+                &jid,
+                &req.session_id,
+                req.profile_id.as_deref(),
+                req.template,
+                req.custom_instruction.as_deref(),
+                &cancel,
+                &mut emit,
+            );
+            jobs.lock().remove(&jid);
+            if let Err(err) = result
+                && err.code != ErrorCode::Cancelled
+            {
+                let _ = on_event.send(AiNoteStreamEvent::Error {
+                    job_id: jid,
+                    error: err,
+                });
+            }
+        })
+        .map_err(|e| {
+            state.active_ai_jobs.lock().remove(&job_id);
+            AppError::new(
+                ErrorCode::Internal,
+                Stage::Ipc,
+                format!("启动 AI 整理线程失败：{e}"),
+            )
+        })?;
+
+    Ok(AiJobReceipt { job_id })
+}
+
+#[tauri::command(async)]
+pub fn cancel_ai_note(state: State<'_, Arc<AppState>>, req: CancelAiNoteReq) -> AppResult<()> {
+    if let Some(flag) = state.active_ai_jobs.lock().get(&req.job_id) {
+        flag.store(true, Ordering::Release);
+    }
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub fn update_note(
+    state: State<'_, Arc<AppState>>,
+    req: UpdateNoteReq,
+) -> AppResult<SessionNoteRow> {
+    state.controller.update_note(UpdateNoteRequest {
+        note_id: req.note_id,
+        title: req.title,
+        summary: req.summary,
+        markdown: req.markdown,
+        structured: req.structured,
+    })
+}
+
+#[tauri::command(async)]
+pub fn delete_note(state: State<'_, Arc<AppState>>, req: DeleteNoteReq) -> AppResult<()> {
+    state.controller.delete_note(&req.note_id)
+}
+
+#[tauri::command(async)]
+pub fn export_note(
+    state: State<'_, Arc<AppState>>,
+    window: WebviewWindow,
+    req: ExportNoteReq,
+) -> AppResult<ExportReceipt> {
+    let token = state
+        .grants
+        .consume(&req.grant_id, window.label(), GrantPurpose::Export)?;
+    let export_req = ExportNoteRequest {
+        note_id: req.note_id,
+        target_path: token.path.clone(),
+        overwrite_confirmed: req.overwrite_confirmed,
+    };
+    match state.controller.export_note(&export_req) {
+        Ok(receipt) => Ok(receipt),
+        Err(err) => {
+            if err.code == ErrorCode::ExportTargetExists && !req.overwrite_confirmed {
+                state.grants.restore(token);
+            }
+            Err(err)
+        }
+    }
 }
 
 fn is_terminal_phase(phase: ModelJobPhase) -> bool {

@@ -2,17 +2,27 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
   AckRenderReq,
   ActivateModelReq,
+  AiConfig,
+  AiConnectionTestResult,
+  AiJobReceipt,
+  AiNoteStreamEvent,
+  AiProviderProfile,
   BootstrapPayload,
+  CancelAiNoteReq,
+  DeleteNoteReq,
   DeleteSessionReq,
   DeviceInfo,
   EditSegmentOutcome,
   EditSegmentReq,
+  ExportNoteReq,
   ExportReceipt,
   ExportSessionReq,
   ExportUnsavedReq,
+  GenerateAiNoteReq,
   GetChangesReq,
   GetSnapshotReq,
   InstallModelReq,
+  ListNotesReq,
   ListRevisionsReq,
   ListSessionsReq,
   ModelInfo,
@@ -29,6 +39,7 @@ import type {
   RuntimeStatus,
   SelectRevisionReq,
   SessionListPage,
+  SessionNoteRow,
   SessionOpReq,
   SessionRow,
   SnapshotPage,
@@ -37,6 +48,7 @@ import type {
   SubscribeReq,
   SubscriptionAck,
   UnsubscribeReq,
+  UpdateNoteReq,
   WireEvent,
 } from "@/types/protocol";
 
@@ -71,6 +83,18 @@ export interface IpcTransport {
   getModelJob(req: ModelJobReq): Promise<ModelJobState>;
   cancelModelJob(req: ModelJobReq): Promise<ModelJobState | null>;
   activateModel(req: ActivateModelReq): Promise<void>;
+  getAiConfig(): Promise<AiConfig>;
+  saveAiConfig(req: AiConfig): Promise<AiConfig>;
+  testAiConnection(req: AiProviderProfile): Promise<AiConnectionTestResult>;
+  listNotes(req: ListNotesReq): Promise<SessionNoteRow[]>;
+  generateAiNote(
+    req: GenerateAiNoteReq,
+    onEvent: (ev: AiNoteStreamEvent) => void,
+  ): Promise<AiJobReceipt>;
+  cancelAiNote(req: CancelAiNoteReq): Promise<void>;
+  updateNote(req: UpdateNoteReq): Promise<SessionNoteRow>;
+  deleteNote(req: DeleteNoteReq): Promise<void>;
+  exportNote(req: ExportNoteReq): Promise<ExportReceipt>;
 }
 
 interface RawEpochRow {
@@ -268,6 +292,46 @@ class TauriIpcTransport implements IpcTransport {
 
   async activateModel(req: ActivateModelReq): Promise<void> {
     await invoke("activate_model", { req });
+  }
+
+  getAiConfig(): Promise<AiConfig> {
+    return invoke<AiConfig>("get_ai_config");
+  }
+
+  saveAiConfig(req: AiConfig): Promise<AiConfig> {
+    return invoke<AiConfig>("save_ai_config", { req });
+  }
+
+  testAiConnection(req: AiProviderProfile): Promise<AiConnectionTestResult> {
+    return invoke<AiConnectionTestResult>("test_ai_connection", { req });
+  }
+
+  listNotes(req: ListNotesReq): Promise<SessionNoteRow[]> {
+    return invoke<SessionNoteRow[]>("list_notes", { req });
+  }
+
+  generateAiNote(
+    req: GenerateAiNoteReq,
+    onEvent: (ev: AiNoteStreamEvent) => void,
+  ): Promise<AiJobReceipt> {
+    const channel = new Channel<AiNoteStreamEvent>(onEvent);
+    return invoke<AiJobReceipt>("generate_ai_note", { req, onEvent: channel });
+  }
+
+  cancelAiNote(req: CancelAiNoteReq): Promise<void> {
+    return invoke<void>("cancel_ai_note", { req });
+  }
+
+  updateNote(req: UpdateNoteReq): Promise<SessionNoteRow> {
+    return invoke<SessionNoteRow>("update_note", { req });
+  }
+
+  deleteNote(req: DeleteNoteReq): Promise<void> {
+    return invoke<void>("delete_note", { req });
+  }
+
+  exportNote(req: ExportNoteReq): Promise<ExportReceipt> {
+    return invoke<ExportReceipt>("export_note", { req });
   }
 }
 

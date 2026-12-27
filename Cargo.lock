@@ -2031,6 +2031,7 @@ dependencies = [
  "localscribe-session",
  "localscribe-storage",
  "parking_lot",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tauri",

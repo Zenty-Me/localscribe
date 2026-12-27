@@ -920,6 +920,32 @@ impl SessionController {
     pub fn export_session(&self, req: &ExportRequest) -> AppResult<ExportReceipt> {
         self.inner.deps.storage.export(req)
     }
+
+    pub fn list_notes(&self, session_id: &str) -> AppResult<Vec<localscribe_protocol::SessionNoteRow>> {
+        self.inner.deps.storage.list_notes(session_id)
+    }
+
+    pub fn save_note(
+        &self,
+        req: localscribe_protocol::SaveNoteRequest,
+    ) -> AppResult<localscribe_protocol::SessionNoteRow> {
+        self.inner.deps.storage.save_note(req)
+    }
+
+    pub fn update_note(
+        &self,
+        req: localscribe_protocol::UpdateNoteRequest,
+    ) -> AppResult<localscribe_protocol::SessionNoteRow> {
+        self.inner.deps.storage.update_note(req)
+    }
+
+    pub fn delete_note(&self, note_id: &str) -> AppResult<()> {
+        self.inner.deps.storage.delete_note(note_id)
+    }
+
+    pub fn export_note(&self, req: &localscribe_protocol::ExportNoteRequest) -> AppResult<ExportReceipt> {
+        self.inner.deps.storage.export_note(req)
+    }
 }
 
 fn validate_client(ctrl: &mut Control, client_id: &str) -> AppResult<()> {
