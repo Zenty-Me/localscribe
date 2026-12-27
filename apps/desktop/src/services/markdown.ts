@@ -88,23 +88,183 @@ function formatInline(raw: string): string {
   return text;
 }
 
-function isTableSeparator(line: string): boolean {
-  const t = line.trim();
-  if (!t.includes("|")) return false;
-  const cells = t
-    .replace(/^\|/, "")
-    .replace(/\|$/, "")
-    .split("|");
-  return cells.length >= 2 && cells.every((c) => /^\s*:?-{3,}:?\s*$/.test(c));
+function isEscapedAt(text: string, index: number): boolean {
+  let backslashes = 0;
+  for (let i = index - 1; i >= 0 && text[i] === "\\"; i -= 1) backslashes += 1;
+  return backslashes % 2 === 1;
 }
 
 function splitTableRow(line: string): string[] {
-  return line
+  let content = line.trim();
+  if (content.startsWith("|")) content = content.slice(1);
+  if (content.endsWith("|") && !isEscapedAt(content, content.length - 1)) {
+    content = content.slice(0, -1);
+  }
+  const cells: string[] = [];
+  let current = "";
+  for (let idx = 0; idx < content.length; idx += 1) {
+    const ch = content[idx];
+    if (ch === "\\" && idx + 1 < content.length) {
+      const next = content[idx + 1];
+      current += next === "|" ? "|" : `\\${next}`;
+      idx += 1;
+      continue;
+    }
+    if (ch === "|") {
+      cells.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+function isTableSeparator(line: string): boolean {
+  if (!line.includes("|")) return false;
+  const cells = splitTableRow(line);
+  return cells.length >= 2 && cells.every((c) => /^:?-{3,}:?$/.test(c.trim()));
+}
+
+type TableAlign = "left" | "center" | "right" | null;
+
+function parseTableAlignments(line: string): TableAlign[] {
+  return splitTableRow(line).map((cell) => {
+    const t = cell.trim();
+    const left = t.startsWith(":");
+    const right = t.endsWith(":");
+    if (left && right) return "center";
+    if (right) return "right";
+    if (left) return "left";
+    return null;
+  });
+}
+
+function isNumericCell(raw: string): boolean {
+  const text = raw
     .trim()
-    .replace(/^\|/, "")
-    .replace(/\|$/, "")
-    .split("|")
-    .map((c) => c.trim());
+    .replace(/^(\*\*|__|\*|_|`)+/, "")
+    .replace(/(\*\*|__|\*|_|`)+$/, "")
+    .trim();
+  if (!text) return false;
+  return /^[+-]?[¥￥$€£]?\s*(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*%?$/.test(text);
+}
+
+const CJK_BOUNDARY = /[\u2E80-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF]/;
+
+function joinSoftLines(lines: string[]): string {
+  let result = "";
+  for (const raw of lines) {
+    const part = raw.trim();
+    if (!part) continue;
+    if (!result) {
+      result = part;
+      continue;
+    }
+    const prev = result[result.length - 1];
+    const next = part[0];
+    const needsSpace = !CJK_BOUNDARY.test(prev) && !CJK_BOUNDARY.test(next);
+    result += needsSpace ? ` ${part}` : part;
+  }
+  return result;
+}
+
+interface ParsedListEntry {
+  indent: number;
+  ordered: boolean;
+  lines: string[];
+  task: { checked: boolean; index: number } | null;
+}
+
+function parseListEntries(
+  lines: string[],
+  start: number,
+  taskIndexStart: number,
+): { entries: ParsedListEntry[]; nextIndex: number; nextTaskIndex: number } {
+  const entries: ParsedListEntry[] = [];
+  let i = start;
+  let taskIndex = taskIndexStart;
+  while (i < lines.length) {
+    const itemMatch = lines[i].match(/^(\s*)([-*+]|\d+\.)\s+(.*)$/);
+    if (!itemMatch) break;
+    const indent = itemMatch[1].replace(/\t/g, "    ").length;
+    const ordered = /^\d+\.$/.test(itemMatch[2]);
+    let firstText = itemMatch[3];
+    let task: ParsedListEntry["task"] = null;
+    if (!ordered) {
+      const taskMatch = firstText.match(/^\[([ xX])\]\s+(.*)$/);
+      if (taskMatch) {
+        task = { checked: taskMatch[1].toLowerCase() === "x", index: taskIndex++ };
+        firstText = taskMatch[2];
+      }
+    }
+    const entry: ParsedListEntry = { indent, ordered, lines: [firstText], task };
+    i += 1;
+    while (i < lines.length) {
+      const next = lines[i];
+      if (!next.trim()) break;
+      if (/^(\s*)([-*+]|\d+\.)\s+/.test(next)) break;
+      const leading = next.match(/^\s*/)?.[0] ?? "";
+      if (leading.replace(/\t/g, "    ").length >= 2) {
+        entry.lines.push(next.trim());
+        i += 1;
+        continue;
+      }
+      break;
+    }
+    entries.push(entry);
+  }
+  return { entries, nextIndex: i, nextTaskIndex: taskIndex };
+}
+
+function renderListEntries(
+  entries: ParsedListEntry[],
+  start: number,
+  indent: number,
+): { html: string; next: number } {
+  const first = entries[start];
+  const tag = first.ordered ? "ol" : "ul";
+  const className = first.ordered ? "md-list md-olist" : "md-list";
+  const items: string[] = [];
+  let idx = start;
+  while (
+    idx < entries.length &&
+    entries[idx].indent === indent &&
+    entries[idx].ordered === first.ordered
+  ) {
+    const entry = entries[idx];
+    const content = formatInline(joinSoftLines(entry.lines));
+    let itemHtml: string;
+    if (entry.task) {
+      const { checked, index } = entry.task;
+      itemHtml = `<li class="md-task-item${checked ? " is-done" : ""}"><label class="md-task-label"><input type="checkbox" class="md-task-check" data-task-index="${index}" ${checked ? "checked" : ""} /><span>${content}</span></label>`;
+    } else {
+      itemHtml = `<li>${content}`;
+    }
+    idx += 1;
+    while (idx < entries.length && entries[idx].indent > indent) {
+      const childIndent = entries[idx].indent;
+      const child = renderListEntries(entries, idx, childIndent);
+      itemHtml += child.html;
+      idx = child.next;
+    }
+    itemHtml += "</li>";
+    items.push(itemHtml);
+  }
+  return { html: `<${tag} class="${className}">${items.join("")}</${tag}>`, next: idx };
+}
+
+function renderListBlock(entries: ParsedListEntry[]): string {
+  const parts: string[] = [];
+  let idx = 0;
+  while (idx < entries.length) {
+    const result = renderListEntries(entries, idx, entries[idx].indent);
+    parts.push(result.html);
+    if (result.next <= idx) break;
+    idx = result.next;
+  }
+  return parts.join("");
 }
 
 /**
@@ -208,17 +368,29 @@ export function renderMarkdown(source: string): RenderedMarkdown {
     // GFM Table
     if (trimmed.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
       const headers = splitTableRow(trimmed);
+      const alignments = parseTableAlignments(lines[i + 1]);
       i += 2;
       const rows: string[][] = [];
       while (i < lines.length && lines[i].trim().includes("|") && lines[i].trim().length > 0) {
         rows.push(splitTableRow(lines[i]));
         i += 1;
       }
-      const th = headers.map((h) => `<th>${formatInline(h)}</th>`).join("");
+      const numericCols = headers.map((_h, idx) => {
+        const values = rows.map((r) => r[idx] ?? "").filter((v) => v.trim() !== "");
+        return values.length > 0 && values.every(isNumericCell);
+      });
+      const cellAttrs = (idx: number): string => {
+        const classes: string[] = [];
+        if (numericCols[idx]) classes.push("md-col-num");
+        const align = alignments[idx] ?? (numericCols[idx] ? "right" : null);
+        if (align) classes.push(`md-align-${align}`);
+        return classes.length > 0 ? ` class="${classes.join(" ")}"` : "";
+      };
+      const th = headers.map((h, idx) => `<th${cellAttrs(idx)}>${formatInline(h)}</th>`).join("");
       const tb = rows
         .map(
           (r) =>
-            `<tr>${headers.map((_h, idx) => `<td>${formatInline(r[idx] ?? "")}</td>`).join("")}</tr>`,
+            `<tr>${headers.map((_h, idx) => `<td${cellAttrs(idx)}>${formatInline(r[idx] ?? "")}</td>`).join("")}</tr>`,
         )
         .join("");
       html.push(
@@ -230,46 +402,53 @@ export function renderMarkdown(source: string): RenderedMarkdown {
     // Blockquote
     if (trimmed.startsWith(">")) {
       const quoteLines: string[] = [];
-      while (i < lines.length && lines[i].trim().startsWith(">")) {
-        quoteLines.push(lines[i].trim().replace(/^>\s?/, ""));
-        i += 1;
+      while (i < lines.length) {
+        const qTrim = lines[i].trim();
+        if (qTrim.startsWith(">")) {
+          quoteLines.push(qTrim.replace(/^>\s?/, ""));
+          i += 1;
+          continue;
+        }
+        if (qTrim === "") {
+          let lookahead = i + 1;
+          while (lookahead < lines.length && lines[lookahead].trim() === "") lookahead += 1;
+          if (lookahead < lines.length && lines[lookahead].trim().startsWith(">")) {
+            quoteLines.push("");
+            i = lookahead;
+            continue;
+          }
+        }
+        break;
       }
-      const body = quoteLines.map((q) => formatInline(q)).join("<br />");
+      const paragraphs: string[][] = [];
+      let current: string[] = [];
+      for (const q of quoteLines) {
+        if (!q.trim()) {
+          if (current.length > 0) {
+            paragraphs.push(current);
+            current = [];
+          }
+          continue;
+        }
+        current.push(q);
+      }
+      if (current.length > 0) paragraphs.push(current);
+      const body = paragraphs
+        .map((p) => `<p>${formatInline(joinSoftLines(p))}</p>`)
+        .join("");
       html.push(`<blockquote class="md-quote">${body}</blockquote>`);
       continue;
     }
 
-    // Unordered or task list
-    if (/^[-*+]\s+/.test(trimmed)) {
-      const items: string[] = [];
-      while (i < lines.length && /^[-*+]\s+/.test(lines[i].trim())) {
-        const itemRaw = lines[i].trim().replace(/^[-*+]\s+/, "");
-        const taskMatch = itemRaw.match(/^\[([ xX])\]\s+(.+)$/);
-        if (taskMatch) {
-          const checked = taskMatch[1].toLowerCase() === "x";
-          const currentIdx = taskIndex++;
-          items.push(
-            `<li class="md-task-item${checked ? " is-done" : ""}"><label class="md-task-label"><input type="checkbox" class="md-task-check" data-task-index="${currentIdx}" ${checked ? "checked" : ""} /><span>${formatInline(taskMatch[2])}</span></label></li>`,
-          );
-        } else {
-          items.push(`<li>${formatInline(itemRaw)}</li>`);
-        }
-        i += 1;
+    // Unordered, ordered, nested or task list
+    if (/^\s*([-*+]|\d+\.)\s+/.test(line)) {
+      const parsed = parseListEntries(lines, i, taskIndex);
+      if (parsed.entries.length > 0) {
+        taskIndex = parsed.nextTaskIndex;
+        html.push(renderListBlock(parsed.entries));
+        i = parsed.nextIndex;
+        continue;
       }
-      html.push(`<ul class="md-list">${items.join("")}</ul>`);
-      continue;
-    }
-
-    // Ordered list
-    if (/^\d+\.\s+/.test(trimmed)) {
-      const items: string[] = [];
-      while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
-        const itemRaw = lines[i].trim().replace(/^\d+\.\s+/, "");
-        items.push(`<li>${formatInline(itemRaw)}</li>`);
-        i += 1;
-      }
-      html.push(`<ol class="md-list md-olist">${items.join("")}</ol>`);
-      continue;
     }
 
     // Paragraph (accumulate consecutive plain lines; always consume at least one line)

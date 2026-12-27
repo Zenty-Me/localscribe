@@ -386,6 +386,10 @@ async function exportActiveNoteFile(): Promise<void> {
   closeAllMenus();
   const note = activeNote.value;
   if (!note) return;
+  if (ai.hasUnsavedDraft(note.note_id)) {
+    app.pushToast("有未保存的源码修改，请先保存或取消后再导出笔记", "warning");
+    return;
+  }
   await ai.exportNote(note);
 }
 
@@ -804,7 +808,7 @@ async function confirmDelete(): Promise<void> {
             <template v-else>
               <h1
                 class="detail-topbar-h1"
-                title="双击重命名"
+                :title="`${history.snapshotSession.title || '未命名录音'} · 双击重命名`"
                 @dblclick="startRename"
               >
                 {{ history.snapshotSession.title || "未命名录音" }}

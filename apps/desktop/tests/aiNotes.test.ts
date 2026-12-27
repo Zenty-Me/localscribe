@@ -85,6 +85,61 @@ describe("markdown renderer & task toggler", () => {
     expect(html).toContain('<span class="md-code-lang">rust</span>');
   });
 
+  it("parses escaped pipes, column alignment and numeric columns in GFM tables", () => {
+    const src = [
+      "| 项目 | 数量 | 金额 | 比例 | 备注 |",
+      "| :--- | --- | ---: | :---: | --- |",
+      "| A \\| B | 12 | ¥1,200 | -90% | 说明 |",
+      "| C | 3 | 300 | 12.5% | 普通文本 |",
+    ].join("\n");
+
+    const { html } = renderMarkdown(src);
+    expect(html).toContain("A | B");
+    expect(html).toContain('<th class="md-align-left">项目</th>');
+    expect(html).toContain('<th class="md-col-num md-align-right">数量</th>');
+    expect(html).toContain('<td class="md-col-num md-align-right">12</td>');
+    expect(html).toContain('<th class="md-col-num md-align-right">金额</th>');
+    expect(html).toContain('<td class="md-col-num md-align-right">¥1,200</td>');
+    expect(html).toContain('<th class="md-col-num md-align-center">比例</th>');
+    expect(html).toContain('<td class="md-col-num md-align-center">-90%</td>');
+    expect(html).toContain('<th>备注</th>');
+    expect(html).toContain('<td>说明</td>');
+  });
+
+  it("renders nested sublists, joins continuation lines and keeps task indices in source order", () => {
+    const md = [
+      "- [ ] parent task",
+      "  continued line",
+      "  - [x] child task",
+      "    child continued line",
+      "  - plain child",
+      "- [ ] second top",
+    ].join("\n");
+
+    const { html } = renderMarkdown(md);
+    expect(html).toContain("parent task continued line");
+    expect(html).toContain("child task child continued line");
+    const parentIdx = html.indexOf('data-task-index="0"');
+    const childIdx = html.indexOf('data-task-index="1"');
+    const topIdx = html.indexOf('data-task-index="2"');
+    expect(parentIdx).toBeGreaterThan(-1);
+    expect(childIdx).toBeGreaterThan(parentIdx);
+    expect(topIdx).toBeGreaterThan(childIdx);
+    expect(html).toMatch(
+      /data-task-index="0"[\s\S]*<ul class="md-list">[\s\S]*data-task-index="1"/,
+    );
+    expect(html).toContain("plain child");
+    expect(toggleMarkdownTask(md, 1)).toContain("  - [ ] child task");
+  });
+
+  it("splits blockquotes into paragraphs on blank lines and joins soft-wrapped English lines", () => {
+    const md = ["> First line", "> wraps here", ">", "> Second paragraph"].join("\n");
+
+    expect(renderMarkdown(md).html).toBe(
+      '<blockquote class="md-quote"><p>First line wraps here</p><p>Second paragraph</p></blockquote>',
+    );
+  });
+
   it("toggles only the target markdown checkbox index", () => {
     const md = "- [ ] A\n- [x] B\n- [ ] C";
     expect(toggleMarkdownTask(md, 0)).toBe("- [x] A\n- [x] B\n- [ ] C");
