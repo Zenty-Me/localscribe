@@ -68,7 +68,7 @@ onMounted(() => {
       <div>
         <h1 class="view-title">模型管理</h1>
         <p class="view-subtitle">
-          管理本地 Paraformer 中英双语流式模型：查看版本与变体、在线下载、离线导入及精度切换。
+          管理本地语音识别模型（Qwen3-ASR 0.6B、SenseVoice、Paraformer 等）：查看版本与变体、在线下载、离线导入及精度切换。
         </p>
       </div>
       <div class="view-actions">
@@ -82,8 +82,7 @@ onMounted(() => {
       <div>
         <strong>首次使用引导</strong>
         <p>
-          尚未安装任何语音识别模型。请先在线下载或离线导入 Paraformer 中英双语模型（推荐
-          INT8，约 {{ int8Size }}）；安装完成后即可切回实时转写。
+          尚未安装任何语音识别模型。请先在线下载或离线导入语音模型（推荐 GPU 用户选择 Qwen3-ASR 0.6B，CPU 用户选择 SenseVoice / Paraformer INT8，约 {{ int8Size }}）；安装完成后即可切回实时转写。
         </p>
       </div>
     </div>

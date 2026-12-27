@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
 import type { Component } from "vue";
 import { useAppStore } from "@/stores/app";
 import type { ViewId } from "@/stores/app";
@@ -20,6 +20,7 @@ const models = useModelsStore();
 const ai = useAiStore();
 
 const booting = ref(true);
+const sidebarCollapsed = ref(false);
 
 const NAV_ITEMS: ReadonlyArray<{
   id: ViewId;
@@ -85,8 +86,38 @@ async function boot(): Promise<void> {
   }
 }
 
+function handleGlobalKeydown(event: KeyboardEvent): void {
+  if (event.key === "Escape" && ai.configModalOpen) {
+    ai.closeConfigModal();
+    return;
+  }
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey) {
+    if (event.key === "\\") {
+      event.preventDefault();
+      sidebarCollapsed.value = !sidebarCollapsed.value;
+    } else if (event.key === "1") {
+      event.preventDefault();
+      app.setView("live");
+    } else if (event.key === "2") {
+      event.preventDefault();
+      app.setView("history");
+    } else if (event.key === "3") {
+      event.preventDefault();
+      app.setView("models");
+    } else if (event.key === "4") {
+      event.preventDefault();
+      app.setView("diagnostics");
+    }
+  }
+}
+
 onMounted(() => {
   void boot();
+  window.addEventListener("keydown", handleGlobalKeydown);
+});
+
+onUnmounted(() => {
+  window.removeEventListener("keydown", handleGlobalKeydown);
 });
 </script>
 
@@ -108,17 +139,44 @@ onMounted(() => {
     </div>
   </div>
 
-  <div v-else class="app-shell">
-    <aside class="sidebar">
-      <div class="brand">
-        <div class="brand-mark" aria-hidden="true">
-          <span></span><span></span><span></span><span></span>
+  <div v-else class="app-shell" :class="{ 'sidebar-collapsed': sidebarCollapsed }">
+    <aside class="sidebar" aria-label="侧边栏">
+      <div class="sidebar-top">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <span></span><span></span><span></span><span></span>
+          </div>
+          <div class="brand-text">
+            <div class="brand-name">LocalScribe</div>
+            <div class="brand-tag">本地转写工作台</div>
+          </div>
         </div>
-        <div>
-          <div class="brand-name">LocalScribe</div>
-          <div class="brand-tag">本地转写工作台</div>
-        </div>
+        <button
+          class="sidebar-toggle"
+          type="button"
+          :title="sidebarCollapsed ? '展开侧边栏 (Ctrl+\\)' : '收起侧边栏 (Ctrl+\\)'"
+          :aria-label="sidebarCollapsed ? '展开侧边栏' : '收起侧边栏'"
+          :aria-expanded="!sidebarCollapsed"
+          @click="sidebarCollapsed = !sidebarCollapsed"
+        >
+          <svg
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <rect x="3" y="4" width="18" height="16" rx="3" />
+            <line x1="9" y1="4" x2="9" y2="20" />
+          </svg>
+        </button>
       </div>
+
+      <span class="sidebar-section-label">工作区</span>
 
       <nav class="nav" aria-label="主导航">
         <button
@@ -127,6 +185,8 @@ onMounted(() => {
           class="nav-item"
           :class="{ active: app.view === item.id }"
           type="button"
+          :title="sidebarCollapsed ? `${item.label} · ${item.hint}` : undefined"
+          :aria-label="sidebarCollapsed ? item.label : undefined"
           :aria-current="app.view === item.id ? 'page' : undefined"
           @click="app.setView(item.id)"
         >
@@ -155,22 +215,10 @@ onMounted(() => {
       </nav>
 
       <footer class="sidebar-footer">
-        <div
-          v-if="session.unsavedCount > 0"
-          class="sidebar-status sidebar-status-danger"
-          role="status"
-        >
-          <span class="status-dot dot-danger" aria-hidden="true"></span>
-          {{ session.unsavedCount }} 段文字未保存
-        </div>
-        <div v-if="transcribingLabel" class="sidebar-status sidebar-status-teal" role="status">
-          <span class="status-dot dot-live" aria-hidden="true"></span>
-          {{ transcribingLabel }}
-        </div>
-
         <button
           class="sidebar-engine"
           type="button"
+          :title="`${app.runtimeReady ? '引擎就绪' : '引擎未就绪'} · ${backendDisplayLabel(app.runtime?.backend)}`"
           @click="app.setView('diagnostics')"
         >
           <span class="engine-row">
@@ -179,12 +227,12 @@ onMounted(() => {
               :class="app.runtimeReady ? 'dot-ok' : 'dot-danger'"
               aria-hidden="true"
             ></span>
-            <span>{{ app.runtimeReady ? "引擎就绪" : "引擎未就绪" }}</span>
+            <span class="sidebar-meta-text">{{ app.runtimeReady ? "引擎就绪" : "引擎未就绪" }}</span>
           </span>
-          <span class="engine-hint">{{ backendDisplayLabel(app.runtime?.backend) }}</span>
+          <span class="engine-hint sidebar-meta-text">{{ backendDisplayLabel(app.runtime?.backend) }}</span>
         </button>
 
-        <div class="sidebar-model">
+        <div class="sidebar-model sidebar-meta-text">
           <span class="sidebar-label">当前模型</span>
           <span class="sidebar-model-name">{{ app.activeModelLabel }}</span>
         </div>
@@ -192,6 +240,45 @@ onMounted(() => {
     </aside>
 
     <main class="workspace">
+      <div
+        v-if="session.unsavedCount > 0 || (transcribingLabel && app.view !== 'live')"
+        class="workspace-alert-strip"
+      >
+        <div
+          v-if="session.unsavedCount > 0"
+          class="banner banner-danger"
+          role="alert"
+        >
+          <span>
+            <strong>有 {{ session.unsavedCount }} 段转写文字尚未保存</strong>，请前往「实时转写」重试保存或另存为文件。
+          </span>
+          <button
+            v-if="app.view !== 'live'"
+            class="btn btn-danger btn-small"
+            type="button"
+            @click="app.setView('live')"
+          >
+            立即处理
+          </button>
+        </div>
+        <div
+          v-if="transcribingLabel && app.view !== 'live'"
+          class="banner banner-info"
+          role="status"
+        >
+          <span class="engine-row">
+            <span class="status-dot dot-live" aria-hidden="true"></span>
+            <span>{{ transcribingLabel }}（后台持续录制中）</span>
+          </span>
+          <button
+            class="btn btn-tinted btn-small"
+            type="button"
+            @click="app.setView('live')"
+          >
+            返回实时转写
+          </button>
+        </div>
+      </div>
       <component :is="currentView" />
     </main>
   </div>

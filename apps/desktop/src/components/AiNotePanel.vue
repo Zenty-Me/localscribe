@@ -278,12 +278,24 @@ async function confirmDeleteNote(): Promise<void> {
         </button>
         <button
           v-else
-          class="btn btn-primary btn-small"
+          class="btn btn-tinted btn-small"
           type="button"
           :disabled="props.segmentCount === 0 || ai.generating"
           @click="startGenerate"
         >
-          {{ notes.length > 0 ? "✨ 重新整理新版本" : "✨ AI 整理为 Markdown 笔记" }}
+          <svg
+            class="icon-svg"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2L12 3z" />
+          </svg>
+          {{ notes.length > 0 ? "重新整理新版本" : "生成 Markdown 笔记" }}
         </button>
       </div>
     </header>
@@ -347,7 +359,7 @@ async function confirmDeleteNote(): Promise<void> {
           :disabled="props.segmentCount === 0"
           @click="startGenerate"
         >
-          ✨ 立即生成 AI 结构化笔记
+          立即生成 AI 结构化笔记
         </button>
       </div>
     </div>
@@ -379,19 +391,21 @@ async function confirmDeleteNote(): Promise<void> {
         </div>
 
         <div class="ai-note-actions">
-          <div class="mode-switch" role="group" aria-label="笔记视图模式">
+          <div class="segmented" role="group" aria-label="笔记视图模式">
             <button
               type="button"
-              class="mode-btn"
+              class="segmented-item"
               :class="{ active: noteViewMode === 'smart' }"
+              :aria-pressed="noteViewMode === 'smart'"
               @click="noteViewMode = 'smart'"
             >
               智能视图
             </button>
             <button
               type="button"
-              class="mode-btn"
+              class="segmented-item"
               :class="{ active: noteViewMode === 'source' }"
+              :aria-pressed="noteViewMode === 'source'"
               @click="noteViewMode = 'source'"
             >
               Markdown 源码
@@ -540,6 +554,11 @@ async function confirmDeleteNote(): Promise<void> {
           @change="onMarkdownChange"
           v-html="rendered.html"
         ></article>
+
+        <footer class="ai-disclaimer">
+          <span>内容由 AI 基于转写文本整理生成，可能存在遗漏或偏差；点击正文中的时间戳可快速定位原文核对。</span>
+          <span class="num">{{ currentNote.model }}</span>
+        </footer>
       </template>
 
       <!-- Editable Markdown Source Mode -->

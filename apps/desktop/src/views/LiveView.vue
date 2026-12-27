@@ -273,7 +273,7 @@ async function refreshDevices(): Promise<void> {
 }
 
 const SPEED_OPTIONS = [
-  { label: "1.0× 原速", value: 100 },
+  { label: "1.0×", value: 100 },
   { label: "1.25×", value: 125 },
   { label: "1.5×", value: 150 },
   { label: "1.75×", value: 175 },
@@ -525,19 +525,22 @@ function dismissConflict(): void {
           >
             前往运行诊断
           </button>
-          <div style="margin-top: 8px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
-            <span class="field-hint" style="margin: 0; font-weight: 600;">倍速补偿：</span>
-            <button
-              v-for="opt in SPEED_OPTIONS"
-              :key="opt.value"
-              type="button"
-              class="btn btn-small"
-              :class="app.preferences.playbackSpeedX100 === opt.value ? 'btn-primary' : 'btn-ghost'"
-              :disabled="session.isLive || session.state === 'loading'"
-              @click="app.updatePreferences({ playbackSpeedX100: opt.value })"
-            >
-              {{ opt.label }}
-            </button>
+          <div class="speed-control-row">
+            <span class="field-label">倍速播放补偿</span>
+            <div class="segmented speed-segmented" role="group" aria-label="倍速播放补偿">
+              <button
+                v-for="opt in SPEED_OPTIONS"
+                :key="opt.value"
+                type="button"
+                class="segmented-item num"
+                :class="{ active: app.preferences.playbackSpeedX100 === opt.value }"
+                :aria-pressed="app.preferences.playbackSpeedX100 === opt.value"
+                :disabled="session.isLive || session.state === 'loading'"
+                @click="app.updatePreferences({ playbackSpeedX100: opt.value })"
+              >
+                {{ opt.label }}
+              </button>
+            </div>
           </div>
         </div>
 
@@ -770,7 +773,7 @@ function dismissConflict(): void {
             <template v-if="!currentModel">
               <h3 class="empty-title">尚未激活语音识别模型</h3>
               <p class="empty-text">
-                请先在模型管理中下载或导入 Paraformer 模型，然后回到这里开始转写。
+                请先在模型管理中下载或导入语音识别模型（如 Qwen3-ASR 0.6B、SenseVoice 或 Paraformer），然后回到这里开始转写。
               </p>
               <button
                 class="btn btn-primary"

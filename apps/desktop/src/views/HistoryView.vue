@@ -577,27 +577,30 @@ async function confirmDelete(): Promise<void> {
             </button>
           </div>
 
-          <div class="filter-pills" role="group" aria-label="会话筛选">
+          <div class="segmented filter-pills" role="group" aria-label="会话筛选">
             <button
               type="button"
-              class="filter-pill"
+              class="segmented-item"
               :class="{ active: filterMode === 'all' }"
+              :aria-pressed="filterMode === 'all'"
               @click="filterMode = 'all'"
             >
               全部 <span class="num">{{ history.sessions.length }}</span>
             </button>
             <button
               type="button"
-              class="filter-pill"
+              class="segmented-item"
               :class="{ active: filterMode === 'non_empty' }"
+              :aria-pressed="filterMode === 'non_empty'"
               @click="filterMode = 'non_empty'"
             >
               有字幕 <span class="num">{{ nonEmptyCount }}</span>
             </button>
             <button
               type="button"
-              class="filter-pill"
+              class="segmented-item"
               :class="{ active: filterMode === 'empty' }"
+              :aria-pressed="filterMode === 'empty'"
               @click="filterMode = 'empty'"
             >
               空会话 <span class="num">{{ emptySessions.length }}</span>
@@ -839,17 +842,9 @@ async function confirmDelete(): Promise<void> {
             </div>
 
             <div class="detail-actions">
-              <div class="export-group" role="group" aria-label="AI 整理、复制与导出会话">
+              <div class="export-group" role="group" aria-label="复制与导出会话">
                 <button
-                  class="btn btn-primary btn-small"
-                  type="button"
-                  :disabled="history.segments.length === 0"
-                  @click="detailMode = detailMode === 'ai' ? 'split' : 'ai'"
-                >
-                  {{ sessionNotes.length > 0 ? "✨ 查看 AI 笔记" : "✨ AI 整理笔记" }}
-                </button>
-                <button
-                  class="btn btn-ghost btn-small"
+                  class="btn btn-tinted btn-small"
                   type="button"
                   :disabled="history.segments.length === 0"
                   @click="copyFullTranscript"
@@ -878,42 +873,57 @@ async function confirmDelete(): Promise<void> {
             </div>
           </section>
 
-          <div class="detail-mode-tabs" role="tablist" aria-label="详情内容视图">
-            <button
-              type="button"
-              role="tab"
-              class="detail-tab"
-              :class="{ active: detailMode === 'transcript' }"
-              :aria-selected="detailMode === 'transcript'"
-              @click="detailMode = 'transcript'"
-            >
-              <span>原始字幕</span>
-              <span class="badge badge-neutral num">{{ history.snapshotSession.segment_count }}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              class="detail-tab"
-              :class="{ active: detailMode === 'ai' }"
-              :aria-selected="detailMode === 'ai'"
-              @click="detailMode = 'ai'"
-            >
-              <span v-if="isGeneratingSelected" class="status-dot dot-live" aria-hidden="true"></span>
-              <span>✨ AI 结构化笔记</span>
-              <span v-if="sessionNotes.length > 0" class="badge badge-teal num">
-                {{ sessionNotes.length }}
-              </span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              class="detail-tab"
-              :class="{ active: detailMode === 'split' }"
-              :aria-selected="detailMode === 'split'"
-              @click="detailMode = 'split'"
-            >
-              <span>分栏对照</span>
-            </button>
+          <div class="detail-mode-bar">
+            <div class="segmented" role="tablist" aria-label="详情内容视图">
+              <button
+                type="button"
+                role="tab"
+                class="segmented-item"
+                :class="{ active: detailMode === 'transcript' }"
+                :aria-selected="detailMode === 'transcript'"
+                @click="detailMode = 'transcript'"
+              >
+                <span>原始字幕</span>
+                <span class="badge badge-neutral num">{{ history.snapshotSession.segment_count }}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                class="segmented-item"
+                :class="{ active: detailMode === 'ai' }"
+                :aria-selected="detailMode === 'ai'"
+                @click="detailMode = 'ai'"
+              >
+                <span v-if="isGeneratingSelected" class="status-dot dot-live" aria-hidden="true"></span>
+                <svg
+                  v-else
+                  class="icon-svg"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2L12 3z" />
+                </svg>
+                <span>AI 结构化笔记</span>
+                <span v-if="sessionNotes.length > 0" class="badge badge-teal num">
+                  {{ sessionNotes.length }}
+                </span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                class="segmented-item"
+                :class="{ active: detailMode === 'split' }"
+                :aria-selected="detailMode === 'split'"
+                @click="detailMode = 'split'"
+              >
+                <span>分栏对照</span>
+              </button>
+            </div>
           </div>
 
           <div v-if="history.actionError" class="banner banner-danger" role="alert">
