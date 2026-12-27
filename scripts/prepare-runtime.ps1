@@ -37,33 +37,65 @@ $ExpectedDlls = @{
 }
 
 $SileroUrls = @(
-    "https://raw.githubusercontent.com/snakers4/silero-vad/v6.3/src/silero_vad/data/silero_vad.onnx",
-    "https://ghfast.top/https://raw.githubusercontent.com/snakers4/silero-vad/v6.3/src/silero_vad/data/silero_vad.onnx"
+    "https://cdn.jsdelivr.net/gh/snakers4/silero-vad@v6.3/src/silero_vad/data/silero_vad.onnx",
+    "https://raw.githubusercontent.com/snakers4/silero-vad/v6.3/src/silero_vad/data/silero_vad.onnx"
 )
 $SileroSha256 = "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"
+
+function Get-Sha256Hex {
+    param([string]$Path)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [System.IO.File]::OpenRead($Path)
+        try {
+            $hash = $sha.ComputeHash($stream)
+            return ([System.BitConverter]::ToString($hash) -replace "-", "").ToLowerInvariant()
+        } finally {
+            $stream.Dispose()
+        }
+    } finally {
+        $sha.Dispose()
+    }
+}
 
 function Test-FileSha256 {
     param([string]$Path, [string]$Expected)
     if (-not (Test-Path $Path)) { return $false }
-    $actual = (Get-FileHash -Path $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    $actual = Get-Sha256Hex -Path $Path
     return ($actual -eq $Expected.ToLowerInvariant())
+}
+
+function Get-EffectiveProxy {
+    if ($env:HTTPS_PROXY) { return $env:HTTPS_PROXY }
+    if ($env:HTTP_PROXY) { return $env:HTTP_PROXY }
+    $reg = Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings" -ErrorAction SilentlyContinue
+    if ($reg -and $reg.ProxyEnable -eq 1 -and $reg.ProxyServer) {
+        $p = [string]$reg.ProxyServer
+        if ($p -notmatch "^https?://") { $p = "http://$p" }
+        return $p
+    }
+    return $null
 }
 
 function Invoke-DownloadWithRetry {
     param([string[]]$Urls, [string]$Destination, [string]$ExpectedSha256)
+    $proxy = Get-EffectiveProxy
     foreach ($url in $Urls) {
         $tmp = "$Destination.part"
         try {
             Write-Host "Downloading $url ..."
             $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
             if ($curl) {
-                & curl.exe -fL --retry 3 --retry-delay 2 -o $tmp $url
+                $curlArgs = @("-fL", "--retry", "3", "--retry-delay", "2", "--retry-all-errors", "-o", $tmp)
+                if ($proxy) { $curlArgs += @("-x", $proxy) }
+                $curlArgs += $url
+                & curl.exe @curlArgs
                 if ($LASTEXITCODE -ne 0) { throw "curl exit $LASTEXITCODE" }
             } else {
                 Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing
             }
             if (-not (Test-FileSha256 -Path $tmp -Expected $ExpectedSha256)) {
-                $actual = (Get-FileHash -Path $tmp -Algorithm SHA256).Hash.ToLowerInvariant()
+                $actual = Get-Sha256Hex -Path $tmp
                 throw "SHA256 mismatch: expected $ExpectedSha256 got $actual"
             }
             Move-Item -Force $tmp $Destination
@@ -89,7 +121,7 @@ if (-not (Test-Path $HeaderOut)) { $allDllsReady = $false }
 if (-not $allDllsReady) {
     $archivePath = Join-Path $CacheDir $SherpaArchiveName
     if (-not (Test-FileSha256 -Path $archivePath -Expected $SherpaArchiveSha256)) {
-        Invoke-DownloadWithRetry -Urls @($SherpaUrl, "https://ghfast.top/$SherpaUrl") -Destination $archivePath -ExpectedSha256 $SherpaArchiveSha256
+        Invoke-DownloadWithRetry -Urls @($SherpaUrl) -Destination $archivePath -ExpectedSha256 $SherpaArchiveSha256
     }
 
     $extractDir = Join-Path $CacheDir "extracted"

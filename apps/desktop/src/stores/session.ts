@@ -1,0 +1,1035 @@
+import { computed, ref } from "vue";
+import { defineStore } from "pinia";
+import { ipc } from "@/services/ipc";
+import { makeAppError, toAppError } from "@/services/errors";
+import { useAppStore } from "@/stores/app";
+import { createSegmentEditor, newOpId } from "@/stores/segmentEditor";
+import type {
+  ActiveSessionInfo,
+  AppError,
+  AudioLevel,
+  BootstrapPayload,
+  DeviceChoice,
+  EditSegmentOutcome,
+  ExportFormat,
+  ExportReceipt,
+  OpReceipt,
+  PartialCaption,
+  PathGrant,
+  Precision,
+  ResumeSessionReq,
+  SegmentRow,
+  SessionMetrics,
+  SessionRow,
+  SessionState,
+  SnapshotPage,
+  StartSessionReq,
+  StatusPayload,
+  StoppedSummary,
+  TimelineEntry,
+  WireEvent,
+} from "@/types/protocol";
+
+type DurableEvent = Extract<WireEvent, { seq: string }>;
+type NonDurableEvent = Exclude<WireEvent, DurableEvent>;
+
+export interface StartSessionOptions {
+  device: DeviceChoice;
+  modelId: string;
+  precision: Precision;
+  asrThreads?: number;
+  title?: string | null;
+}
+
+export interface PendingOverwrite {
+  kind: "session" | "unsaved";
+  format: ExportFormat;
+  grant: PathGrant;
+  sessionId: string | null;
+  expectedLastSeq: string | null;
+  title: string;
+}
+
+export type ExportOutcome =
+  | { status: "exported"; receipt: ExportReceipt }
+  | { status: "needs_overwrite"; grant: PathGrant }
+  | { status: "cancelled" };
+
+const SNAPSHOT_LIMIT = 200;
+const CHANGES_LIMIT = 200;
+const MAX_GAP_PAGES = 20;
+const EXPORT_EXTENSIONS: Record<ExportFormat, string> = {
+  markdown: "md",
+  txt: "txt",
+  json: "json",
+  srt: "srt",
+};
+
+function hasSeq(ev: WireEvent): ev is DurableEvent {
+  return "seq" in ev;
+}
+
+function compareSegments(a: SegmentRow, b: SegmentRow): number {
+  if (a.start_ms !== b.start_ms) return a.start_ms - b.start_ms;
+  const ca = BigInt(a.created_seq);
+  const cb = BigInt(b.created_seq);
+  if (ca !== cb) return ca < cb ? -1 : 1;
+  return a.segment_id.localeCompare(b.segment_id);
+}
+
+function compareDurable(a: DurableEvent, b: DurableEvent): number {
+  const sa = BigInt(a.seq);
+  const sb = BigInt(b.seq);
+  if (sa === sb) return 0;
+  return sa < sb ? -1 : 1;
+}
+
+function safeFileTitle(title: string | null | undefined): string {
+  const cleaned = (title ?? "").replace(/[\\/:*?"<>|]/g, " ").trim();
+  return cleaned.length > 0 ? cleaned : "转写文本";
+}
+
+export const useSessionStore = defineStore("session", () => {
+  const sessionId = ref<string | null>(null);
+  const active = ref<ActiveSessionInfo | null>(null);
+  const state = ref<SessionState>("idle");
+  const session = ref<SessionRow | null>(null);
+  const segments = ref<SegmentRow[]>([]);
+  const segmentSeq = ref<Record<string, bigint>>({});
+  const timeline = ref<TimelineEntry[]>([]);
+  const partial = ref<PartialCaption | null>(null);
+  const level = ref<AudioLevel | null>(null);
+  const metrics = ref<SessionMetrics | null>(null);
+  const lastSeq = ref<bigint>(0n);
+  const nextCursor = ref<string | null>(null);
+  const historyHighWater = ref<bigint | null>(null);
+  const savedCount = ref(0);
+  const gapCount = ref(0);
+  const unsavedCount = ref(0);
+  const saveError = ref<AppError | null>(null);
+  const lastError = ref<AppError | null>(null);
+  const stoppedSummary = ref<StoppedSummary | null>(null);
+  const subscriptionId = ref<string | null>(null);
+  const currentGeneration = ref<number | null>(null);
+  const loadingOlder = ref(false);
+  const syncing = ref(false);
+  const retryingSave = ref(false);
+  const discarding = ref(false);
+  const exporting = ref(false);
+  const pendingOverwrite = ref<PendingOverwrite | null>(null);
+
+  let attachToken = 0;
+  let buffering = false;
+  let buffer: WireEvent[] = [];
+  let pendingDurable: DurableEvent[] = [];
+  let syncRunning = false;
+  let resyncInFlight: Promise<void> | null = null;
+  let dataEpoch = 0;
+  let stateVersion = 0;
+  let committedSegments = new Set<string>();
+  let clearedPartials = new Map<string, number>();
+  let pendingAck: PartialCaption | null = null;
+  let ackScheduled = false;
+
+  const editor = createSegmentEditor((segment, seq) => applyEditedSegment(segment, seq));
+
+  const lastAppliedSeq = computed(() => lastSeq.value.toString());
+  const isLive = computed(() => state.value === "live");
+  const isPaused = computed(() => state.value === "paused");
+
+  function resetSessionData(): void {
+    active.value = null;
+    state.value = "idle";
+    session.value = null;
+    segments.value = [];
+    segmentSeq.value = {};
+    timeline.value = [];
+    partial.value = null;
+    level.value = null;
+    metrics.value = null;
+    lastSeq.value = 0n;
+    nextCursor.value = null;
+    historyHighWater.value = null;
+    savedCount.value = 0;
+    gapCount.value = 0;
+    unsavedCount.value = 0;
+    saveError.value = null;
+    lastError.value = null;
+    stoppedSummary.value = null;
+    currentGeneration.value = null;
+    pendingOverwrite.value = null;
+    stateVersion = 0;
+    committedSegments = new Set();
+    clearedPartials = new Map();
+    pendingAck = null;
+    ackScheduled = false;
+    buffer = [];
+    pendingDurable = [];
+    editor.dismissConflict();
+  }
+
+  function applySnapshotReplace(page: SnapshotPage): void {
+    dataEpoch += 1;
+    const snapshotSeq = BigInt(page.last_seq);
+    segments.value = [...page.segments].sort(compareSegments);
+    const seqMap: Record<string, bigint> = {};
+    for (const seg of segments.value) seqMap[seg.segment_id] = snapshotSeq;
+    segmentSeq.value = seqMap;
+    timeline.value = [...page.timeline];
+    nextCursor.value = page.next_cursor;
+    lastSeq.value = snapshotSeq;
+    historyHighWater.value = snapshotSeq;
+    session.value = page.session;
+    savedCount.value = page.session.segment_count;
+    gapCount.value = page.session.gap_count;
+    committedSegments = new Set(segments.value.map((s) => s.segment_id));
+    partial.value = null;
+  }
+
+  function mergeOlderSnapshot(page: SnapshotPage): void {
+    const pageSeq = BigInt(page.last_seq);
+    const merged = [...segments.value];
+    const indexById = new Map(merged.map((s, index) => [s.segment_id, index]));
+    const nextMap = { ...segmentSeq.value };
+    for (const incoming of page.segments) {
+      const applied = nextMap[incoming.segment_id];
+      if (applied !== undefined && applied > pageSeq) continue;
+      const index = indexById.get(incoming.segment_id);
+      if (index === undefined) {
+        indexById.set(incoming.segment_id, merged.length);
+        merged.push({ ...incoming });
+      } else {
+        merged[index] = { ...incoming };
+      }
+      nextMap[incoming.segment_id] = pageSeq;
+    }
+    segments.value = merged.sort(compareSegments);
+    segmentSeq.value = nextMap;
+    nextCursor.value = page.next_cursor;
+  }
+
+  function applySegment(segment: SegmentRow, seq: bigint): void {
+    const index = segments.value.findIndex((s) => s.segment_id === segment.segment_id);
+    const copy = [...segments.value];
+    if (index >= 0) copy[index] = { ...segment };
+    else copy.push({ ...segment });
+    copy.sort(compareSegments);
+    segments.value = copy;
+    const previous = segmentSeq.value[segment.segment_id];
+    segmentSeq.value = {
+      ...segmentSeq.value,
+      [segment.segment_id]: previous !== undefined && previous > seq ? previous : seq,
+    };
+  }
+
+  function applyEditedSegment(segment: SegmentRow, lastSeqStr: string): void {
+    applySegment(segment, BigInt(lastSeqStr));
+  }
+
+  function acceptPartial(incoming: PartialCaption): void {
+    if (incoming.session_id !== sessionId.value) return;
+    if (currentGeneration.value !== null && incoming.generation < currentGeneration.value) return;
+    if (active.value && incoming.generation < active.value.generation) return;
+    if (committedSegments.has(incoming.segment_id)) return;
+    const cleared = clearedPartials.get(incoming.segment_id);
+    if (cleared !== undefined && incoming.generation <= cleared) return;
+    const current = partial.value;
+    if (current) {
+      if (incoming.generation < current.generation) return;
+      if (incoming.generation === current.generation && incoming.update <= current.update) return;
+    }
+    if (currentGeneration.value === null || incoming.generation > currentGeneration.value) {
+      currentGeneration.value = incoming.generation;
+    }
+    const caption: PartialCaption = {
+      session_id: incoming.session_id,
+      epoch: incoming.epoch,
+      generation: incoming.generation,
+      segment_id: incoming.segment_id,
+      update: incoming.update,
+      start_ms: incoming.start_ms,
+      text: incoming.text,
+    };
+    partial.value = caption;
+    scheduleRenderAck(caption);
+  }
+
+  function scheduleRenderAck(caption: PartialCaption): void {
+    pendingAck = caption;
+    if (ackScheduled) return;
+    ackScheduled = true;
+    const flush = () => {
+      ackScheduled = false;
+      const latest = pendingAck;
+      pendingAck = null;
+      if (!latest || latest.session_id !== sessionId.value) return;
+      void ipc()
+        .ackRender({
+          session_id: latest.session_id,
+          generation: latest.generation,
+          segment_id: latest.segment_id,
+          update: latest.update,
+        })
+        .catch(() => {
+          // Rendering back-pressure ack is best-effort; a dropped frame is superseded by the next partial.
+        });
+    };
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(flush);
+    else setTimeout(flush, 16);
+  }
+
+  function applyDurable(ev: DurableEvent): void {
+    const seq = BigInt(ev.seq);
+    switch (ev.type) {
+      case "committed": {
+        const existed = segments.value.some((s) => s.segment_id === ev.segment.segment_id);
+        applySegment(ev.segment, seq);
+        committedSegments.add(ev.segment.segment_id);
+        clearedPartials.delete(ev.segment.segment_id);
+        if (partial.value && partial.value.segment_id === ev.segment.segment_id) {
+          partial.value = null;
+        }
+        if (!existed) savedCount.value += 1;
+        break;
+      }
+      case "revision": {
+        const change = ev.change;
+        const index = segments.value.findIndex((s) => s.segment_id === change.segment_id);
+        if (index < 0) break;
+        const current = segments.value[index];
+        const updated: SegmentRow = {
+          ...current,
+          text: change.text,
+          selected_rev: change.selected_rev,
+          selection_seq: change.selection_seq,
+          revision_count: Math.max(current.revision_count, change.rev),
+        };
+        const copy = [...segments.value];
+        copy[index] = updated;
+        segments.value = copy;
+        segmentSeq.value = { ...segmentSeq.value, [change.segment_id]: seq };
+        break;
+      }
+      case "session_changed": {
+        session.value = ev.session;
+        savedCount.value = ev.session.segment_count;
+        gapCount.value = ev.session.gap_count;
+        break;
+      }
+      case "timeline": {
+        const entry = ev.entry;
+        if (!timeline.value.some((t) => t.seq === entry.seq)) {
+          timeline.value = [...timeline.value, entry];
+        }
+        break;
+      }
+      case "gap": {
+        gapCount.value += 1;
+        if (!timeline.value.some((t) => t.seq === ev.seq)) {
+          const entry: TimelineEntry = {
+            session_id: ev.session_id,
+            seq: ev.seq,
+            kind: "gap",
+            epoch: ev.epoch,
+            segment_id: null,
+            rev: null,
+            start_ms: ev.gap.start_ms,
+            end_ms: ev.gap.end_ms,
+            reason: ev.gap.reason,
+          };
+          timeline.value = [...timeline.value, entry];
+        }
+        break;
+      }
+    }
+  }
+
+  function applyStateEvent(ev: Extract<WireEvent, { type: "state" }>): void {
+    if (ev.version < stateVersion) return;
+    stateVersion = ev.version;
+    const isCurrentSession =
+      ev.session_id === null || sessionId.value === null || ev.session_id === sessionId.value;
+    if (!isCurrentSession) return;
+    state.value = ev.state;
+    if (ev.generation !== null) {
+      if (currentGeneration.value === null || ev.generation >= currentGeneration.value) {
+        currentGeneration.value = ev.generation;
+      }
+      if (active.value && ev.session_id === sessionId.value) {
+        active.value = { ...active.value, generation: ev.generation, state: ev.state };
+      }
+    } else if (active.value && ev.session_id === sessionId.value) {
+      active.value = { ...active.value, state: ev.state };
+    }
+    if (ev.device_name && active.value && ev.session_id === sessionId.value) {
+      active.value = { ...active.value, device_name: ev.device_name };
+    }
+    if (ev.state === "idle") {
+      active.value = null;
+      partial.value = null;
+      level.value = null;
+    }
+  }
+
+  function handleStopped(summary: StoppedSummary): void {
+    if (sessionId.value !== null && summary.session_id !== sessionId.value) return;
+    stoppedSummary.value = summary;
+    savedCount.value = summary.saved_count;
+    gapCount.value = summary.gap_count;
+    unsavedCount.value = summary.unsaved_count;
+    const finalSeq = BigInt(summary.last_seq);
+    if (finalSeq > lastSeq.value) lastSeq.value = finalSeq;
+    active.value = null;
+    state.value = "idle";
+    partial.value = null;
+    level.value = null;
+    if (session.value) {
+      session.value = {
+        ...session.value,
+        last_seq: summary.last_seq,
+        segment_count: summary.saved_count,
+        gap_count: summary.gap_count,
+      };
+    }
+    void unsubscribeQuietly();
+  }
+
+  function handleNonDurable(ev: NonDurableEvent): void {
+    switch (ev.type) {
+      case "partial": {
+        acceptPartial({
+          session_id: ev.session_id,
+          epoch: ev.epoch,
+          generation: ev.generation,
+          segment_id: ev.segment_id,
+          update: ev.update,
+          start_ms: ev.start_ms,
+          text: ev.text,
+        });
+        break;
+      }
+      case "partial_cleared": {
+        if (ev.session_id !== sessionId.value) break;
+        const previous = clearedPartials.get(ev.segment_id);
+        if (previous === undefined || ev.generation > previous) {
+          clearedPartials.set(ev.segment_id, ev.generation);
+        }
+        if (
+          partial.value &&
+          partial.value.segment_id === ev.segment_id &&
+          partial.value.generation <= ev.generation
+        ) {
+          partial.value = null;
+        }
+        break;
+      }
+      case "state": {
+        applyStateEvent(ev);
+        break;
+      }
+      case "stopped": {
+        handleStopped(ev.summary);
+        break;
+      }
+      case "meter": {
+        if (ev.session_id !== sessionId.value) break;
+        if (currentGeneration.value !== null && ev.generation < currentGeneration.value) break;
+        level.value = ev.level;
+        break;
+      }
+      case "metrics": {
+        if (ev.session_id !== sessionId.value) break;
+        if (currentGeneration.value !== null && ev.generation < currentGeneration.value) break;
+        metrics.value = ev.metrics;
+        savedCount.value = ev.metrics.saved_segments;
+        gapCount.value = ev.metrics.gap_count;
+        unsavedCount.value = ev.metrics.unsaved_segments;
+        if (ev.metrics.unsaved_segments === 0) saveError.value = null;
+        break;
+      }
+      case "session_deleted": {
+        if (ev.session_id === sessionId.value) {
+          void detach();
+        }
+        break;
+      }
+      case "error": {
+        if (ev.session_id !== null && sessionId.value !== null && ev.session_id !== sessionId.value) break;
+        if (
+          ev.generation !== null &&
+          currentGeneration.value !== null &&
+          ev.generation < currentGeneration.value
+        ) {
+          break;
+        }
+        lastError.value = ev.error;
+        if (ev.error.stage === "storage") {
+          saveError.value = ev.error;
+          void refreshStatus();
+        }
+        break;
+      }
+      case "resync_required": {
+        if (ev.session_id !== null && sessionId.value !== null && ev.session_id !== sessionId.value) break;
+        void resync();
+        break;
+      }
+    }
+  }
+
+  function ingest(ev: WireEvent): void {
+    if (buffering) {
+      buffer.push(ev);
+      return;
+    }
+    if (hasSeq(ev)) {
+      pendingDurable.push(ev);
+      void drainDurable();
+    } else {
+      handleNonDurable(ev);
+    }
+  }
+
+  async function fillChangesUntilContiguous(targetSeq: bigint): Promise<boolean> {
+    const id = sessionId.value;
+    if (!id) return false;
+    const epoch = dataEpoch;
+    for (let page = 0; page < MAX_GAP_PAGES; page += 1) {
+      const changes = await ipc().getChanges({
+        session_id: id,
+        after_seq: lastSeq.value.toString(),
+        limit: CHANGES_LIMIT,
+      });
+      if (epoch !== dataEpoch || id !== sessionId.value) return true;
+      let progressed = false;
+      for (const change of changes) {
+        if (!hasSeq(change)) continue;
+        const seq = BigInt(change.seq);
+        if (seq <= lastSeq.value) continue;
+        if (seq === lastSeq.value + 1n) {
+          applyDurable(change);
+          lastSeq.value = seq;
+          progressed = true;
+          if (seq >= targetSeq) return true;
+        } else {
+          break;
+        }
+      }
+      if (!progressed) return false;
+    }
+    return lastSeq.value >= targetSeq;
+  }
+
+  async function drainDurable(): Promise<void> {
+    if (syncRunning) return;
+    syncRunning = true;
+    syncing.value = true;
+    let needResync = false;
+    try {
+      while (pendingDurable.length > 0) {
+        pendingDurable.sort(compareDurable);
+        const ev = pendingDurable[0];
+        const seq = BigInt(ev.seq);
+        if (seq <= lastSeq.value) {
+          pendingDurable.shift();
+          continue;
+        }
+        if (seq === lastSeq.value + 1n) {
+          pendingDurable.shift();
+          applyDurable(ev);
+          lastSeq.value = seq;
+          continue;
+        }
+        const filled = await fillChangesUntilContiguous(seq);
+        if (!filled) {
+          needResync = true;
+          break;
+        }
+      }
+    } finally {
+      syncRunning = false;
+      syncing.value = false;
+    }
+    if (needResync) {
+      await resync();
+    }
+  }
+
+  async function resync(): Promise<void> {
+    const id = sessionId.value;
+    if (!id) return;
+    if (resyncInFlight) return resyncInFlight;
+    const token = attachToken;
+    const run = (async () => {
+      buffering = true;
+      buffer = [];
+      pendingDurable = [];
+      try {
+        const page = await ipc().getSnapshot({ session_id: id, limit: SNAPSHOT_LIMIT });
+        if (token !== attachToken || sessionId.value !== id) return;
+        applySnapshotReplace(page);
+      } catch (e) {
+        if (token === attachToken) lastError.value = toAppError(e);
+        buffering = false;
+        buffer = [];
+        return;
+      }
+      buffering = false;
+      const buffered = buffer;
+      buffer = [];
+      for (const ev of buffered) ingest(ev);
+    })();
+    resyncInFlight = run;
+    try {
+      await run;
+    } finally {
+      if (resyncInFlight === run) resyncInFlight = null;
+    }
+  }
+
+  async function unsubscribeQuietly(): Promise<void> {
+    const sub = subscriptionId.value;
+    subscriptionId.value = null;
+    if (!sub) return;
+    try {
+      await ipc().unsubscribe({ subscription_id: sub });
+    } catch {
+      // The backend may already have dropped the channel (stop/delete); nothing to recover.
+    }
+  }
+
+  async function detach(): Promise<void> {
+    attachToken += 1;
+    buffering = false;
+    buffer = [];
+    pendingDurable = [];
+    await unsubscribeQuietly();
+    sessionId.value = null;
+    resetSessionData();
+  }
+
+  async function attach(
+    id: string,
+    initial?: { active?: ActiveSessionInfo | null; state?: SessionState },
+  ): Promise<void> {
+    const token = ++attachToken;
+    await unsubscribeQuietly();
+    if (token !== attachToken) return;
+    resetSessionData();
+    sessionId.value = id;
+    if (initial?.active) {
+      active.value = initial.active;
+      currentGeneration.value = initial.active.generation;
+      state.value = initial.state ?? initial.active.state;
+    } else if (initial?.state) {
+      state.value = initial.state;
+    }
+    buffering = true;
+    buffer = [];
+    const app = useAppStore();
+    try {
+      const ack = await ipc().subscribe(
+        { client_id: app.clientId, session_id: id },
+        (ev) => {
+          if (token !== attachToken) return;
+          ingest(ev);
+        },
+      );
+      if (token !== attachToken) return;
+      subscriptionId.value = ack.subscription_id;
+      state.value = ack.state;
+      if (ack.active) {
+        active.value = ack.active;
+        currentGeneration.value = ack.active.generation;
+      } else if (ack.state === "idle") {
+        active.value = null;
+      }
+      const page = await ipc().getSnapshot({ session_id: id, limit: SNAPSHOT_LIMIT });
+      if (token !== attachToken) return;
+      applySnapshotReplace(page);
+      if (ack.current_partial) acceptPartial(ack.current_partial);
+      buffering = false;
+      const buffered = buffer;
+      buffer = [];
+      for (const ev of buffered) ingest(ev);
+    } catch (e) {
+      if (token === attachToken) {
+        buffering = false;
+        buffer = [];
+        lastError.value = toAppError(e);
+        await unsubscribeQuietly();
+      }
+      throw e;
+    }
+  }
+
+  async function hydrate(bootstrap: BootstrapPayload): Promise<void> {
+    if (bootstrap.active) {
+      await attach(bootstrap.active.session_id, {
+        active: bootstrap.active,
+        state: bootstrap.state,
+      });
+      return;
+    }
+    if (sessionId.value === null) {
+      state.value = bootstrap.state;
+    }
+  }
+
+  async function loadOlderHistory(): Promise<boolean> {
+    const id = sessionId.value;
+    const cursor = nextCursor.value;
+    if (!id || !cursor || loadingOlder.value) return false;
+    loadingOlder.value = true;
+    try {
+      const asOf = historyHighWater.value ?? lastSeq.value;
+      const page = await ipc().getSnapshot({
+        session_id: id,
+        before_cursor: cursor,
+        limit: SNAPSHOT_LIMIT,
+        as_of_seq: asOf.toString(),
+      });
+      if (id !== sessionId.value) return false;
+      mergeOlderSnapshot(page);
+      return true;
+    } catch (e) {
+      lastError.value = toAppError(e);
+      throw e;
+    } finally {
+      loadingOlder.value = false;
+    }
+  }
+
+  async function refreshStatus(): Promise<StatusPayload | null> {
+    const id = sessionId.value;
+    if (!id) return null;
+    try {
+      const status = await ipc().getStatus();
+      if (sessionId.value !== id) return null;
+      state.value = status.state;
+      active.value = status.active;
+      if (status.active) currentGeneration.value = status.active.generation;
+      if (status.current_partial) acceptPartial(status.current_partial);
+      if (status.state !== "live" && status.current_partial === null) partial.value = null;
+      if (status.metrics) {
+        metrics.value = status.metrics;
+        savedCount.value = status.metrics.saved_segments;
+        gapCount.value = status.metrics.gap_count;
+      }
+      unsavedCount.value = status.unsaved_count;
+      if (status.unsaved_count === 0) saveError.value = null;
+      return status;
+    } catch (e) {
+      lastError.value = toAppError(e);
+      return null;
+    }
+  }
+
+  async function startSession(options: StartSessionOptions): Promise<OpReceipt> {
+    const app = useAppStore();
+    if (!app.clientId) {
+      throw makeAppError("invalid_state", "session", "应用尚未初始化，无法开始转写");
+    }
+    const req: StartSessionReq = {
+      client_id: app.clientId,
+      request_id: newOpId(),
+      device: options.device,
+      model_id: options.modelId,
+      precision: options.precision,
+      asr_threads: options.asrThreads,
+      title: options.title ?? null,
+    };
+    const receipt = await ipc().startSession(req);
+    state.value = receipt.state;
+    currentGeneration.value = receipt.generation;
+    await attach(receipt.session_id);
+    return receipt;
+  }
+
+  function requireOpContext(): { clientId: string; sessionId: string; generation: number } {
+    const app = useAppStore();
+    const id = sessionId.value;
+    const gen = active.value?.generation ?? currentGeneration.value;
+    if (!app.clientId || !id || gen === null) {
+      throw makeAppError("invalid_state", "session", "当前没有可操作的转写会话");
+    }
+    return { clientId: app.clientId, sessionId: id, generation: gen };
+  }
+
+  async function pauseSession(): Promise<OpReceipt> {
+    const ctx = requireOpContext();
+    const receipt = await ipc().pauseSession({
+      client_id: ctx.clientId,
+      request_id: newOpId(),
+      session_id: ctx.sessionId,
+      generation: ctx.generation,
+    });
+    state.value = receipt.state;
+    return receipt;
+  }
+
+  async function resumeSession(device?: DeviceChoice | null): Promise<OpReceipt> {
+    const ctx = requireOpContext();
+    const req: ResumeSessionReq = {
+      client_id: ctx.clientId,
+      request_id: newOpId(),
+      session_id: ctx.sessionId,
+      generation: ctx.generation,
+      device: device ?? null,
+    };
+    const receipt = await ipc().resumeSession(req);
+    state.value = receipt.state;
+    return receipt;
+  }
+
+  async function stopSession(): Promise<OpReceipt> {
+    const ctx = requireOpContext();
+    const receipt = await ipc().stopSession({
+      client_id: ctx.clientId,
+      request_id: newOpId(),
+      session_id: ctx.sessionId,
+      generation: ctx.generation,
+    });
+    state.value = receipt.state;
+    return receipt;
+  }
+
+  async function retrySave(): Promise<void> {
+    retryingSave.value = true;
+    try {
+      await ipc().retrySave();
+      saveError.value = null;
+      await refreshStatus();
+      useAppStore().pushToast("已重试保存未保存内容", "success");
+    } catch (e) {
+      const err = toAppError(e);
+      saveError.value = err;
+      useAppStore().pushToast(`重试保存失败：${err.message}`, "error");
+    } finally {
+      retryingSave.value = false;
+    }
+  }
+
+  async function discardUnsaved(): Promise<void> {
+    discarding.value = true;
+    try {
+      await ipc().discardUnsaved();
+      unsavedCount.value = 0;
+      saveError.value = null;
+      if (metrics.value) {
+        metrics.value = { ...metrics.value, unsaved_segments: 0 };
+      }
+      useAppStore().pushToast("已放弃未保存内容", "info");
+    } catch (e) {
+      const err = toAppError(e);
+      saveError.value = err;
+      useAppStore().pushToast(`放弃未保存内容失败：${err.message}`, "error");
+    } finally {
+      discarding.value = false;
+    }
+  }
+
+  async function exportUnsaved(): Promise<ExportOutcome> {
+    exporting.value = true;
+    try {
+      let grant: PathGrant | null = null;
+      try {
+        grant = await ipc().pickExportTarget({ format: "txt", default_name: "未保存转写.txt" });
+      } catch (e) {
+        if (toAppError(e).code === "cancelled") return { status: "cancelled" };
+        throw e;
+      }
+      if (!grant) return { status: "cancelled" };
+      try {
+        const receipt = await ipc().exportUnsaved({
+          grant_id: grant.grant_id,
+          overwrite_confirmed: false,
+        });
+        useAppStore().pushToast(`未保存文字已导出：${receipt.path}`, "success");
+        return { status: "exported", receipt };
+      } catch (e) {
+        const err = toAppError(e);
+        if (err.code === "export_target_exists") {
+          pendingOverwrite.value = {
+            kind: "unsaved",
+            format: "txt",
+            grant,
+            sessionId: null,
+            expectedLastSeq: null,
+            title: "未保存转写",
+          };
+          return { status: "needs_overwrite", grant };
+        }
+        throw err;
+      }
+    } catch (e) {
+      const err = toAppError(e);
+      lastError.value = err;
+      throw err;
+    } finally {
+      exporting.value = false;
+    }
+  }
+
+  async function exportSession(
+    targetSessionId: string,
+    format: ExportFormat,
+    options?: { title?: string | null; expectedLastSeq?: string | null },
+  ): Promise<ExportOutcome> {
+    exporting.value = true;
+    const title = safeFileTitle(
+      options?.title ?? (sessionId.value === targetSessionId ? session.value?.title : null),
+    );
+    const expectedLastSeq = options?.expectedLastSeq ?? null;
+    try {
+      let grant: PathGrant | null = null;
+      try {
+        grant = await ipc().pickExportTarget({
+          format,
+          default_name: `${title}.${EXPORT_EXTENSIONS[format]}`,
+        });
+      } catch (e) {
+        if (toAppError(e).code === "cancelled") return { status: "cancelled" };
+        throw e;
+      }
+      if (!grant) return { status: "cancelled" };
+      try {
+        const receipt = await ipc().exportSession({
+          session_id: targetSessionId,
+          format,
+          grant_id: grant.grant_id,
+          expected_last_seq: expectedLastSeq,
+          overwrite_confirmed: false,
+        });
+        useAppStore().pushToast(`已导出到 ${receipt.path}`, "success");
+        return { status: "exported", receipt };
+      } catch (e) {
+        const err = toAppError(e);
+        if (err.code === "export_target_exists") {
+          pendingOverwrite.value = {
+            kind: "session",
+            format,
+            grant,
+            sessionId: targetSessionId,
+            expectedLastSeq,
+            title,
+          };
+          return { status: "needs_overwrite", grant };
+        }
+        throw err;
+      }
+    } catch (e) {
+      lastError.value = toAppError(e);
+      throw e;
+    } finally {
+      exporting.value = false;
+    }
+  }
+
+  async function confirmOverwrite(): Promise<ExportReceipt> {
+    const pending = pendingOverwrite.value;
+    if (!pending) {
+      throw makeAppError("invalid_state", "export", "没有待确认的导出目标");
+    }
+    exporting.value = true;
+    pendingOverwrite.value = null;
+    try {
+      let receipt: ExportReceipt;
+      if (pending.kind === "session") {
+        if (!pending.sessionId) {
+          throw makeAppError("invalid_state", "export", "待确认的导出缺少会话标识");
+        }
+        receipt = await ipc().exportSession({
+          session_id: pending.sessionId,
+          format: pending.format,
+          grant_id: pending.grant.grant_id,
+          expected_last_seq: pending.expectedLastSeq,
+          overwrite_confirmed: true,
+        });
+      } else {
+        receipt = await ipc().exportUnsaved({
+          grant_id: pending.grant.grant_id,
+          overwrite_confirmed: true,
+        });
+      }
+      useAppStore().pushToast(`已导出到 ${receipt.path}`, "success");
+      return receipt;
+    } catch (e) {
+      const err = toAppError(e);
+      lastError.value = err;
+      throw err;
+    } finally {
+      exporting.value = false;
+    }
+  }
+
+  function cancelOverwrite(): void {
+    pendingOverwrite.value = null;
+  }
+
+  async function editSegment(segment: SegmentRow, text: string): Promise<EditSegmentOutcome> {
+    if (!sessionId.value) {
+      throw makeAppError("invalid_state", "session", "当前没有打开的会话");
+    }
+    return editor.editSegment(sessionId.value, segment, text);
+  }
+
+  function clearLastError(): void {
+    lastError.value = null;
+  }
+
+  return {
+    sessionId,
+    active,
+    state,
+    session,
+    segments,
+    segmentSeq,
+    timeline,
+    partial,
+    level,
+    metrics,
+    lastSeq,
+    lastAppliedSeq,
+    nextCursor,
+    historyHighWater,
+    savedCount,
+    gapCount,
+    unsavedCount,
+    saveError,
+    lastError,
+    stoppedSummary,
+    subscriptionId,
+    currentGeneration,
+    loadingOlder,
+    syncing,
+    retryingSave,
+    discarding,
+    exporting,
+    pendingOverwrite,
+    isLive,
+    isPaused,
+    editDraft: editor.draft,
+    editSaving: editor.saving,
+    attach,
+    detach,
+    hydrate,
+    loadOlderHistory,
+    refreshStatus,
+    startSession,
+    pauseSession,
+    resumeSession,
+    stopSession,
+    retrySave,
+    discardUnsaved,
+    exportUnsaved,
+    exportSession,
+    confirmOverwrite,
+    cancelOverwrite,
+    editSegment,
+    saveEditFromLatest: editor.saveFromLatest,
+    adoptLatestEdit: editor.adoptLatest,
+    dismissEditConflict: editor.dismissConflict,
+    clearLastError,
+  };
+});

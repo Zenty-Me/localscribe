@@ -1,59 +1,67 @@
 use std::path::PathBuf;
 
 use localscribe_protocol::{
-    AppError, AppResult, AudioFormat, AudioSource, CaptureEndReason, CaptureSink, DeviceChoice,
-    DeviceInfo, ErrorCode, OpenedEndpoint, Stage, StopSignal,
+    AppResult, AudioSource, CaptureEndReason, CaptureSink, DeviceChoice, OpenedEndpoint,
+    StopSignal,
 };
+#[cfg(not(windows))]
+use localscribe_protocol::{AppError, DeviceInfo, ErrorCode, Stage};
 
-/// Lists available Windows render (loopback-capable) audio endpoints.
-pub fn list_render_devices() -> AppResult<Vec<DeviceInfo>> {
-    Err(AppError::new(
-        ErrorCode::Internal,
-        Stage::Capture,
-        "list_render_devices not yet implemented",
-    ))
-}
+mod decode;
+mod mock;
+mod wav;
+#[cfg(windows)]
+mod wasapi;
 
-/// Decodes raw interleaved bytes in the given `AudioFormat` into mono `f32` samples in `[-1.0, 1.0]`.
-pub fn decode_to_mono_f32(_format: &AudioFormat, _bytes: &[u8], _frames: u32, _out: &mut Vec<f32>) -> AppResult<()> {
-    Err(AppError::new(
-        ErrorCode::Internal,
-        Stage::Capture,
-        "decode_to_mono_f32 not yet implemented",
-    ))
-}
+pub use decode::decode_to_mono_f32;
+pub use mock::{MockAudioSource, MockStep};
 
-/// Real Windows WASAPI shared-mode loopback audio source.
+#[cfg(windows)]
+pub use wasapi::{WasapiLoopbackSource, list_render_devices};
+
+#[cfg(not(windows))]
 pub struct WasapiLoopbackSource;
 
+#[cfg(not(windows))]
 impl WasapiLoopbackSource {
     pub fn new() -> Self {
         Self
     }
 }
 
+#[cfg(not(windows))]
 impl Default for WasapiLoopbackSource {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(not(windows))]
 impl AudioSource for WasapiLoopbackSource {
     fn open(&mut self, _choice: &DeviceChoice) -> AppResult<OpenedEndpoint> {
         Err(AppError::new(
-            ErrorCode::Internal,
+            ErrorCode::DeviceUnavailable,
             Stage::Capture,
-            "WasapiLoopbackSource::open not yet implemented",
+            "WASAPI loopback is only available on Windows",
         ))
     }
 
     fn run(&mut self, _sink: &mut dyn CaptureSink, _stop: &StopSignal) -> AppResult<CaptureEndReason> {
         Err(AppError::new(
-            ErrorCode::Internal,
+            ErrorCode::DeviceUnavailable,
             Stage::Capture,
-            "WasapiLoopbackSource::run not yet implemented",
+            "WASAPI loopback is only available on Windows",
         ))
     }
+}
+
+#[cfg(not(windows))]
+pub fn list_render_devices() -> AppResult<Vec<DeviceInfo>> {
+    Err(AppError::new(
+        ErrorCode::DeviceUnavailable,
+        Stage::Capture,
+        "WASAPI loopback is only available on Windows",
+    ))
 }
 
 /// WAV file audio source for deterministic offline replay and benchmarking.
@@ -73,18 +81,10 @@ impl WavAudioSource {
 
 impl AudioSource for WavAudioSource {
     fn open(&mut self, _choice: &DeviceChoice) -> AppResult<OpenedEndpoint> {
-        Err(AppError::new(
-            ErrorCode::Internal,
-            Stage::Capture,
-            "WavAudioSource::open not yet implemented",
-        ))
+        wav::open_endpoint(&self.path)
     }
 
-    fn run(&mut self, _sink: &mut dyn CaptureSink, _stop: &StopSignal) -> AppResult<CaptureEndReason> {
-        Err(AppError::new(
-            ErrorCode::Internal,
-            Stage::Capture,
-            "WavAudioSource::run not yet implemented",
-        ))
+    fn run(&mut self, sink: &mut dyn CaptureSink, stop: &StopSignal) -> AppResult<CaptureEndReason> {
+        wav::run_wav(&self.path, self.realtime_pacing, sink, stop)
     }
 }

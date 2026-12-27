@@ -1,0 +1,337 @@
+import { ref } from "vue";
+import { defineStore } from "pinia";
+import { ipc } from "@/services/ipc";
+import { makeAppError, toAppError } from "@/services/errors";
+import { createSegmentEditor, newOpId } from "@/stores/segmentEditor";
+import { useAppStore } from "@/stores/app";
+import type {
+  AppError,
+  EditConflict,
+  EditSegmentOutcome,
+  RevisionRow,
+  SegmentRow,
+  SessionRow,
+} from "@/types/protocol";
+
+const LIST_LIMIT = 30;
+const SNAPSHOT_LIMIT = 200;
+
+function compareSegments(a: SegmentRow, b: SegmentRow): number {
+  if (a.start_ms !== b.start_ms) return a.start_ms - b.start_ms;
+  const ca = BigInt(a.created_seq);
+  const cb = BigInt(b.created_seq);
+  if (ca !== cb) return ca < cb ? -1 : 1;
+  return a.segment_id.localeCompare(b.segment_id);
+}
+
+function compareRevisions(a: RevisionRow, b: RevisionRow): number {
+  return a.rev - b.rev;
+}
+
+export const useHistoryStore = defineStore("history", () => {
+  const sessions = ref<SessionRow[]>([]);
+  const listCursor = ref<string | null>(null);
+  const listLoaded = ref(false);
+  const loadingList = ref(false);
+  const listError = ref<AppError | null>(null);
+
+  const selectedSessionId = ref<string | null>(null);
+  const snapshotSession = ref<SessionRow | null>(null);
+  const segments = ref<SegmentRow[]>([]);
+  const segmentSeq = ref<Record<string, bigint>>({});
+  const segmentCursor = ref<string | null>(null);
+  const asOfSeq = ref<bigint>(0n);
+  const detailLastSeq = ref<bigint>(0n);
+  const loadingDetail = ref(false);
+  const loadingOlderSegments = ref(false);
+  const detailError = ref<AppError | null>(null);
+  const actionError = ref<AppError | null>(null);
+  const deleting = ref(false);
+  const deletingSessionId = ref<string | null>(null);
+
+  const revisions = ref<RevisionRow[]>([]);
+  const revisionsSegmentId = ref<string | null>(null);
+  const revisionsLoading = ref(false);
+  const revisionsError = ref<AppError | null>(null);
+
+  let detailToken = 0;
+
+  const editor = createSegmentEditor((segment, seq) => applyEditedSegment(segment, seq));
+
+  function clearDetail(): void {
+    snapshotSession.value = null;
+    segments.value = [];
+    segmentSeq.value = {};
+    segmentCursor.value = null;
+    asOfSeq.value = 0n;
+    detailLastSeq.value = 0n;
+    detailError.value = null;
+    revisions.value = [];
+    revisionsSegmentId.value = null;
+    revisionsError.value = null;
+    editor.dismissConflict();
+  }
+
+  function applyEditedSegment(segment: SegmentRow, lastSeqStr: string): void {
+    const seq = BigInt(lastSeqStr);
+    const index = segments.value.findIndex((s) => s.segment_id === segment.segment_id);
+    const copy = [...segments.value];
+    if (index >= 0) copy[index] = { ...segment };
+    else copy.push({ ...segment });
+    segments.value = copy.sort(compareSegments);
+    const previous = segmentSeq.value[segment.segment_id];
+    segmentSeq.value = {
+      ...segmentSeq.value,
+      [segment.segment_id]: previous !== undefined && previous > seq ? previous : seq,
+    };
+    if (seq > detailLastSeq.value) {
+      detailLastSeq.value = seq;
+    }
+  }
+
+  async function loadSessions(reset = false): Promise<void> {
+    if (loadingList.value) return;
+    if (!reset && listLoaded.value && !listCursor.value) return;
+    loadingList.value = true;
+    listError.value = null;
+    try {
+      const page = await ipc().listSessions({
+        cursor: reset ? null : listCursor.value,
+        limit: LIST_LIMIT,
+      });
+      if (reset) {
+        sessions.value = [...page.sessions];
+      } else {
+        const known = new Set(sessions.value.map((s) => s.id));
+        sessions.value = [...sessions.value, ...page.sessions.filter((s) => !known.has(s.id))];
+      }
+      listCursor.value = page.next_cursor;
+      listLoaded.value = true;
+    } catch (e) {
+      listError.value = toAppError(e);
+    } finally {
+      loadingList.value = false;
+    }
+  }
+
+  async function loadMoreSessions(): Promise<void> {
+    await loadSessions(false);
+  }
+
+  async function selectSession(id: string): Promise<void> {
+    const token = ++detailToken;
+    selectedSessionId.value = id;
+    clearDetail();
+    actionError.value = null;
+    loadingDetail.value = true;
+    try {
+      const page = await ipc().getSnapshot({ session_id: id, limit: SNAPSHOT_LIMIT });
+      if (token !== detailToken || selectedSessionId.value !== id) return;
+      const snapshotSeq = BigInt(page.last_seq);
+      asOfSeq.value = snapshotSeq;
+      detailLastSeq.value = snapshotSeq;
+      snapshotSession.value = page.session;
+      const sorted = [...page.segments].sort(compareSegments);
+      segments.value = sorted;
+      const seqMap: Record<string, bigint> = {};
+      for (const seg of sorted) seqMap[seg.segment_id] = snapshotSeq;
+      segmentSeq.value = seqMap;
+      segmentCursor.value = page.next_cursor;
+    } catch (e) {
+      if (token === detailToken) detailError.value = toAppError(e);
+    } finally {
+      if (token === detailToken) loadingDetail.value = false;
+    }
+  }
+
+  async function loadOlderSegments(): Promise<void> {
+    const id = selectedSessionId.value;
+    const cursor = segmentCursor.value;
+    if (!id || !cursor || loadingOlderSegments.value) return;
+    loadingOlderSegments.value = true;
+    detailError.value = null;
+    try {
+      const page = await ipc().getSnapshot({
+        session_id: id,
+        before_cursor: cursor,
+        limit: SNAPSHOT_LIMIT,
+        as_of_seq: asOfSeq.value.toString(),
+      });
+      if (selectedSessionId.value !== id) return;
+      const pageSeq = BigInt(page.last_seq);
+      const merged = [...segments.value];
+      const indexById = new Map(merged.map((s, index) => [s.segment_id, index]));
+      const nextMap = { ...segmentSeq.value };
+      for (const incoming of page.segments) {
+        const applied = nextMap[incoming.segment_id];
+        if (applied !== undefined && applied > pageSeq) continue;
+        const index = indexById.get(incoming.segment_id);
+        if (index === undefined) {
+          indexById.set(incoming.segment_id, merged.length);
+          merged.push({ ...incoming });
+        } else {
+          merged[index] = { ...incoming };
+        }
+        nextMap[incoming.segment_id] = pageSeq;
+      }
+      segments.value = merged.sort(compareSegments);
+      segmentSeq.value = nextMap;
+      segmentCursor.value = page.next_cursor;
+    } catch (e) {
+      detailError.value = toAppError(e);
+    } finally {
+      loadingOlderSegments.value = false;
+    }
+  }
+
+  async function editSegment(segment: SegmentRow, text: string): Promise<EditSegmentOutcome> {
+    const id = selectedSessionId.value;
+    if (!id) throw makeAppError("invalid_state", "session", "当前没有选中的历史会话");
+    actionError.value = null;
+    return editor.editSegment(id, segment, text);
+  }
+
+  async function selectRevision(
+    segmentId: string,
+    targetRev: number,
+  ): Promise<EditSegmentOutcome | null> {
+    const id = selectedSessionId.value;
+    if (!id) throw makeAppError("invalid_state", "session", "当前没有选中的历史会话");
+    let segment = segments.value.find((s) => s.segment_id === segmentId);
+    if (!segment) throw makeAppError("not_found", "session", "未找到要切换修订的段落");
+    actionError.value = null;
+    let conflict: EditConflict | null = null;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const outcome = await ipc().selectRevision({
+          session_id: id,
+          segment_id: segmentId,
+          target_rev: targetRev,
+          expected_selection_seq: segment.selection_seq,
+          op_id: newOpId(),
+        });
+        if (outcome.outcome === "updated") {
+          applyEditedSegment(outcome.segment, outcome.last_seq);
+          return outcome;
+        }
+        conflict = outcome.conflict;
+        segment = {
+          ...segment,
+          selected_rev: outcome.conflict.current_rev,
+          selection_seq: outcome.conflict.selection_seq,
+          text: outcome.conflict.current_text,
+          revision_count: Math.max(segment.revision_count, outcome.conflict.current_rev),
+        };
+        applyEditedSegment(segment, outcome.conflict.selection_seq);
+      } catch (e) {
+        actionError.value = toAppError(e);
+        useAppStore().pushToast(`切换修订失败：${actionError.value.message}`, "error");
+        return null;
+      }
+    }
+    actionError.value = makeAppError(
+      "conflict",
+      "session",
+      "段落已被其他操作更新，切换修订未完成，请重试",
+    );
+    useAppStore().pushToast(actionError.value.message, "error");
+    return conflict ? { outcome: "conflict", conflict } : null;
+  }
+
+  async function openRevisions(segment: SegmentRow): Promise<void> {
+    const id = selectedSessionId.value;
+    if (!id) return;
+    revisionsSegmentId.value = segment.segment_id;
+    revisions.value = [];
+    revisionsError.value = null;
+    revisionsLoading.value = true;
+    try {
+      const list = await ipc().listRevisions({ session_id: id, segment_id: segment.segment_id });
+      if (revisionsSegmentId.value !== segment.segment_id) return;
+      revisions.value = [...list].sort(compareRevisions);
+    } catch (e) {
+      if (revisionsSegmentId.value === segment.segment_id) {
+        revisionsError.value = toAppError(e);
+      }
+    } finally {
+      if (revisionsSegmentId.value === segment.segment_id) revisionsLoading.value = false;
+    }
+  }
+
+  function closeRevisions(): void {
+    revisionsSegmentId.value = null;
+    revisions.value = [];
+    revisionsError.value = null;
+    revisionsLoading.value = false;
+  }
+
+  async function deleteSession(id: string, expectedLastSeq?: string | null): Promise<void> {
+    deleting.value = true;
+    deletingSessionId.value = id;
+    actionError.value = null;
+    try {
+      await ipc().deleteSession({
+        session_id: id,
+        expected_last_seq: expectedLastSeq ?? null,
+      });
+      sessions.value = sessions.value.filter((s) => s.id !== id);
+      if (selectedSessionId.value === id) {
+        detailToken += 1;
+        selectedSessionId.value = null;
+        clearDetail();
+      }
+      useAppStore().pushToast("会话已删除", "info");
+    } catch (e) {
+      actionError.value = toAppError(e);
+      useAppStore().pushToast(`删除会话失败：${actionError.value.message}`, "error");
+      throw e;
+    } finally {
+      deleting.value = false;
+      deletingSessionId.value = null;
+    }
+  }
+
+  function clearActionError(): void {
+    actionError.value = null;
+  }
+
+  return {
+    sessions,
+    listCursor,
+    listLoaded,
+    loadingList,
+    listError,
+    selectedSessionId,
+    snapshotSession,
+    segments,
+    segmentSeq,
+    segmentCursor,
+    asOfSeq,
+    detailLastSeq,
+    loadingDetail,
+    loadingOlderSegments,
+    detailError,
+    actionError,
+    deleting,
+    deletingSessionId,
+    revisions,
+    revisionsSegmentId,
+    revisionsLoading,
+    revisionsError,
+    editDraft: editor.draft,
+    editSaving: editor.saving,
+    loadSessions,
+    loadMoreSessions,
+    selectSession,
+    loadOlderSegments,
+    editSegment,
+    saveEditFromLatest: editor.saveFromLatest,
+    adoptLatestEdit: editor.adoptLatest,
+    dismissEditConflict: editor.dismissConflict,
+    selectRevision,
+    openRevisions,
+    closeRevisions,
+    deleteSession,
+    clearActionError,
+  };
+});

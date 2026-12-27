@@ -1,0 +1,278 @@
+<script setup lang="ts">
+import { computed, onMounted, ref } from "vue";
+import { useAppStore } from "@/stores/app";
+
+const app = useAppStore();
+const checking = ref(false);
+
+const runtime = computed(() => app.runtime);
+const ready = computed(() => app.runtimeReady);
+const sherpaMismatch = computed(
+  () =>
+    runtime.value !== null &&
+    runtime.value.sherpa_version !== runtime.value.expected_sherpa_version,
+);
+const ortMismatch = computed(
+  () =>
+    runtime.value !== null &&
+    runtime.value.ort_version !== runtime.value.expected_ort_version,
+);
+const failingFiles = computed(() => {
+  const files = runtime.value?.files ?? [];
+  return files.filter((file) => !file.present || !file.hash_ok);
+});
+
+async function checkRuntime(): Promise<void> {
+  if (checking.value) return;
+  checking.value = true;
+  try {
+    const result = await app.refreshRuntime();
+    if (result === null && app.runtimeError) {
+      app.pushToast(`运行时检查失败：${app.runtimeError.message}`, "error");
+    }
+  } finally {
+    checking.value = false;
+  }
+}
+
+function onThreadsChange(event: Event): void {
+  const target = event.target as HTMLInputElement;
+  const parsed = Number(target.value);
+  if (Number.isFinite(parsed)) app.updatePreferences({ asrThreads: parsed });
+  target.value = String(app.preferences.asrThreads);
+}
+
+onMounted(() => {
+  void checkRuntime();
+});
+</script>
+
+<template>
+  <section class="view diagnostics-view">
+    <header class="view-header">
+      <div>
+        <h1 class="view-title">运行诊断</h1>
+        <p class="view-subtitle">
+          检查本地运行时文件完整性、引擎版本与参数偏好；所有检查仅在本机执行。
+        </p>
+      </div>
+      <div class="view-actions">
+        <button class="btn btn-primary" type="button" :disabled="checking" @click="checkRuntime">
+          {{ checking ? "正在检查…" : "重新检查运行时" }}
+        </button>
+      </div>
+    </header>
+
+    <div v-if="app.runtimeError" class="banner banner-danger" role="alert">
+      <div>
+        <strong>运行时检查失败</strong>
+        <p>{{ app.runtimeError.message }} [{{ app.runtimeError.code }}]</p>
+      </div>
+    </div>
+
+    <div v-if="runtime && !ready" class="banner banner-warn" role="status">
+      <div>
+        <strong>运行时不完整</strong>
+        <p>
+          {{
+            failingFiles.length > 0
+              ? `有 ${failingFiles.length} 个运行时文件缺失或校验失败`
+              : "运行时未通过就绪检查"
+          }}，语音识别引擎暂时无法加载。请按下方修复指引处理。
+        </p>
+      </div>
+    </div>
+
+    <div v-if="runtime && ready" class="banner banner-ok" role="status">
+      <div>
+        <strong>运行时就绪</strong>
+        <p>全部运行时文件存在且 SHA-256 校验通过，版本与预期一致。</p>
+      </div>
+    </div>
+
+    <section v-if="runtime" class="panel">
+      <header class="panel-header">
+        <div>
+          <h2 class="panel-title">运行时文件检查</h2>
+          <p class="panel-subtitle">
+            关键 DLL 与 VAD 模型文件的存在性、SHA-256 校验和版本信息。
+          </p>
+        </div>
+        <span class="badge" :class="ready ? 'badge-ok' : 'badge-danger'">
+          {{ ready ? "运行时就绪" : "运行时缺失" }}
+        </span>
+      </header>
+      <div class="panel-body">
+        <div class="kv-grid">
+          <div class="kv">
+            <span class="kv-label">后端标识</span>
+            <span class="kv-value">
+              {{ runtime.backend === "cpu" ? "CPU · 仅存文字" : "Mock · 仅存文字（测试后端）" }}
+            </span>
+          </div>
+          <div class="kv kv-wide">
+            <span class="kv-label">运行时目录</span>
+            <code class="code-inline">{{ runtime.runtime_dir }}</code>
+          </div>
+          <div class="kv">
+            <span class="kv-label">sherpa-onnx 版本</span>
+            <span class="kv-value num">
+              预期 {{ runtime.expected_sherpa_version || "—" }} · 实际
+              {{ runtime.sherpa_version || "未检测到" }}
+              <span v-if="sherpaMismatch" class="badge badge-warn">版本不一致</span>
+            </span>
+          </div>
+          <div class="kv">
+            <span class="kv-label">ONNX Runtime 版本</span>
+            <span class="kv-value num">
+              预期 {{ runtime.expected_ort_version || "—" }} · 实际
+              {{ runtime.ort_version || "未检测到" }}
+              <span v-if="ortMismatch" class="badge badge-warn">版本不一致</span>
+            </span>
+          </div>
+          <div v-if="runtime.error" class="kv kv-wide">
+            <span class="kv-label">错误信息</span>
+            <span class="kv-value kv-error">{{ runtime.error }}</span>
+          </div>
+        </div>
+
+        <div v-if="runtime.files.length > 0" class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>文件</th>
+                <th>存在性</th>
+                <th>SHA-256 校验</th>
+                <th>路径</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="file in runtime.files" :key="file.name">
+                <td><code class="code-inline">{{ file.name }}</code></td>
+                <td>
+                  <span class="badge" :class="file.present ? 'badge-ok' : 'badge-danger'">
+                    {{ file.present ? "存在" : "缺失" }}
+                  </span>
+                </td>
+                <td>
+                  <span v-if="!file.present" class="muted">—</span>
+                  <span
+                    v-else
+                    class="badge"
+                    :class="file.hash_ok ? 'badge-ok' : 'badge-danger'"
+                  >
+                    {{ file.hash_ok ? "校验通过" : "校验失败" }}
+                  </span>
+                </td>
+                <td><code class="code-inline code-path">{{ file.path || "—" }}</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div v-else class="state-inline">尚未报告运行时文件状态</div>
+      </div>
+    </section>
+    <div v-else-if="!checking" class="panel empty-panel">
+      <h2 class="empty-title">尚未获取到运行时信息</h2>
+      <p class="empty-text">请点击“重新检查运行时”重试。</p>
+      <button class="btn btn-primary" type="button" @click="checkRuntime">
+        重新检查运行时
+      </button>
+    </div>
+
+    <section v-if="runtime && !ready" class="panel repair-panel">
+      <header class="panel-header">
+        <h2 class="panel-title">修复指引</h2>
+      </header>
+      <div class="panel-body">
+        <ol class="repair-steps">
+          <li>
+            在项目根目录运行 <code class="code-inline">prepare-runtime</code> 脚本，准备运行时文件。
+          </li>
+          <li>或重新运行安装包并选择「修复」，以恢复缺失或损坏的文件。</li>
+          <li>
+            确认运行时目录下存在
+            <code class="code-inline">sherpa-onnx-c-api.dll</code>、
+            <code class="code-inline">onnxruntime.dll</code>、
+            <code class="code-inline">onnxruntime_providers_shared.dll</code>、
+            <code class="code-inline">silero_vad.onnx</code>，且版本与哈希均匹配预期。
+          </li>
+          <li>若仍失败，请查看上方错误信息，或重新检查运行时。</li>
+        </ol>
+      </div>
+    </section>
+
+    <section class="panel">
+      <header class="panel-header">
+        <div>
+          <h2 class="panel-title">参数偏好</h2>
+          <p class="panel-subtitle">保存在本机，用于新转写会话与模型下载时的默认选项。</p>
+        </div>
+      </header>
+      <div class="panel-body prefs-grid">
+        <fieldset class="choice-group">
+          <legend>默认模型精度</legend>
+          <label class="choice">
+            <input
+              type="radio"
+              name="default-precision"
+              value="int8"
+              :checked="app.preferences.defaultPrecision === 'int8'"
+              @change="app.updatePreferences({ defaultPrecision: 'int8' })"
+            />
+            <span>
+              INT8（推荐）
+              <span class="choice-meta">体积小、延迟低，适合实时 CPU 转写</span>
+            </span>
+          </label>
+          <label class="choice">
+            <input
+              type="radio"
+              name="default-precision"
+              value="fp32"
+              :checked="app.preferences.defaultPrecision === 'fp32'"
+              @change="app.updatePreferences({ defaultPrecision: 'fp32' })"
+            />
+            <span>
+              FP32
+              <span class="choice-meta">精度更高、占用体积与内存更大</span>
+            </span>
+          </label>
+        </fieldset>
+
+        <div class="field">
+          <label class="field-label" for="asr-threads">CPU 推理线程数</label>
+          <input
+            id="asr-threads"
+            class="input input-narrow num"
+            type="number"
+            min="1"
+            max="8"
+            step="1"
+            :value="app.preferences.asrThreads"
+            @change="onThreadsChange"
+          />
+          <p class="field-hint">默认 2，可调范围 1~8；数值超出范围会自动收敛到 1~8。</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel privacy-panel">
+      <header class="panel-header">
+        <h2 class="panel-title">本地隐私边界说明</h2>
+      </header>
+      <div class="panel-body">
+        <ul class="privacy-list">
+          <li>
+            系统播放音频的采集、语音活动检测（VAD）、语音识别（ASR）与转写持久化全部在本机完成。
+          </li>
+          <li>仅保存识别文字与必要元数据，不保留原始音频；后端标识为「CPU · 仅存文字」。</li>
+          <li>
+            音频与转写文字不会上传到任何服务器；仅在你主动确认在线下载模型时访问所选模型来源。
+          </li>
+          <li>导出仅写入你通过系统文件选择框授权的目标路径。</li>
+        </ul>
+      </div>
+    </section>
+  </section>
+</template>

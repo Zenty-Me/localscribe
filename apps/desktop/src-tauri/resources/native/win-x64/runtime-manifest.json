@@ -1,0 +1,13 @@
+﻿{
+    "schema_version":  1,
+    "sherpa_onnx_version":  "2.0.4",
+    "onnxruntime_version":  "1.28.2",
+    "silero_vad_version":  "6.3",
+    "arch":  "win-x64",
+    "files":  {
+                  "sherpa-onnx-c-api.dll":  "7040c4df0b2ef8aceed05e63e5ed97fc23377122b84a6b86798695f879dac57e",
+                  "onnxruntime.dll":  "7f66f939a881baf4f46a2216496798edf4a1429878b646d12674aa62f27d8a25",
+                  "onnxruntime_providers_shared.dll":  "551d0e1fe4c227d8542314ba718d52f4379e0c7bfe729a37c59833a884e27b4d",
+                  "silero_vad.onnx":  "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"
+              }
+}

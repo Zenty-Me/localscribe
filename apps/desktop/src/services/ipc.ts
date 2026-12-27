@@ -1,0 +1,280 @@
+import { Channel, invoke } from "@tauri-apps/api/core";
+import type {
+  AckRenderReq,
+  ActivateModelReq,
+  BootstrapPayload,
+  DeleteSessionReq,
+  DeviceInfo,
+  EditSegmentOutcome,
+  EditSegmentReq,
+  ExportReceipt,
+  ExportSessionReq,
+  ExportUnsavedReq,
+  GetChangesReq,
+  GetSnapshotReq,
+  InstallModelReq,
+  ListRevisionsReq,
+  ListSessionsReq,
+  ModelInfo,
+  ModelJobReq,
+  ModelJobState,
+  ModelProgress,
+  OpReceipt,
+  PathGrant,
+  PickExportTargetReq,
+  PickModelSourceReq,
+  ResumeSessionReq,
+  RevisionRow,
+  RuntimeStatus,
+  SelectRevisionReq,
+  SessionListPage,
+  SessionOpReq,
+  SnapshotPage,
+  StartSessionReq,
+  StatusPayload,
+  SubscribeReq,
+  SubscriptionAck,
+  UnsubscribeReq,
+  WireEvent,
+} from "@/types/protocol";
+
+export interface IpcTransport {
+  getBootstrap(): Promise<BootstrapPayload>;
+  getStatus(): Promise<StatusPayload>;
+  listDevices(): Promise<DeviceInfo[]>;
+  checkRuntime(): Promise<RuntimeStatus>;
+  subscribe(req: SubscribeReq, onEvent: (ev: WireEvent) => void): Promise<SubscriptionAck>;
+  unsubscribe(req: UnsubscribeReq): Promise<void>;
+  startSession(req: StartSessionReq): Promise<OpReceipt>;
+  pauseSession(req: SessionOpReq): Promise<OpReceipt>;
+  resumeSession(req: ResumeSessionReq): Promise<OpReceipt>;
+  stopSession(req: SessionOpReq): Promise<OpReceipt>;
+  retrySave(): Promise<number>;
+  exportUnsaved(req: ExportUnsavedReq): Promise<ExportReceipt>;
+  discardUnsaved(): Promise<number>;
+  ackRender(req: AckRenderReq): Promise<void>;
+  listSessions(req: ListSessionsReq): Promise<SessionListPage>;
+  getSnapshot(req: GetSnapshotReq): Promise<SnapshotPage>;
+  getChanges(req: GetChangesReq): Promise<WireEvent[]>;
+  listRevisions(req: ListRevisionsReq): Promise<RevisionRow[]>;
+  editSegment(req: EditSegmentReq): Promise<EditSegmentOutcome>;
+  selectRevision(req: SelectRevisionReq): Promise<EditSegmentOutcome>;
+  deleteSession(req: DeleteSessionReq): Promise<void>;
+  pickExportTarget(req: PickExportTargetReq): Promise<PathGrant | null>;
+  exportSession(req: ExportSessionReq): Promise<ExportReceipt>;
+  pickModelSource(req: PickModelSourceReq): Promise<PathGrant | null>;
+  listModels(): Promise<ModelInfo[]>;
+  installModel(req: InstallModelReq, onProgress: (p: ModelProgress) => void): Promise<ModelJobState | null>;
+  getModelJob(req: ModelJobReq): Promise<ModelJobState>;
+  cancelModelJob(req: ModelJobReq): Promise<ModelJobState | null>;
+  activateModel(req: ActivateModelReq): Promise<void>;
+}
+
+interface RawEpochRow {
+  session_id: string;
+  epoch: number;
+  start_ms: number;
+  end_ms: number | null;
+  end_reason: string | null;
+}
+
+type RawDurableData =
+  | { event_kind: "committed"; segment: Extract<WireEvent, { type: "committed" }>["segment"] }
+  | { event_kind: "revision"; change: Extract<WireEvent, { type: "revision" }>["change"] }
+  | { event_kind: "session_changed"; session: Extract<WireEvent, { type: "session_changed" }>["session"] }
+  | { event_kind: "timeline"; entry: Extract<WireEvent, { type: "timeline" }>["entry"] }
+  | { event_kind: "gap"; gap: Extract<WireEvent, { type: "gap" }>["gap"] }
+  | { event_kind: "epoch_changed"; epoch: RawEpochRow };
+
+interface RawCommittedEvent {
+  session_id: string;
+  epoch?: number | null;
+  seq: string;
+  data: RawDurableData;
+}
+
+export function normalizeChangeEvent(raw: WireEvent | RawCommittedEvent): WireEvent {
+  if ("type" in raw) return raw;
+  const { session_id, seq, data, epoch } = raw;
+  switch (data.event_kind) {
+    case "committed":
+      return {
+        type: "committed",
+        session_id,
+        epoch: epoch ?? data.segment.epoch,
+        seq,
+        segment: data.segment,
+      };
+    case "revision":
+      return { type: "revision", session_id, seq, change: data.change };
+    case "session_changed":
+      return { type: "session_changed", session_id, seq, session: data.session };
+    case "timeline":
+      return { type: "timeline", session_id, seq, entry: data.entry };
+    case "gap":
+      return { type: "gap", session_id, epoch: epoch ?? null, seq, gap: data.gap };
+    case "epoch_changed": {
+      const e = data.epoch;
+      return {
+        type: "timeline",
+        session_id,
+        seq,
+        entry: {
+          session_id,
+          seq,
+          kind: e.end_ms !== null ? "epoch_closed" : "epoch_opened",
+          epoch: e.epoch,
+          segment_id: null,
+          rev: null,
+          start_ms: e.start_ms,
+          end_ms: e.end_ms ?? e.start_ms,
+          reason: e.end_reason,
+        },
+      };
+    }
+  }
+}
+
+// Tauri command wrapper: command names and `{ req }` payloads mirror src/types/protocol.ts.
+class TauriIpcTransport implements IpcTransport {
+  getBootstrap(): Promise<BootstrapPayload> {
+    return invoke<BootstrapPayload>("get_bootstrap");
+  }
+
+  getStatus(): Promise<StatusPayload> {
+    return invoke<StatusPayload>("get_status");
+  }
+
+  listDevices(): Promise<DeviceInfo[]> {
+    return invoke<DeviceInfo[]>("list_devices");
+  }
+
+  checkRuntime(): Promise<RuntimeStatus> {
+    return invoke<RuntimeStatus>("check_runtime");
+  }
+
+  subscribe(req: SubscribeReq, onEvent: (ev: WireEvent) => void): Promise<SubscriptionAck> {
+    const channel = new Channel<WireEvent>(onEvent);
+    return invoke<SubscriptionAck>("subscribe", { req, onEvent: channel });
+  }
+
+  unsubscribe(req: UnsubscribeReq): Promise<void> {
+    return invoke<void>("unsubscribe", { req });
+  }
+
+  startSession(req: StartSessionReq): Promise<OpReceipt> {
+    return invoke<OpReceipt>("start_session", { req });
+  }
+
+  pauseSession(req: SessionOpReq): Promise<OpReceipt> {
+    return invoke<OpReceipt>("pause_session", { req });
+  }
+
+  resumeSession(req: ResumeSessionReq): Promise<OpReceipt> {
+    return invoke<OpReceipt>("resume_session", { req });
+  }
+
+  stopSession(req: SessionOpReq): Promise<OpReceipt> {
+    return invoke<OpReceipt>("stop_session", { req });
+  }
+
+  retrySave(): Promise<number> {
+    return invoke<number>("retry_save");
+  }
+
+  exportUnsaved(req: ExportUnsavedReq): Promise<ExportReceipt> {
+    return invoke<ExportReceipt>("export_unsaved", { req });
+  }
+
+  discardUnsaved(): Promise<number> {
+    return invoke<number>("discard_unsaved");
+  }
+
+  ackRender(req: AckRenderReq): Promise<void> {
+    return invoke<void>("ack_render", { req });
+  }
+
+  listSessions(req: ListSessionsReq): Promise<SessionListPage> {
+    return invoke<SessionListPage>("list_sessions", { req });
+  }
+
+  getSnapshot(req: GetSnapshotReq): Promise<SnapshotPage> {
+    return invoke<SnapshotPage>("get_snapshot", { req });
+  }
+
+  async getChanges(req: GetChangesReq): Promise<WireEvent[]> {
+    const raw = await invoke<Array<WireEvent | RawCommittedEvent>>("get_changes", { req });
+    return raw.map(normalizeChangeEvent);
+  }
+
+  listRevisions(req: ListRevisionsReq): Promise<RevisionRow[]> {
+    return invoke<RevisionRow[]>("list_revisions", { req });
+  }
+
+  editSegment(req: EditSegmentReq): Promise<EditSegmentOutcome> {
+    return invoke<EditSegmentOutcome>("edit_segment", { req });
+  }
+
+  selectRevision(req: SelectRevisionReq): Promise<EditSegmentOutcome> {
+    return invoke<EditSegmentOutcome>("select_revision", { req });
+  }
+
+  deleteSession(req: DeleteSessionReq): Promise<void> {
+    return invoke<void>("delete_session", { req });
+  }
+
+  async pickExportTarget(req: PickExportTargetReq): Promise<PathGrant | null> {
+    const grant = await invoke<PathGrant | null>("pick_export_target", { req });
+    return grant ?? null;
+  }
+
+  exportSession(req: ExportSessionReq): Promise<ExportReceipt> {
+    return invoke<ExportReceipt>("export_session", { req });
+  }
+
+  async pickModelSource(req: PickModelSourceReq): Promise<PathGrant | null> {
+    const grant = await invoke<PathGrant | null>("pick_model_source", { req });
+    return grant ?? null;
+  }
+
+  listModels(): Promise<ModelInfo[]> {
+    return invoke<ModelInfo[]>("list_models");
+  }
+
+  async installModel(
+    req: InstallModelReq,
+    onProgress: (p: ModelProgress) => void,
+  ): Promise<ModelJobState | null> {
+    const channel = new Channel<ModelProgress>(onProgress);
+    const state = await invoke<ModelJobState | null>("install_model", { req, onProgress: channel });
+    return state ?? null;
+  }
+
+  getModelJob(req: ModelJobReq): Promise<ModelJobState> {
+    return invoke<ModelJobState>("get_model_job", { req });
+  }
+
+  async cancelModelJob(req: ModelJobReq): Promise<ModelJobState | null> {
+    const state = await invoke<ModelJobState | null>("cancel_model_job", { req });
+    return state ?? null;
+  }
+
+  async activateModel(req: ActivateModelReq): Promise<void> {
+    await invoke("activate_model", { req });
+  }
+}
+
+let transport: IpcTransport | null = null;
+
+export function setIpcTransport(next: IpcTransport | null): void {
+  transport = next;
+}
+
+export function getIpcTransport(): IpcTransport {
+  if (!transport) transport = new TauriIpcTransport();
+  return transport;
+}
+
+export function ipc(): IpcTransport {
+  return getIpcTransport();
+}
