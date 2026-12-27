@@ -136,8 +136,9 @@ watch(
           size: "16:9",
         };
     editingId.value = activeProfileId.value ?? draftProfiles.value[0]?.id ?? null;
-    editingImageGen.value = false;
-    pickingPreset.value = draftProfiles.value.length === 0;
+    const openOnImageTab = ai.configModalInitialTab === "image";
+    editingImageGen.value = openOnImageTab;
+    pickingPreset.value = !openOnImageTab && draftProfiles.value.length === 0;
     showKey.value = false;
   },
   { immediate: true },

@@ -660,7 +660,10 @@ function dismissConflict(): void {
             <div class="mini-meter" :class="{ active: meterActive }">
               <span class="mini-meter-dot" aria-hidden="true"></span>
               <div class="mini-meter-track" aria-hidden="true">
-                <div class="mini-meter-fill" :style="{ width: `${meterPercent}%` }"></div>
+                <div
+                  class="mini-meter-fill"
+                  :style="{ width: session.isLive ? `${meterPercent}%` : '0%' }"
+                ></div>
               </div>
               <span class="mini-meter-status">{{ meterStatus }}</span>
             </div>
@@ -870,7 +873,13 @@ function dismissConflict(): void {
     >
       <div>
         <strong>录音已保存（共 {{ session.stoppedSummary.saved_count }} 段）</strong>
-        <p>可立即用 AI 整理成结构化 Markdown 笔记。</p>
+        <p>
+          {{
+            ai.generating
+              ? "当前有其他整理任务进行中。"
+              : "可立即用 AI 整理成结构化 Markdown 笔记。"
+          }}
+        </p>
       </div>
       <div class="unsaved-actions">
         <button

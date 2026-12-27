@@ -3,6 +3,7 @@ import { computed, onUnmounted, ref, watch } from "vue";
 import { useAiStore } from "@/stores/ai";
 import AppIcon from "@/components/AppIcon.vue";
 import { registerOverlayEscape } from "@/services/overlayEscape";
+import { trapFocus } from "@/services/focusTrap";
 
 const ai = useAiStore();
 
@@ -13,6 +14,7 @@ const includeKeyframes = ref(true);
 const includeMermaid = ref(true);
 const includeAiImages = ref(false);
 const urlInputEl = ref<HTMLInputElement | null>(null);
+const modalEl = ref<HTMLElement | null>(null);
 let previouslyFocused: HTMLElement | null = null;
 let unregisterOverlay: (() => void) | null = null;
 
@@ -100,6 +102,10 @@ function submit(): void {
 function close(): void {
   ai.closeImportModal();
 }
+
+function onModalTab(event: KeyboardEvent): void {
+  trapFocus(event, modalEl.value);
+}
 </script>
 
 <template>
@@ -111,10 +117,12 @@ function close(): void {
       @click.self="close"
     >
       <section
+        ref="modalEl"
         class="modal import-video-modal"
         role="dialog"
         aria-modal="true"
         aria-labelledby="import-video-title"
+        @keydown.tab="onModalTab"
       >
         <header class="import-modal-head">
           <div>

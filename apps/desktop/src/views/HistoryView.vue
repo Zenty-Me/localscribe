@@ -270,7 +270,17 @@ function clearSearch(): void {
 async function refreshList(): Promise<void> {
   closeAllMenus();
   await history.loadSessions(true);
+  selectedBatchIds.value = selectedBatchIds.value.filter((id) =>
+    selectableBatchIds.value.includes(id),
+  );
+  if (selectedBatchIds.value.length === 0) batchMode.value = false;
   autoSelectIfNeeded();
+}
+
+function sourceShortLabel(platform: string | null | undefined): string | null {
+  if (platform === "youtube") return "YouTube";
+  if (platform === "bilibili") return "B 站";
+  return null;
 }
 
 function toggleBatchMode(): void {
@@ -323,7 +333,8 @@ async function confirmBatchDelete(): Promise<void> {
   deleteBusy.value = true;
   try {
     await history.deleteSessionsBatch(target.ids);
-    selectedBatchIds.value = selectedBatchIds.value.filter((id) => !target.ids.includes(id));
+    const remainingIds = new Set(history.sessions.map((s) => s.id));
+    selectedBatchIds.value = selectedBatchIds.value.filter((id) => remainingIds.has(id));
     batchDeleteConfirm.value = null;
     if (selectedBatchIds.value.length === 0) batchMode.value = false;
     autoSelectIfNeeded();
@@ -465,6 +476,8 @@ async function exportFormat(format: ExportFormat): Promise<void> {
 }
 
 async function jumpToTimestamp(ms: number): Promise<void> {
+  const sessionIdAtStart = history.selectedSessionId;
+  if (!sessionIdAtStart) return;
   while (history.segmentCursor !== null) {
     const earliest = history.segments.reduce(
       (min, seg) => (seg.start_ms < min ? seg.start_ms : min),
@@ -472,17 +485,22 @@ async function jumpToTimestamp(ms: number): Promise<void> {
     );
     if (earliest <= ms) break;
     const cursor = history.segmentCursor;
-    const id = history.selectedSessionId;
     await history.loadOlderSegments();
-    if (history.segmentCursor === cursor || history.selectedSessionId !== id) break;
+    if (history.selectedSessionId !== sessionIdAtStart) return;
+    if (history.segmentCursor === cursor) break;
   }
   const list = history.segments;
-  if (list.length === 0) return;
-  let target = list.find((seg) => seg.start_ms <= ms && ms <= seg.end_ms) ?? null;
+  if (history.selectedSessionId !== sessionIdAtStart || list.length === 0) return;
+  const exact = list.find((seg) => seg.start_ms <= ms && ms <= seg.end_ms) ?? null;
+  let target = exact;
   if (!target) {
     let best: SegmentRow = list[0];
     let bestDiff = Math.abs(list[0].start_ms - ms);
+    let minStart = list[0].start_ms;
+    let maxEnd = list[0].end_ms;
     for (const seg of list) {
+      if (seg.start_ms < minStart) minStart = seg.start_ms;
+      if (seg.end_ms > maxEnd) maxEnd = seg.end_ms;
       const diff = Math.abs(seg.start_ms - ms);
       if (diff < bestDiff) {
         best = seg;
@@ -490,6 +508,14 @@ async function jumpToTimestamp(ms: number): Promise<void> {
       }
     }
     target = best;
+    if (ms < minStart || ms > maxEnd) {
+      app.pushToast(
+        `该时间点超出当前记录范围（${formatTimestamp(minStart)} - ${formatTimestamp(maxEnd)}）`,
+        "info",
+      );
+    } else {
+      app.pushToast(`已定位到附近原文（${formatTimestamp(best.start_ms)}）`, "info");
+    }
   }
 
   detailSearch.value = "";
@@ -788,6 +814,9 @@ async function confirmDelete(): Promise<void> {
                 <span>{{ formatDateTime(entry.started_utc) }}</span>
                 <span v-if="entry.last_committed_ms > 0">
                   · {{ formatDurationShort(entry.last_committed_ms) }}
+                </span>
+                <span v-if="sourceShortLabel(entry.source_platform)" class="source-tag">
+                  {{ sourceShortLabel(entry.source_platform) }}
                 </span>
                 <span v-if="entry.segment_count === 0">· 空</span>
               </div>

@@ -5,7 +5,8 @@ import mermaid from "mermaid";
 import AppIcon from "@/components/AppIcon.vue";
 import { AI_TEMPLATE_OPTIONS, useAiStore } from "@/stores/ai";
 import { useAppStore } from "@/stores/app";
-import { renderMarkdown } from "@/services/markdown";
+import { parseStrictTimestampMs, renderMarkdown } from "@/services/markdown";
+import { trapFocus } from "@/services/focusTrap";
 import { formatDateTime, formatTimestamp } from "@/services/format";
 import { toAppError } from "@/services/errors";
 import ConfirmDialog from "@/components/ConfirmDialog.vue";
@@ -46,6 +47,9 @@ type IntelSection = "highlights" | "tasks" | "terms" | "outline";
 const openIntelSection = ref<IntelSection | null>(null);
 const articleEl = ref<HTMLElement | null>(null);
 const lightboxImage = ref<{ src: string; alt: string } | null>(null);
+const lightboxPanelEl = ref<HTMLElement | null>(null);
+const lightboxCloseEl = ref<HTMLButtonElement | null>(null);
+let lightboxTriggerEl: HTMLElement | null = null;
 
 let unregisterOverlay: (() => void) | null = null;
 watch(
@@ -71,6 +75,21 @@ watch(
   { immediate: true },
 );
 
+watch(lightboxImage, async (open) => {
+  if (open) {
+    await nextTick();
+    lightboxCloseEl.value?.focus();
+  } else {
+    const trigger = lightboxTriggerEl;
+    lightboxTriggerEl = null;
+    if (trigger && trigger.isConnected) trigger.focus();
+  }
+});
+
+function onLightboxTab(event: KeyboardEvent): void {
+  trapFocus(event, lightboxPanelEl.value);
+}
+
 onUnmounted(() => {
   unregisterOverlay?.();
 });
@@ -92,6 +111,18 @@ function initMermaid(): void {
   mermaidInitialized = true;
 }
 
+function setMermaidState(el: HTMLElement, state: "loading" | "ready" | "error"): void {
+  const card = el.closest<HTMLElement>(".md-mermaid-card");
+  if (!card) return;
+  card.dataset.state = state;
+  const status = card.querySelector<HTMLElement>("[data-mermaid-status]");
+  const error = card.querySelector<HTMLElement>("[data-mermaid-error]");
+  const exportBtn = card.querySelector<HTMLButtonElement>("[data-mermaid-export]");
+  if (status) status.hidden = state !== "loading";
+  if (error) error.hidden = state !== "error";
+  if (exportBtn) exportBtn.disabled = state !== "ready";
+}
+
 async function renderMermaidDiagrams(): Promise<void> {
   if (noteViewMode.value !== "smart" || isGeneratingHere.value) return;
   await nextTick();
@@ -102,17 +133,33 @@ async function renderMermaidDiagrams(): Promise<void> {
   initMermaid();
   for (let idx = 0; idx < canvases.length; idx += 1) {
     const el = canvases[idx];
-    if (el.dataset.rendered === "1") continue;
-    const rawCode = decodeURIComponent(el.dataset.mermaidCode ?? "").trim();
-    if (!rawCode) continue;
+    if (el.dataset.rendered === "1" || el.dataset.rendered === "err") continue;
     try {
+      const rawCode = decodeURIComponent(el.dataset.mermaidCode ?? "").trim();
+      if (!rawCode) throw new Error("empty mermaid source");
+      setMermaidState(el, "loading");
       const renderId = `mmd-${Date.now()}-${idx}`;
       const { svg } = await mermaid.render(renderId, rawCode);
-      el.innerHTML = svg;
+      const tpl = document.createElement("template");
+      tpl.innerHTML = svg;
+      const svgEl = tpl.content.querySelector("svg");
+      if (svgEl) {
+        const parts = (svgEl.getAttribute("viewBox") ?? "").trim().split(/[\s,]+/).map(Number);
+        if (parts.length === 4 && parts.every((n) => Number.isFinite(n)) && parts[2] > 0 && parts[3] > 0) {
+          svgEl.setAttribute("width", String(parts[2]));
+          svgEl.setAttribute("height", String(parts[3]));
+        }
+        svgEl.removeAttribute("max-width");
+        el.innerHTML = svgEl.outerHTML;
+      } else {
+        el.innerHTML = svg;
+      }
       el.dataset.rendered = "1";
+      setMermaidState(el, "ready");
     } catch {
       // Keep clean code fallback if LLM produced slightly malformed syntax.
       el.dataset.rendered = "err";
+      setMermaidState(el, "error");
     }
   }
 }
@@ -146,6 +193,21 @@ function cleanWarning(message: string): string {
 const isGeneratingHere = computed(
   () => ai.generating && ai.generatingSessionId === props.sessionId,
 );
+const isCapturingThisNote = computed(
+  () => Boolean(currentNote.value && ai.capturingAssetTask?.noteId === currentNote.value.note_id),
+);
+const frameCapturing = computed(
+  () => isCapturingThisNote.value && ai.capturingAssetTask?.kind === "frame",
+);
+const imageCapturing = computed(
+  () => isCapturingThisNote.value && ai.capturingAssetTask?.kind === "image",
+);
+const frameTsError = computed<string | null>(() => {
+  if (!extraFrameTs.value.trim()) return null;
+  return parseStrictTimestampMs(extraFrameTs.value) === null
+    ? "格式应为 mm:ss 或 hh:mm:ss，例如 01:23"
+    : null;
+});
 
 const rendered = computed(() => {
   const src = isGeneratingHere.value
@@ -198,10 +260,20 @@ watch(
     const noteId = currentNote.value?.note_id ?? null;
     noteViewMode.value = ai.hasUnsavedDraft(noteId) ? "source" : "smart";
     showRegenerateDrawer.value = false;
+    showInsertDrawer.value = false;
+    extraFrameTs.value = "";
+    extraPrompt.value = "";
     openIntelSection.value = null;
   },
   { immediate: true },
 );
+
+watch(noteViewMode, (mode) => {
+  if (mode === "source") {
+    showInsertDrawer.value = false;
+    showRegenerateDrawer.value = false;
+  }
+});
 
 watch(
   () => props.autoStartTrigger,
@@ -235,6 +307,9 @@ function onAiImagesToggle(event: Event): void {
 }
 
 onMounted(() => {
+  articleEl.value?.querySelectorAll<HTMLImageElement>("img.md-img").forEach((img) => {
+    if (img.complete && img.naturalWidth > 0) markImageLoaded(img);
+  });
   void renderMermaidDiagrams();
 });
 
@@ -278,44 +353,67 @@ async function startGenerate(): Promise<void> {
   });
 }
 
-function parseMmSsToMs(input: string): number | null {
-  const parts = input.trim().split(":").map((p) => Number.parseInt(p, 10));
-  if (parts.some((n) => Number.isNaN(n) || n < 0)) return null;
-  if (parts.length === 2) return (parts[0] * 60 + parts[1]) * 1000;
-  if (parts.length === 3) return (parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1000;
-  return null;
+function switchToSmart(): void {
+  noteViewMode.value = "smart";
+}
+
+function switchToSource(): void {
+  if (isCapturingThisNote.value) {
+    app.pushToast("正在为当前笔记补图，请稍后再切换到源码", "warning");
+    return;
+  }
+  noteViewMode.value = "source";
+}
+
+function openImageGenConfig(): void {
+  ai.openConfigModal("image");
 }
 
 async function insertExtraFrame(): Promise<void> {
+  if (ai.capturingAssetTask || ai.savingNote) return;
   const note = currentNote.value;
   if (!note) return;
   if (sourceDirty.value) {
     app.pushToast("有未保存的源码修改，请先保存或取消后再补图", "warning");
     return;
   }
-  const ms = parseMmSsToMs(extraFrameTs.value);
+  const ms = parseStrictTimestampMs(extraFrameTs.value);
   if (ms === null) {
-    app.pushToast("请输入有效时间戳，例如 01:25", "error");
+    app.pushToast("请输入有效时间戳，例如 01:23", "error");
     return;
   }
-  await ai.captureFrameAndAppend(note, ms, `视频画面 [${extraFrameTs.value.trim()}]`);
-  extraFrameTs.value = "";
-  showInsertDrawer.value = false;
+  try {
+    await ai.captureFrameAndAppend(note, ms, `视频画面 [${extraFrameTs.value.trim()}]`);
+    extraFrameTs.value = "";
+    showInsertDrawer.value = false;
+  } catch {
+    // The store reports the failure toast; keep the drawer open for retry.
+  }
 }
 
 async function insertExtraAiImage(): Promise<void> {
+  if (ai.capturingAssetTask || ai.savingNote) return;
+  if (!ai.hasImageGen) return;
   const note = currentNote.value;
   if (!note || !extraPrompt.value.trim()) return;
   if (sourceDirty.value) {
     app.pushToast("有未保存的源码修改，请先保存或取消后再补图", "warning");
     return;
   }
-  await ai.generateImageAndAppend(note, extraPrompt.value.trim(), "AI 概念配图");
-  extraPrompt.value = "";
-  showInsertDrawer.value = false;
+  try {
+    await ai.generateImageAndAppend(note, extraPrompt.value.trim(), "AI 概念配图");
+    extraPrompt.value = "";
+    showInsertDrawer.value = false;
+  } catch {
+    // The store reports the failure toast; keep the prompt for retry.
+  }
 }
 
 async function saveSourceEdits(): Promise<void> {
+  if (isCapturingThisNote.value) {
+    app.pushToast("正在为当前笔记补图，请稍后再保存源码", "warning");
+    return;
+  }
   const note = currentNote.value;
   if (!note) return;
   const trimmed = sourceDraft.value.trim();
@@ -338,12 +436,78 @@ function discardSourceEdits(): void {
   noteViewMode.value = "smart";
 }
 
+function markImageLoaded(img: HTMLImageElement): void {
+  const media = img.closest<HTMLElement>(".md-figure-media");
+  if (!media) return;
+  media.classList.remove("is-loading", "is-error");
+  media.classList.add("is-loaded");
+  const failed = media.querySelector<HTMLElement>(".md-img-failed");
+  if (failed) failed.hidden = true;
+  const trigger = media.querySelector<HTMLElement>(".md-img-trigger");
+  if (trigger && img.src) trigger.dataset.zoomSrc = img.src;
+}
+
+function markImageFailed(img: HTMLImageElement): void {
+  const media = img.closest<HTMLElement>(".md-figure-media");
+  if (!media) return;
+  media.classList.remove("is-loading", "is-loaded");
+  media.classList.add("is-error");
+  const failed = media.querySelector<HTMLElement>(".md-img-failed");
+  if (failed) failed.hidden = false;
+}
+
+function retryMarkdownImage(button: HTMLElement): void {
+  const media = button.closest<HTMLElement>(".md-figure-media");
+  const img = media?.querySelector<HTMLImageElement>("img.md-img");
+  if (!media || !img) return;
+  media.classList.remove("is-error", "is-loaded");
+  media.classList.add("is-loading");
+  const failed = media.querySelector<HTMLElement>(".md-img-failed");
+  if (failed) failed.hidden = true;
+  const original = img.dataset.originalSrc ?? img.getAttribute("src") ?? "";
+  img.removeAttribute("src");
+  img.src = original;
+}
+
+function onMarkdownLoad(event: Event): void {
+  const target = event.target;
+  if (target instanceof HTMLImageElement && target.classList.contains("md-img")) {
+    markImageLoaded(target);
+  }
+}
+
+function onMarkdownError(event: Event): void {
+  const target = event.target;
+  if (target instanceof HTMLImageElement && target.classList.contains("md-img")) {
+    markImageFailed(target);
+  }
+}
+
+async function copyMermaidSource(code: string): Promise<void> {
+  try {
+    if (!navigator.clipboard?.writeText) throw new Error("clipboard unavailable");
+    await navigator.clipboard.writeText(code);
+    app.pushToast("已复制 Mermaid 源码", "success");
+  } catch {
+    app.pushToast("复制失败，请手动复制源码", "warning");
+  }
+}
+
 function onMarkdownClick(event: MouseEvent): void {
   const target = event.target as HTMLElement | null;
   if (!target) return;
 
+  const retryBtn = target.closest<HTMLElement>("[data-img-retry]");
+  if (retryBtn) {
+    retryMarkdownImage(retryBtn);
+    return;
+  }
+
   const zoomImg = target.closest<HTMLElement>("[data-zoom-src]");
   if (zoomImg) {
+    const media = zoomImg.closest<HTMLElement>(".md-figure-media");
+    if (!media?.classList.contains("is-loaded")) return;
+    lightboxTriggerEl = zoomImg;
     lightboxImage.value = {
       src: zoomImg.dataset.zoomSrc ?? "",
       alt: zoomImg.dataset.zoomAlt ?? "笔记配图",
@@ -354,26 +518,29 @@ function onMarkdownClick(event: MouseEvent): void {
   const copyBtn = target.closest<HTMLElement>("[data-mermaid-copy]");
   if (copyBtn) {
     const code = decodeURIComponent(copyBtn.dataset.mermaidCopy ?? "");
-    void navigator.clipboard
-      .writeText(code)
-      .then(() => app.pushToast("已复制 Mermaid 源码", "success"));
+    void copyMermaidSource(code);
     return;
   }
 
   const exportBtn = target.closest<HTMLElement>("[data-mermaid-export]");
   if (exportBtn) {
     const id = exportBtn.dataset.mermaidExport ?? "";
-    const card = articleEl.value?.querySelector<HTMLElement>(`[data-mermaid-id="${CSS.escape(id)}"]`);
-    const svg = card?.querySelector("svg");
+    const card = Array.from(
+      articleEl.value?.querySelectorAll<HTMLElement>("[data-mermaid-id]") ?? [],
+    ).find((node) => node.dataset.mermaidId === id);
+    if (!card || card.dataset.state !== "ready") return;
+    const svg = card.querySelector("svg");
     if (svg) {
-      const blob = new Blob([svg.outerHTML], { type: "image/svg+xml;charset=utf-8" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `${id}.svg`;
-      a.click();
-      URL.revokeObjectURL(url);
-      app.pushToast("已导出 SVG 矢量图", "success");
+      if (typeof URL.createObjectURL === "function") {
+        const blob = new Blob([svg.outerHTML], { type: "image/svg+xml;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `${id}.svg`;
+        a.click();
+        if (typeof URL.revokeObjectURL === "function") URL.revokeObjectURL(url);
+      }
+      app.pushToast("已开始导出 SVG", "success");
     }
     return;
   }
@@ -585,15 +752,15 @@ defineExpose({ startGenerate, currentNote });
             @change="ai.selectedNoteId = ($event.target as HTMLSelectElement).value"
           >
             <option
-              v-for="(item, idx) in notes"
+              v-for="item in notes"
               :key="item.note_id"
               :value="item.note_id"
             >
-              版本 {{ notes.length - idx }} · {{ templateLabel(item.template) }} · {{ formatDateTime(item.updated_utc) }}
+              {{ templateLabel(item.template) }} · {{ item.model }} · {{ formatDateTime(item.created_utc) }}
             </option>
           </select>
           <span v-else class="field-hint num">
-            {{ templateLabel(currentNote.template) }} · {{ currentNote.model }} · {{ formatDateTime(currentNote.updated_utc) }}
+            {{ templateLabel(currentNote.template) }} · {{ currentNote.model }} · {{ formatDateTime(currentNote.created_utc) }}
           </span>
         </div>
 
@@ -604,7 +771,7 @@ defineExpose({ startGenerate, currentNote });
               class="segmented-item"
               :class="{ active: noteViewMode === 'smart' }"
               :aria-pressed="noteViewMode === 'smart'"
-              @click="noteViewMode = 'smart'"
+              @click="switchToSmart"
             >
               阅读
             </button>
@@ -613,7 +780,8 @@ defineExpose({ startGenerate, currentNote });
               class="segmented-item"
               :class="{ active: noteViewMode === 'source' }"
               :aria-pressed="noteViewMode === 'source'"
-              @click="noteViewMode = 'source'"
+              :disabled="isCapturingThisNote"
+              @click="switchToSource"
             >
               源码
             </button>
@@ -633,7 +801,7 @@ defineExpose({ startGenerate, currentNote });
             <button
               class="btn btn-primary btn-small"
               type="button"
-              :disabled="ai.savingNote || !sourceDirty"
+              :disabled="ai.savingNote || isCapturingThisNote || !sourceDirty"
               @click="saveSourceEdits"
             >
               {{ ai.savingNote ? "保存中…" : "保存修改" }}
@@ -673,22 +841,28 @@ defineExpose({ startGenerate, currentNote });
       </div>
 
       <!-- Optional Insert Image / Video Frame Shelf -->
-      <div v-if="showInsertDrawer" class="ai-regen-shelf">
+      <div v-if="showInsertDrawer && noteViewMode === 'smart'" class="ai-regen-shelf">
         <template v-if="props.hasVideoSource">
           <input
             v-model="extraFrameTs"
             class="input input-narrow num"
             type="text"
-            placeholder="01:25"
+            placeholder="01:23"
             aria-label="截取视频时间戳"
+            :aria-invalid="Boolean(frameTsError)"
+            aria-describedby="frame-ts-hint"
+            @keydown.enter.prevent="insertExtraFrame"
           />
+          <span id="frame-ts-hint" class="field-hint frame-ts-hint" :class="{ 'field-error': frameTsError }">
+            {{ frameTsError ?? "格式例如 01:23" }}
+          </span>
           <button
             class="btn btn-tinted btn-small"
             type="button"
-            :disabled="ai.capturingAsset || !extraFrameTs.trim()"
+            :disabled="Boolean(ai.capturingAssetTask) || ai.savingNote || !extraFrameTs.trim() || Boolean(frameTsError)"
             @click="insertExtraFrame"
           >
-            {{ ai.capturingAsset ? "截取中…" : "截取该帧" }}
+            {{ frameCapturing ? "截取中…" : "截取该帧" }}
           </button>
         </template>
         <input
@@ -699,17 +873,26 @@ defineExpose({ startGenerate, currentNote });
           @keydown.enter.prevent="insertExtraAiImage"
         />
         <button
+          v-if="ai.hasImageGen"
           class="btn btn-primary btn-small"
           type="button"
-          :disabled="ai.capturingAsset || !extraPrompt.trim()"
+          :disabled="Boolean(ai.capturingAssetTask) || ai.savingNote || !extraPrompt.trim()"
           @click="insertExtraAiImage"
         >
-          {{ ai.capturingAsset ? "生成中…" : "生成配图" }}
+          {{ imageCapturing ? "生成中…" : "生成配图" }}
+        </button>
+        <button
+          v-else
+          class="btn btn-ghost btn-small"
+          type="button"
+          @click="openImageGenConfig"
+        >
+          配置 AI 配图
         </button>
       </div>
 
       <!-- Optional Regenerate Shelf (hidden unless clicked) -->
-      <div v-if="showRegenerateDrawer" class="ai-regen-shelf">
+      <div v-if="showRegenerateDrawer && noteViewMode === 'smart'" class="ai-regen-shelf">
         <select v-model="selectedTemplate" class="select select-compact" aria-label="整理模板">
           <option v-for="opt in AI_TEMPLATE_OPTIONS" :key="opt.value" :value="opt.value">
             {{ opt.label }}
@@ -880,6 +1063,8 @@ defineExpose({ startGenerate, currentNote });
           class="md-body"
           @click="onMarkdownClick"
           @change="onMarkdownChange"
+          @load.capture="onMarkdownLoad"
+          @error.capture="onMarkdownError"
           v-html="rendered.html"
         ></article>
 
@@ -922,12 +1107,13 @@ defineExpose({ startGenerate, currentNote });
         role="dialog"
         aria-modal="true"
         @click="lightboxImage = null"
+        @keydown.tab="onLightboxTab"
       >
-        <figure class="lightbox-figure" @click.stop>
+        <figure ref="lightboxPanelEl" class="lightbox-figure" @click.stop>
           <img :src="lightboxImage.src" :alt="lightboxImage.alt" class="lightbox-img" />
           <figcaption class="lightbox-caption">
-            <span>{{ lightboxImage.alt }}</span>
-            <button class="btn btn-ghost btn-small" type="button" @click="lightboxImage = null">
+            <span class="lightbox-caption-text">{{ lightboxImage.alt }}</span>
+            <button ref="lightboxCloseEl" class="btn btn-ghost btn-small" type="button" @click="lightboxImage = null">
               关闭
             </button>
           </figcaption>

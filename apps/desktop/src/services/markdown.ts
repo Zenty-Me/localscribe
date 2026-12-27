@@ -18,16 +18,19 @@ function escapeHtml(text: string): string {
     .replace(/'/g, "&#39;");
 }
 
-function parseTimestampMs(raw: string): number | null {
-  const parts = raw.split(":").map((p) => Number.parseInt(p, 10));
-  if (parts.some((n) => Number.isNaN(n) || n < 0)) return null;
-  if (parts.length === 2) {
-    const [m, s] = parts;
-    return (m * 60 + s) * 1000;
+export function parseStrictTimestampMs(raw: string): number | null {
+  const trimmed = raw.trim();
+  const mmss = trimmed.match(/^(\d{1,3}):([0-5]\d)$/);
+  if (mmss) {
+    return (Number.parseInt(mmss[1], 10) * 60 + Number.parseInt(mmss[2], 10)) * 1000;
   }
-  if (parts.length === 3) {
-    const [h, m, s] = parts;
-    return (h * 3600 + m * 60 + s) * 1000;
+  const hhmmss = trimmed.match(/^(\d{1,2}):([0-5]\d):([0-5]\d)$/);
+  if (hhmmss) {
+    return (
+      (Number.parseInt(hhmmss[1], 10) * 3600 +
+        Number.parseInt(hhmmss[2], 10) * 60 +
+        Number.parseInt(hhmmss[3], 10)) * 1000
+    );
   }
   return null;
 }
@@ -65,7 +68,7 @@ function formatInline(raw: string): string {
 
   // Interactive [mm:ss] or [hh:mm:ss] timestamp pills that jump straight to transcript.
   text = text.replace(/\[(\d{1,3}:\d{2}(?::\d{2})?)\]/g, (full, ts: string) => {
-    const ms = parseTimestampMs(ts);
+    const ms = parseStrictTimestampMs(ts);
     if (ms === null) return full;
     return `<button type="button" class="md-ts-pill num" data-ts-ms="${ms}" title="跳转到原文 ${ts}">${ts}</button>`;
   });
@@ -304,7 +307,7 @@ export function renderMarkdown(source: string): RenderedMarkdown {
       const altSafe = escapeHtml(altRaw || "笔记配图");
       const captionHtml = altRaw ? `<figcaption class="md-figcaption">${formatInline(altRaw)}</figcaption>` : "";
       html.push(
-        `<figure class="md-figure"><img class="md-img" src="${resolvedSrc}" alt="${altSafe}" data-zoom-src="${resolvedSrc}" data-zoom-alt="${altSafe}" loading="lazy" />${captionHtml}</figure>`,
+        `<figure class="md-figure"><div class="md-figure-media is-loading"><button type="button" class="md-img-trigger" data-zoom-src="${resolvedSrc}" data-zoom-alt="${altSafe}" aria-label="放大查看图片"><img class="md-img" src="${resolvedSrc}" alt="${altSafe}" data-original-src="${resolvedSrc}" loading="lazy" /></button><div class="md-img-failed" hidden><span>图片加载失败</span><button type="button" class="btn btn-ghost btn-small md-img-retry" data-img-retry="true">重试</button></div></div>${captionHtml}</figure>`,
       );
       i += 1;
       continue;
@@ -326,7 +329,7 @@ export function renderMarkdown(source: string): RenderedMarkdown {
         const mId = `md-mermaid-${++mermaidCounter}`;
         const encoded = encodeURIComponent(joined);
         html.push(
-          `<div class="md-mermaid-card" data-mermaid-id="${mId}"><div class="md-mermaid-head"><span class="md-mermaid-title">结构化矢量图</span><div class="md-mermaid-tools"><button type="button" class="md-mermaid-btn" data-mermaid-export="${mId}">保存 SVG</button><button type="button" class="md-mermaid-btn" data-mermaid-copy="${encoded}">复制源码</button></div></div><div class="md-mermaid-canvas" data-mermaid-code="${encoded}"><pre class="md-pre"><code>${escapeHtml(joined)}</code></pre></div></div>`,
+          `<div class="md-mermaid-card" data-mermaid-id="${mId}" data-state="loading"><div class="md-mermaid-head"><span class="md-mermaid-title">结构化矢量图</span><div class="md-mermaid-tools"><button type="button" class="md-mermaid-btn" data-mermaid-export="${mId}" disabled>保存 SVG</button><button type="button" class="md-mermaid-btn" data-mermaid-copy="${encoded}">复制源码</button></div></div><div class="md-mermaid-status" data-mermaid-status>正在绘图…</div><div class="md-mermaid-error" data-mermaid-error hidden>图表语法有误，可复制源码或切到源码修正</div><div class="md-mermaid-canvas" data-mermaid-code="${encoded}"><pre class="md-pre"><code>${escapeHtml(joined)}</code></pre></div></div>`,
         );
       } else {
         const langTag = lang ? `<span class="md-code-lang">${escapeHtml(lang)}</span>` : "";

@@ -33,6 +33,11 @@ export interface NoteDraft {
   dirty: boolean;
 }
 
+export interface AssetCaptureTask {
+  noteId: string;
+  kind: "frame" | "image";
+}
+
 export interface AiProviderPreset {
   key: string;
   name: string;
@@ -239,7 +244,9 @@ export const useAiStore = defineStore("ai", () => {
     max_ai_images: 2,
   });
   const visualOptionsTouched = ref(false);
-  const capturingAsset = ref(false);
+  const capturingAssetTask = ref<AssetCaptureTask | null>(null);
+  const capturingAsset = computed(() => capturingAssetTask.value !== null);
+  const configModalInitialTab = ref<"llm" | "image">("llm");
   const readyNotification = ref<ReadyNotification | null>(null);
   const backgroundOrganizingSessionId = ref<string | null>(null);
   const drafts = ref<Record<string, NoteDraft>>({});
@@ -289,6 +296,7 @@ export const useAiStore = defineStore("ai", () => {
   });
 
   const hasConfiguredProvider = computed(() => config.value.profiles.length > 0);
+  const hasImageGen = computed(() => Boolean(config.value.image_gen?.enabled));
 
   function notesForSession(sessionId: string | null): SessionNoteRow[] {
     if (!sessionId) return [];
@@ -596,13 +604,15 @@ export const useAiStore = defineStore("ai", () => {
     pendingNoteOverwrite.value = null;
   }
 
-  function openConfigModal(): void {
+  function openConfigModal(tab: "llm" | "image" = "llm"): void {
+    configModalInitialTab.value = tab;
     lastTestResult.value = null;
     configModalOpen.value = true;
   }
 
   function closeConfigModal(): void {
     configModalOpen.value = false;
+    configModalInitialTab.value = "llm";
   }
 
   async function loadVideoTools(): Promise<VideoToolsStatus> {
@@ -831,7 +841,11 @@ export const useAiStore = defineStore("ai", () => {
     timestampMs: number,
     caption?: string,
   ): Promise<AssetCaptureResult> {
-    capturingAsset.value = true;
+    if (capturingAssetTask.value || savingNote.value) {
+      throw new Error("正在为当前笔记补图，请稍候");
+    }
+    const task: AssetCaptureTask = { noteId: note.note_id, kind: "frame" };
+    capturingAssetTask.value = task;
     const { session_id: sessionId, note_id: noteId } = note;
     try {
       const asset = await ipc().captureVideoFrame({
@@ -846,7 +860,7 @@ export const useAiStore = defineStore("ai", () => {
       useAppStore().pushToast(`截取视频画面失败：${toAppError(e).message}`, "error");
       throw e;
     } finally {
-      capturingAsset.value = false;
+      capturingAssetTask.value = null;
     }
   }
 
@@ -855,7 +869,11 @@ export const useAiStore = defineStore("ai", () => {
     prompt: string,
     caption?: string,
   ): Promise<AssetCaptureResult> {
-    capturingAsset.value = true;
+    if (capturingAssetTask.value || savingNote.value) {
+      throw new Error("正在为当前笔记补图，请稍候");
+    }
+    const task: AssetCaptureTask = { noteId: note.note_id, kind: "image" };
+    capturingAssetTask.value = task;
     const { session_id: sessionId, note_id: noteId } = note;
     try {
       const asset = await ipc().generateNoteImage({
@@ -869,7 +887,7 @@ export const useAiStore = defineStore("ai", () => {
       useAppStore().pushToast(`AI 生图失败：${toAppError(e).message}`, "error");
       throw e;
     } finally {
-      capturingAsset.value = false;
+      capturingAssetTask.value = null;
     }
   }
 
@@ -880,6 +898,7 @@ export const useAiStore = defineStore("ai", () => {
     testingConnection,
     lastTestResult,
     configModalOpen,
+    configModalInitialTab,
     notesBySession,
     loadingNotes,
     selectedNoteId,
@@ -902,6 +921,7 @@ export const useAiStore = defineStore("ai", () => {
     visualOptions,
     visualOptionsTouched,
     capturingAsset,
+    capturingAssetTask,
     readyNotification,
     backgroundOrganizingSessionId,
     drafts,
@@ -911,6 +931,7 @@ export const useAiStore = defineStore("ai", () => {
     hasUnsavedDraft,
     activeProfile,
     hasConfiguredProvider,
+    hasImageGen,
     notesForSession,
     loadConfig,
     saveConfig,
