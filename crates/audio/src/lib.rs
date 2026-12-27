@@ -400,11 +400,31 @@ impl<V: VadScorer> AudioPipeline<V> {
         }
 
         let discontinuity_gap = discontinuity && self.span_has_data;
-        let is_gap = discontinuity_gap
+        let raw_gap = discontinuity_gap
             || matches!(
                 relation,
                 PositionRelation::Jump(_) | PositionRelation::BackJump
             );
+        // Realtek/Windows WASAPI loopback frequently resets device_pos backwards (BackJump)
+        // or sets DATA_DISCONTINUITY with 0 dropped frames and 0ms actual QPC gap during
+        // continuous playback. Only treat that as spurious jitter when relation is NOT a
+        // forward Jump(dropped > 0) AND trusted QPC proves < 50ms wall-clock gap.
+        let spurious_zero_ms_jitter = raw_gap
+            && !matches!(relation, PositionRelation::Jump(dropped) if dropped > 0)
+            && match (packet_qpc, self.prev_qpc_end_100ns) {
+                (Some(qpc), Some(prev_end)) => {
+                    qpc.saturating_sub(prev_end) < 50 * HUNDRED_NS_PER_MS as u64
+                }
+                _ => false,
+            };
+        let is_gap = raw_gap && !spurious_zero_ms_jitter;
+
+        if spurious_zero_ms_jitter {
+            if let (Some(qpc), Some(pos)) = (packet_qpc, packet_pos) {
+                self.anchor_qpc100 = Some(qpc);
+                self.anchor_pos = Some(pos);
+            }
+        }
 
         if is_gap {
             let dropped_frames = match relation {
