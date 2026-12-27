@@ -299,7 +299,6 @@ onUnmounted(() => {
                 class="btn-link-inline"
                 type="button"
                 :disabled="importCancelling"
-                :aria-label="`取消${backgroundTaskTitle}`"
                 @click="cancelBackgroundTask"
               >
                 {{ importCancelling ? "正在取消…" : importCancelFailed ? "重试取消" : "取消" }}

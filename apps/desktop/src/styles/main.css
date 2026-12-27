@@ -201,7 +201,6 @@ textarea {
 
 html {
   caret-color: var(--teal-ring);
-  scrollbar-color: var(--line-strong) transparent;
 }
 
 .num {
@@ -5216,7 +5215,7 @@ html {
   justify-content: center;
   gap: 8px;
   padding: 12px;
-  color: var(--muted);
+  color: var(--ink-2);
   font-size: 0.8125rem;
   text-align: center;
 }
@@ -5598,23 +5597,29 @@ html {
 
   html {
     caret-color: auto;
-    scrollbar-color: auto;
   }
 
   .input:focus-visible,
   .select:focus-visible,
-  .textarea:focus-visible {
+  .textarea:focus-visible,
+  .nav-item:focus-visible,
+  .note-list-item:focus-visible,
+  .segmented-item:focus-visible {
     outline: 2px solid Highlight;
-    outline-offset: 1px;
+    outline-offset: 2px;
   }
 
   .nav-item.active,
   .nav-item[aria-current="page"],
-  .note-list-item[aria-current="true"],
   .segmented-item.active,
   .segmented-item[aria-selected="true"],
   .segmented-item[aria-pressed="true"] {
-    outline: 2px solid Highlight;
-    outline-offset: -2px;
+    border-bottom: 2px solid Highlight;
+  }
+
+  .note-list-item[aria-current="true"],
+  .note-list-item.selected,
+  .note-list-item.checked {
+    border-color: Highlight;
   }
 }

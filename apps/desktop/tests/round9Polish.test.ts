@@ -258,7 +258,7 @@ describe("round 9 polish regressions", () => {
     await nextTick();
     expect(ai.importingVideo).toBe(true);
 
-    const cancel = () => wrapper.find('.sidebar-task-card button[aria-label^="取消"]');
+    const cancel = () => wrapper.find(".sidebar-task-card .sidebar-task-foot button");
     expect(cancel().text()).toBe("取消");
     await cancel().trigger("click");
     await flushPromises();

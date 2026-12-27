@@ -492,10 +492,41 @@ async function loadEarlier(): Promise<void> {
   }
 }
 
+const overwriteFlowOpen = computed(() =>
+  Boolean(session.pendingOverwrite || session.exportFailure),
+);
+let exportFocusCandidate: HTMLButtonElement | null = null;
+let overwriteOpenedFromExport = false;
+watch(overwriteFlowOpen, (open) => {
+  if (open) {
+    if (exportFocusCandidate) overwriteOpenedFromExport = true;
+    return;
+  }
+  if (!overwriteOpenedFromExport) return;
+  void nextTick(() => {
+    if (overwriteFlowOpen.value) return;
+    overwriteOpenedFromExport = false;
+    exportFocusCandidate = null;
+    const el = exportButtonEl.value;
+    if (el && el.isConnected && !el.disabled) el.focus();
+  });
+});
+
+function disarmExportFocusIfNoDialog(): void {
+  if (!overwriteFlowOpen.value && !overwriteOpenedFromExport) {
+    exportFocusCandidate = null;
+  }
+}
+
 async function exportLive(format: ExportFormat): Promise<void> {
+  exportFocusCandidate = exportButtonEl.value;
+  overwriteOpenedFromExport = false;
   showExportMenu.value = false;
   const id = session.sessionId;
-  if (!id) return;
+  if (!id) {
+    disarmExportFocusIfNoDialog();
+    return;
+  }
   exportingFormat.value = format;
   try {
     await session.exportSession(id, format, {
@@ -506,6 +537,7 @@ async function exportLive(format: ExportFormat): Promise<void> {
     app.pushToast(`导出失败：${toAppError(e).message}`, "error");
   } finally {
     exportingFormat.value = null;
+    disarmExportFocusIfNoDialog();
   }
 }
 

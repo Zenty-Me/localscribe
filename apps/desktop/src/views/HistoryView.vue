@@ -40,6 +40,7 @@ const searchInputEl = ref<HTMLInputElement | null>(null);
 const detailMode = ref<DetailMode>("transcript");
 let pendingTargetMode: DetailMode | null = null;
 let pendingTargetSessionId: string | null = null;
+let autoSelectModeAllowed = true;
 let unregisterMenuEscape: (() => void) | null = null;
 const autoStartCounter = ref(0);
 const highlightedSegmentId = ref<string | null>(null);
@@ -47,6 +48,7 @@ const highlightedSegmentId = ref<string | null>(null);
 const showListMenu = ref(false);
 const showExportMenu = ref(false);
 const exportButtonEl = ref<HTMLButtonElement | null>(null);
+const moreButtonEl = ref<HTMLButtonElement | null>(null);
 const showExportOriginal = ref(false);
 const showMoreMenu = ref(false);
 
@@ -193,7 +195,8 @@ watch(searchInput, (value) => {
 
 watch(
   () => history.selectedSessionId,
-  (id) => {
+  (id, previousId) => {
+    if (id !== previousId) autoSelectModeAllowed = true;
     if (pendingTargetSessionId !== null && id !== pendingTargetSessionId) {
       pendingTargetMode = null;
       pendingTargetSessionId = null;
@@ -210,7 +213,11 @@ watch(
 
 watch(
   () => [history.selectedSessionId, history.snapshotSession?.id ?? null, history.loadingDetail] as const,
-  async ([id, snapshotId, loading]) => {
+  async ([id, snapshotId, loading], _previous, onCleanup) => {
+    let cancelled = false;
+    onCleanup(() => {
+      cancelled = true;
+    });
     if (!id || loading || snapshotId !== id) return;
     let loaded: SessionNoteRow[] = [];
     try {
@@ -218,20 +225,87 @@ watch(
     } catch {
       loaded = ai.notesForSession(id);
     }
-    if (history.selectedSessionId !== id || history.snapshotSession?.id !== id) return;
+    if (
+      cancelled ||
+      history.selectedSessionId !== id ||
+      history.snapshotSession?.id !== id
+    ) {
+      return;
+    }
     if (pendingTargetMode !== null && pendingTargetSessionId === id) {
       detailMode.value = pendingTargetMode;
       pendingTargetMode = null;
       pendingTargetSessionId = null;
       return;
     }
-    // Smart default: show AI Note straight away if this recording already has one!
-    if (detailMode.value !== "split") {
+    // Smart default only when the user has not chosen a tab or started editing.
+    if (autoSelectModeAllowed && detailMode.value !== "split") {
       const notesFailed = Boolean(ai.notesErrorBySession[id]);
       detailMode.value = !notesFailed && (loaded.length > 0 || isGeneratingSelected.value) ? "ai" : "transcript";
     }
   },
 );
+
+const overwriteFlowOpen = computed(() =>
+  Boolean(
+    session.pendingOverwrite ||
+      session.exportFailure ||
+      ai.pendingNoteOverwrite ||
+      ai.noteExportFailure,
+  ),
+);
+let exportFocusCandidate: HTMLButtonElement | null = null;
+let overwriteOpenedFromExport = false;
+watch(overwriteFlowOpen, (open) => {
+  if (open) {
+    if (exportFocusCandidate) overwriteOpenedFromExport = true;
+    return;
+  }
+  if (!overwriteOpenedFromExport) return;
+  void nextTick(() => {
+    if (overwriteFlowOpen.value) return;
+    overwriteOpenedFromExport = false;
+    exportFocusCandidate = null;
+    const el = exportButtonEl.value;
+    if (el && el.isConnected && !el.disabled) el.focus();
+  });
+});
+
+let deleteFocusCandidate: HTMLButtonElement | null = null;
+let deleteOpenedFromMenu = false;
+watch(
+  () => Boolean(deleteTarget.value),
+  (open) => {
+    if (open) {
+      if (deleteFocusCandidate) deleteOpenedFromMenu = true;
+      return;
+    }
+    if (!deleteOpenedFromMenu) return;
+    void nextTick(() => {
+      if (deleteTarget.value) return;
+      deleteOpenedFromMenu = false;
+      deleteFocusCandidate = null;
+      const el = moreButtonEl.value;
+      if (el && el.isConnected && !el.disabled) el.focus();
+    });
+  },
+);
+
+function chooseDetailMode(mode: DetailMode): void {
+  autoSelectModeAllowed = false;
+  detailMode.value = mode;
+}
+
+function armExportFocusReturn(): void {
+  exportFocusCandidate = exportButtonEl.value;
+  overwriteOpenedFromExport = false;
+}
+
+function disarmExportFocusIfNoDialog(): void {
+  if (!overwriteFlowOpen.value && !overwriteOpenedFromExport) {
+    exportFocusCandidate = null;
+  }
+}
 
 watch(
   () => showListMenu.value || showExportMenu.value || showMoreMenu.value,
@@ -568,20 +642,33 @@ function copyActiveNoteMarkdown(): void {
 }
 
 async function exportActiveNoteFile(): Promise<void> {
+  armExportFocusReturn();
   closeAllMenus();
   const note = activeNote.value;
-  if (!note) return;
+  if (!note) {
+    disarmExportFocusIfNoDialog();
+    return;
+  }
   if (ai.hasUnsavedDraft(note.note_id)) {
+    disarmExportFocusIfNoDialog();
     app.pushToast("有未保存的源码修改，请先保存或取消后再导出笔记", "warning");
     return;
   }
-  await ai.exportNote(note);
+  try {
+    await ai.exportNote(note);
+  } finally {
+    disarmExportFocusIfNoDialog();
+  }
 }
 
 async function exportFormat(format: ExportFormat): Promise<void> {
+  armExportFocusReturn();
   closeAllMenus();
   const id = history.selectedSessionId;
-  if (!id) return;
+  if (!id) {
+    disarmExportFocusIfNoDialog();
+    return;
+  }
   exportingFormat.value = format;
   try {
     await session.exportSession(id, format, {
@@ -593,6 +680,7 @@ async function exportFormat(format: ExportFormat): Promise<void> {
     app.pushToast(`导出失败：${summary.title}`, "error");
   } finally {
     exportingFormat.value = null;
+    disarmExportFocusIfNoDialog();
   }
 }
 
@@ -684,6 +772,7 @@ function retryDetail(): void {
 }
 
 function startEdit(segment: SegmentRow): void {
+  autoSelectModeAllowed = false;
   editingId.value = segment.segment_id;
   editText.value = segment.text;
   editError.value = null;
@@ -767,11 +856,14 @@ async function selectRevision(rev: number): Promise<void> {
 }
 
 function askDelete(entry: SessionRow): void {
+  const anchor = moreButtonEl.value;
   closeAllMenus();
   if (isSessionActive(entry)) {
     app.pushToast("正在录音的记录不能删除，请先停止录音", "info");
     return;
   }
+  deleteFocusCandidate = anchor;
+  deleteOpenedFromMenu = false;
   deleteTarget.value = entry;
 }
 
@@ -1071,7 +1163,7 @@ async function confirmDelete(): Promise<void> {
                 class="segmented-item"
                 :class="{ active: detailMode === 'ai' }"
                 :aria-selected="detailMode === 'ai'"
-                @click="detailMode = 'ai'"
+                @click="chooseDetailMode('ai')"
               >
                 <span v-if="isGeneratingSelected" class="status-dot dot-live" aria-hidden="true"></span>
                 <span>AI 笔记</span>
@@ -1082,7 +1174,7 @@ async function confirmDelete(): Promise<void> {
                 class="segmented-item"
                 :class="{ active: detailMode === 'transcript' }"
                 :aria-selected="detailMode === 'transcript'"
-                @click="detailMode = 'transcript'"
+                @click="chooseDetailMode('transcript')"
               >
                 <span>原文</span>
               </button>
@@ -1092,7 +1184,7 @@ async function confirmDelete(): Promise<void> {
                 class="segmented-item"
                 :class="{ active: detailMode === 'split' }"
                 :aria-selected="detailMode === 'split'"
-                @click="detailMode = 'split'"
+                @click="chooseDetailMode('split')"
               >
                 <span>对照</span>
               </button>
@@ -1181,6 +1273,7 @@ async function confirmDelete(): Promise<void> {
 
             <div class="menu-anchor" @click.stop>
               <button
+                ref="moreButtonEl"
                 class="icon-btn"
                 type="button"
                 title="更多操作"
