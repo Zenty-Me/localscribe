@@ -79,6 +79,7 @@ fn probe_model_set_propagates_runtime_missing() {
         arch: localscribe_protocol::ModelArch::StreamingParaformer,
         version: "1".into(),
         precision: Precision::Int8,
+        conv_frontend: PathBuf::new(),
         encoder: tmp.path().join("encoder.onnx"),
         decoder: tmp.path().join("decoder.onnx"),
         tokens: tmp.path().join("tokens.txt"),

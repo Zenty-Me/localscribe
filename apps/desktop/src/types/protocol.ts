@@ -87,7 +87,7 @@ export interface DeviceInfo {
 }
 
 export type Precision = "int8" | "fp32";
-export type InferenceBackend = "cpu" | "mock";
+export type InferenceBackend = "cpu" | "cuda" | "mock";
 
 export interface RuntimeFileStatus {
   name: string;
@@ -108,8 +108,8 @@ export interface RuntimeStatus {
   error: string | null;
 }
 
-export type ModelArch = "streaming_paraformer" | "sense_voice" | "whisper";
-export type ModelFileRole = "encoder" | "decoder" | "model" | "tokens";
+export type ModelArch = "streaming_paraformer" | "sense_voice" | "whisper" | "qwen3_asr";
+export type ModelFileRole = "encoder" | "decoder" | "model" | "conv_frontend" | "tokenizer" | "tokens";
 
 export interface ModelFileSpec {
   role: ModelFileRole;

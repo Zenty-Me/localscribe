@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import { useAppStore } from "@/stores/app";
+import { backendDisplayLabel } from "@/services/format";
 
 const app = useAppStore();
 const checking = ref(false);
@@ -107,7 +108,7 @@ onMounted(() => {
           <div class="kv">
             <span class="kv-label">后端标识</span>
             <span class="kv-value">
-              {{ runtime.backend === "cpu" ? "CPU · 仅存文字" : "Mock · 仅存文字（测试后端）" }}
+              {{ backendDisplayLabel(runtime.backend) }}
             </span>
           </div>
           <div class="kv kv-wide">
@@ -266,7 +267,7 @@ onMounted(() => {
           <li>
             系统播放音频的采集、语音活动检测（VAD）、语音识别（ASR）与转写持久化全部在本机完成。
           </li>
-          <li>仅保存识别文字与必要元数据，不保留原始音频；后端标识为「CPU · 仅存文字」。</li>
+          <li>仅保存识别文字与必要元数据，不保留原始音频；检测到本机 NVIDIA CUDA GPU 时自动启用 GPU 加速，否则回退 CPU。</li>
           <li>
             音频与转写文字不会上传到任何服务器；仅在你主动确认在线下载模型时访问所选模型来源。
           </li>

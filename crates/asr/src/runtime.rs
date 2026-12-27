@@ -26,27 +26,76 @@ pub const EXPECTED_ORT_VERSION: &str = "1.28.2";
 pub const SHERPA_DLL: &str = "sherpa-onnx-c-api.dll";
 pub const ORT_DLL: &str = "onnxruntime.dll";
 pub const ORT_PROVIDERS_DLL: &str = "onnxruntime_providers_shared.dll";
+pub const ORT_CUDA_PROVIDER_DLL: &str = "onnxruntime_providers_cuda.dll";
 pub const SILERO_VAD_MODEL: &str = "silero_vad.onnx";
 
-/// Canonical file list with expected SHA-256 hashes.
-pub const RUNTIME_FILES: [(&str, &str); 4] = [
+/// Canonical core runtime file list with accepted SHA-256 hashes (CPU release or CUDA 12 release).
+pub const RUNTIME_FILES: [(&str, &[&str]); 4] = [
     (
         SHERPA_DLL,
-        "7040c4df0b2ef8aceed05e63e5ed97fc23377122b84a6b86798695f879dac57e",
+        &[
+            // sherpa-onnx v2.0.4 win-x64 CPU MT Release no-tts
+            "7040c4df0b2ef8aceed05e63e5ed97fc23377122b84a6b86798695f879dac57e",
+            // sherpa-onnx v2.0.4 win-x64 CUDA 12.x + cuDNN 9.x + ORT 1.28.2
+            "df2c0a96fb3d3368b1dde6d7f310cc9c98db2bb026499157f103f6e0219f9dce",
+        ],
     ),
     (
         ORT_DLL,
-        "7f66f939a881baf4f46a2216496798edf4a1429878b646d12674aa62f27d8a25",
+        &[
+            // ORT 1.28.2 CPU
+            "7f66f939a881baf4f46a2216496798edf4a1429878b646d12674aa62f27d8a25",
+            // ORT 1.28.2 CUDA 12
+            "f202b5c9b0025993996d60f5b528cdb92ad12aa9b709b12a8089bb3403da30bd",
+        ],
     ),
     (
         ORT_PROVIDERS_DLL,
-        "551d0e1fe4c227d8542314ba718d52f4379e0c7bfe729a37c59833a884e27b4d",
+        &[
+            // ORT 1.28.2 CPU providers shared
+            "551d0e1fe4c227d8542314ba718d52f4379e0c7bfe729a37c59833a884e27b4d",
+            // ORT 1.28.2 CUDA 12 providers shared
+            "f55a8a6216a63c5678f0ccca531403fd34e7325e0b43c771e134a3898c3e5120",
+        ],
     ),
     (
         SILERO_VAD_MODEL,
-        "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31",
+        &["f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"],
     ),
 ];
+
+/// Register `dir` with the Windows DLL loader search order so ONNX Runtime's
+/// dynamic `LoadLibrary("onnxruntime_providers_cuda.dll")` and cuDNN 9 sub-DLLs
+/// resolve directly from our portable `native/win-x64/` directory without needing
+/// a system-wide CUDA Toolkit installation or global PATH modifications.
+#[cfg(windows)]
+fn register_dll_search_dir(dir: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetDllDirectoryW(lp_path_name: *const u16) -> i32;
+    }
+    let wide: Vec<u16> = dir
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let _ = SetDllDirectoryW(wide.as_ptr());
+    }
+}
+
+#[cfg(not(windows))]
+fn register_dll_search_dir(_dir: &Path) {}
+
+fn cuda_runtime_files_present(dir: &Path) -> bool {
+    let has_provider = dir.join(ORT_CUDA_PROVIDER_DLL).is_file();
+    let has_driver = Path::new(r"C:\Windows\System32\nvcuda.dll").is_file();
+    let has_cuda_libs = dir.join("cudart64_12.dll").is_file()
+        && dir.join("cublas64_12.dll").is_file()
+        && dir.join("cublasLt64_12.dll").is_file();
+    has_provider && has_driver && has_cuda_libs
+}
 
 static RUNTIME: Mutex<Option<Arc<NativeRuntime>>> = Mutex::new(None);
 // Kept alive even if a later step of `init_or_get` fails, so a retry after fixing
@@ -60,6 +109,7 @@ pub struct NativeRuntime {
     _ort_lib: Library,
     sherpa_version: String,
     ort_version: String,
+    cuda_available: bool,
 }
 
 impl NativeRuntime {
@@ -85,14 +135,16 @@ impl NativeRuntime {
         let mut mismatched = Vec::new();
         let mut read_errors = Vec::new();
 
-        for (name, expected) in RUNTIME_FILES {
+        for (name, expected_hashes) in RUNTIME_FILES {
             let full = dir.join(name);
             let present = full.is_file();
             let mut hash_ok = false;
             if present {
                 match sha256_file(&full) {
                     Ok(actual) => {
-                        hash_ok = actual.eq_ignore_ascii_case(expected);
+                        hash_ok = expected_hashes
+                            .iter()
+                            .any(|expected| actual.eq_ignore_ascii_case(expected));
                         if !hash_ok {
                             mismatched.push(name);
                         }
@@ -110,11 +162,17 @@ impl NativeRuntime {
             });
         }
 
-        let (sherpa_version, ort_version) = RUNTIME
+        let (sherpa_version, ort_version, loaded_cuda) = RUNTIME
             .lock()
             .as_ref()
-            .map(|r| (Some(r.sherpa_version.clone()), Some(r.ort_version.clone())))
-            .unwrap_or((None, None));
+            .map(|r| {
+                (
+                    Some(r.sherpa_version.clone()),
+                    Some(r.ort_version.clone()),
+                    Some(r.cuda_available),
+                )
+            })
+            .unwrap_or((None, None, None));
 
         let mut problems = Vec::new();
         if !missing.is_empty() {
@@ -127,6 +185,11 @@ impl NativeRuntime {
             problems.push(format!("unreadable: {}", read_errors.join(", ")));
         }
         let ready = problems.is_empty();
+        let backend = if ready && loaded_cuda.unwrap_or_else(|| cuda_runtime_files_present(dir)) {
+            InferenceBackend::Cuda
+        } else {
+            InferenceBackend::Cpu
+        };
 
         RuntimeStatus {
             ready,
@@ -135,7 +198,7 @@ impl NativeRuntime {
             ort_version,
             expected_sherpa_version: EXPECTED_SHERPA_VERSION.to_string(),
             expected_ort_version: EXPECTED_ORT_VERSION.to_string(),
-            backend: InferenceBackend::Cpu,
+            backend,
             files,
             error: (!problems.is_empty()).then(|| problems.join("; ")),
         }
@@ -169,12 +232,18 @@ impl NativeRuntime {
         )
     }
 
-    /// Create the appropriate real ASR engine for `model_set.arch` (SenseVoice, Whisper, or Paraformer).
+    /// Whether CUDA 12 GPU acceleration is loaded and available in this runtime.
+    pub fn cuda_available(&self) -> bool {
+        self.cuda_available
+    }
+
+    /// Create the appropriate real ASR engine for `model_set.arch`, automatically using
+    /// CUDA GPU when available and falling back cleanly to CPU otherwise.
     pub fn create_asr_engine(
         &self,
         model_set: &ModelSet,
         num_threads: u16,
-    ) -> AppResult<Box<dyn localscribe_protocol::StreamingAsrEngine + Send>> {
+    ) -> AppResult<(Box<dyn localscribe_protocol::StreamingAsrEngine + Send>, InferenceBackend)> {
         match model_set.arch {
             localscribe_protocol::ModelArch::StreamingParaformer => {
                 struct SendParaformer(ParaformerEngine);
@@ -197,17 +266,19 @@ impl NativeRuntime {
                     }
                 }
                 let engine = self.create_paraformer(model_set, num_threads)?;
-                Ok(Box::new(SendParaformer(engine)))
+                Ok((Box::new(SendParaformer(engine)), InferenceBackend::Cpu))
             }
             localscribe_protocol::ModelArch::SenseVoice
-            | localscribe_protocol::ModelArch::Whisper => {
-                let engine = crate::offline::OfflineAsrEngine::new(
+            | localscribe_protocol::ModelArch::Whisper
+            | localscribe_protocol::ModelArch::Qwen3Asr => {
+                let (engine, backend) = crate::offline::OfflineAsrEngine::new(
                     self.api,
                     &self.env,
                     model_set,
                     num_threads,
+                    self.cuda_available,
                 )?;
-                Ok(Box::new(engine))
+                Ok((Box::new(engine), backend))
             }
         }
     }
@@ -215,7 +286,7 @@ impl NativeRuntime {
     fn load(dir: &Path) -> AppResult<NativeRuntime> {
         let mut missing = Vec::new();
         let mut mismatched = Vec::new();
-        for (name, expected) in RUNTIME_FILES {
+        for (name, expected_hashes) in RUNTIME_FILES {
             let full = dir.join(name);
             if !full.is_file() {
                 missing.push(name);
@@ -228,7 +299,10 @@ impl NativeRuntime {
                     format!("cannot read {}: {err}", full.display()),
                 )
             })?;
-            if !actual.eq_ignore_ascii_case(expected) {
+            if !expected_hashes
+                .iter()
+                .any(|expected| actual.eq_ignore_ascii_case(expected))
+            {
                 mismatched.push(name);
             }
         }
@@ -247,14 +321,22 @@ impl NativeRuntime {
             ));
         }
 
+        let abs_dir = absolute(dir.to_path_buf())?;
         let c_api_path = absolute(dir.join(SHERPA_DLL))?;
         let ort_path = absolute(dir.join(ORT_DLL))?;
+        let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
+
+        let cuda_available = cuda_runtime_files_present(&abs_dir);
+        if cuda_available {
+            // Let Windows resolve onnxruntime_providers_cuda.dll + CUDA 12 / cuDNN 9 DLLs
+            // lazily on demand directly from `runtime_dir` (fast startup, no eager 1.5GB load).
+            register_dll_search_dir(&abs_dir);
+        }
 
         // Strict order: initialize ONNX Runtime first, then load the sherpa C API
         // so ONNX Runtime is already resident when c-api resolves its imports.
         let env = ensure_ort_env(&ort_path)?;
 
-        let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
         let ort_lib = unsafe { Library::load_with_flags(&ort_path, flags) }
             .map_err(|err| map_load_error(&ort_path, &err))?;
         let sherpa_lib = unsafe { Library::load_with_flags(&c_api_path, flags) }
@@ -293,6 +375,7 @@ impl NativeRuntime {
             _ort_lib: ort_lib,
             sherpa_version,
             ort_version,
+            cuda_available,
         })
     }
 }

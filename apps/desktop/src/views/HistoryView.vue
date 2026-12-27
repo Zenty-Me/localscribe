@@ -5,6 +5,7 @@ import { useHistoryStore } from "@/stores/history";
 import { useSessionStore } from "@/stores/session";
 import { toAppError } from "@/services/errors";
 import {
+  backendDisplayLabel,
   cutReasonLabel,
   formatDateTime,
   formatTimestamp,
@@ -296,11 +297,7 @@ async function confirmDelete(): Promise<void> {
                   {{ precisionLabel(history.snapshotSession.precision) }}
                 </span>
                 <span class="badge badge-neutral">
-                  {{
-                    history.snapshotSession.backend === "cpu"
-                      ? "CPU · 仅存文字"
-                      : "Mock · 仅存文字"
-                  }}
+                  {{ backendDisplayLabel(history.snapshotSession.backend) }}
                 </span>
                 <span class="badge badge-neutral num">
                   {{ history.snapshotSession.segment_count }} 段 · 缺口

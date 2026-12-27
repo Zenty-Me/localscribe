@@ -1343,6 +1343,12 @@ impl StreamingAsrEngine for SpeedCompensatedAsr {
         self.raw_utterance
             .extend_from_slice(&samples[..samples.len().min(rem)]);
 
+        // For LLM-based engines (e.g. Qwen3-ASR) under sped-up playback, skip redundant
+        // chunked partial decodes and decode the whole seamlessly WSOLA-stretched sentence once on finish().
+        if self.inner.skip_sped_up_partials() {
+            return Ok(None);
+        }
+
         self.pending.extend_from_slice(samples);
         const CHUNK: usize = 12_800; // 0.8s @ 16kHz for fewer partial seam boundaries
         let mut latest = None;

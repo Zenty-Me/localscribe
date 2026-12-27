@@ -78,8 +78,7 @@ impl AppState {
             let runtime_dir = runtime_dir.clone();
             Arc::new(move |set: &ModelSet, threads: u16| {
                 let runtime = NativeRuntime::init_or_get(&runtime_dir)?;
-                let engine = runtime.create_asr_engine(set, threads)?;
-                Ok((engine, InferenceBackend::Cpu))
+                runtime.create_asr_engine(set, threads)
             })
         };
 

@@ -64,6 +64,7 @@ fn real_runtime_loads_and_silero_vad_scores_windows() {
         arch: localscribe_protocol::ModelArch::StreamingParaformer,
         version: "1".into(),
         precision: Precision::Int8,
+        conv_frontend: PathBuf::new(),
         encoder: dir.join("missing-encoder.onnx"),
         decoder: dir.join("missing-decoder.onnx"),
         tokens: dir.join("missing-tokens.txt"),

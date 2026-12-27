@@ -24,7 +24,7 @@ pub fn probe_model_set(runtime_dir: &Path, model_set: &ModelSet) -> AppResult<()
     let rt = NativeRuntime::init_or_get(runtime_dir)?;
     let mut vad = rt.create_silero_vad(&model_set.vad)?;
     let _ = vad.score(&[0.0; VAD_WINDOW_SAMPLES])?;
-    let mut asr = rt.create_asr_engine(model_set, 2)?;
+    let (mut asr, _backend) = rt.create_asr_engine(model_set, 2)?;
     asr.warmup()?;
     Ok(())
 }

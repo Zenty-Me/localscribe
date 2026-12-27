@@ -24,6 +24,7 @@ impl Precision {
 #[serde(rename_all = "snake_case")]
 pub enum InferenceBackend {
     Cpu,
+    Cuda,
     Mock,
 }
 
@@ -69,6 +70,13 @@ pub trait StreamingAsrEngine {
     fn finish_with_audio(&mut self, _samples: &[f32]) -> Option<AppResult<Option<String>>> {
         None
     }
+
+    /// True for autoregressive LLM-based recognizers (e.g. Qwen3-ASR) where redundant
+    /// chunked partial decodes during sped-up playback hurt throughput; when true,
+    /// `SpeedCompensatedAsr` buffers the utterance and decodes once cleanly on `finish()`.
+    fn skip_sped_up_partials(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -78,6 +86,7 @@ pub enum ModelArch {
     StreamingParaformer,
     SenseVoice,
     Whisper,
+    Qwen3Asr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +95,8 @@ pub enum ModelFileRole {
     Encoder,
     Decoder,
     Model,
+    ConvFrontend,
+    Tokenizer,
     Tokens,
 }
 
@@ -143,6 +154,8 @@ pub struct ModelSet {
     pub arch: ModelArch,
     pub version: String,
     pub precision: Precision,
+    #[serde(default)]
+    pub conv_frontend: PathBuf,
     pub encoder: PathBuf,
     pub decoder: PathBuf,
     pub tokens: PathBuf,

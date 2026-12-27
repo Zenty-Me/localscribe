@@ -2,7 +2,8 @@ use std::ffi::{CStr, CString};
 use std::path::Path;
 
 use localscribe_protocol::{
-    AppError, AppResult, ErrorCode, ModelArch, ModelSet, Stage, StreamingAsrEngine,
+    AppError, AppResult, ErrorCode, InferenceBackend, ModelArch, ModelSet, Stage,
+    StreamingAsrEngine,
 };
 use ort::environment::Environment;
 
@@ -11,7 +12,7 @@ use crate::ffi::{
 };
 
 /// Sliding-window real-time adapter over sherpa-onnx non-streaming (bidirectional) recognizers
-/// such as SenseVoice (built-in zh/en punctuation + ITN, ultra-fast CPU) and Whisper Turbo.
+/// such as Qwen3-ASR 0.6B, Whisper Large-v3-Turbo, and SenseVoice-Small.
 ///
 /// Accumulates the current VAD utterance, periodically runs full-context bidirectional decoding
 /// for live partial previews, and performs one final full-utterance decode on `finish()`.
@@ -20,9 +21,11 @@ pub struct OfflineAsrEngine {
     _env: Environment,
     recognizer: *const SherpaOnnxOfflineRecognizer,
     arch: ModelArch,
+    backend: InferenceBackend,
     buf: Vec<f32>,
     active: bool,
     samples_since_partial: usize,
+    partials_emitted: usize,
     last_text: String,
 }
 
@@ -35,48 +38,21 @@ impl OfflineAsrEngine {
         env: &Environment,
         model_set: &ModelSet,
         num_threads: u16,
-    ) -> AppResult<Self> {
+        prefer_cuda: bool,
+    ) -> AppResult<(Self, InferenceBackend)> {
         ensure_non_empty_file("encoder/model", &model_set.encoder)?;
-        ensure_non_empty_file("tokens", &model_set.tokens)?;
-        if model_set.arch == ModelArch::Whisper {
-            ensure_non_empty_file("decoder", &model_set.decoder)?;
-        }
-
-        let encoder_c = path_cstring("encoder/model", &model_set.encoder)?;
-        let decoder_c = if model_set.arch == ModelArch::Whisper {
-            Some(path_cstring("decoder", &model_set.decoder)?)
-        } else {
-            None
-        };
-        let tokens_c = path_cstring("tokens", &model_set.tokens)?;
-        let provider_c = CString::new("cpu").expect("static string");
-        let decoding_c = CString::new("greedy_search").expect("static string");
-        let sv_lang_c = CString::new("auto").expect("static string");
-        let whisper_lang_c = CString::new("zh").expect("static string");
-        let whisper_task_c = CString::new("transcribe").expect("static string");
-
-        let mut config = SherpaOnnxOfflineRecognizerConfig::default();
-        config.feat_config.sample_rate = 16_000;
-        config.feat_config.feature_dim = 80;
-        config.model_config.tokens = tokens_c.as_ptr();
-        config.model_config.num_threads = i32::from(num_threads.max(1));
-        config.model_config.provider = provider_c.as_ptr();
-        config.model_config.debug = 0;
-        config.decoding_method = decoding_c.as_ptr();
-
         match model_set.arch {
-            ModelArch::SenseVoice => {
-                config.model_config.sense_voice.model = encoder_c.as_ptr();
-                config.model_config.sense_voice.language = sv_lang_c.as_ptr();
-                config.model_config.sense_voice.use_itn = 1;
-            }
             ModelArch::Whisper => {
-                config.model_config.whisper.encoder = encoder_c.as_ptr();
-                config.model_config.whisper.decoder =
-                    decoder_c.as_ref().expect("whisper decoder").as_ptr();
-                config.model_config.whisper.language = whisper_lang_c.as_ptr();
-                config.model_config.whisper.task = whisper_task_c.as_ptr();
-                config.model_config.whisper.tail_paddings = -1;
+                ensure_non_empty_file("decoder", &model_set.decoder)?;
+                ensure_non_empty_file("tokens", &model_set.tokens)?;
+            }
+            ModelArch::Qwen3Asr => {
+                ensure_non_empty_file("conv_frontend", &model_set.conv_frontend)?;
+                ensure_non_empty_file("decoder", &model_set.decoder)?;
+                ensure_dir_exists("tokenizer", &model_set.tokens)?;
+            }
+            ModelArch::SenseVoice => {
+                ensure_non_empty_file("tokens", &model_set.tokens)?;
             }
             ModelArch::StreamingParaformer => {
                 return Err(AppError::new(
@@ -87,7 +63,81 @@ impl OfflineAsrEngine {
             }
         }
 
-        let recognizer = unsafe { (api.create_offline_recognizer)(&config) };
+        let conv_c = if model_set.arch == ModelArch::Qwen3Asr {
+            Some(path_cstring("conv_frontend", &model_set.conv_frontend)?)
+        } else {
+            None
+        };
+        let encoder_c = path_cstring("encoder/model", &model_set.encoder)?;
+        let decoder_c = if matches!(model_set.arch, ModelArch::Whisper | ModelArch::Qwen3Asr) {
+            Some(path_cstring("decoder", &model_set.decoder)?)
+        } else {
+            None
+        };
+        let tokens_c = path_cstring("tokens/tokenizer", &model_set.tokens)?;
+        let decoding_c = CString::new("greedy_search").expect("static string");
+        let sv_lang_c = CString::new("auto").expect("static string");
+        let whisper_lang_c = CString::new("zh").expect("static string");
+        let whisper_task_c = CString::new("transcribe").expect("static string");
+        let empty_c = CString::new("").expect("static string");
+
+        let try_create = |provider_str: &str| -> *const SherpaOnnxOfflineRecognizer {
+            let provider_c = CString::new(provider_str).expect("static string");
+            let mut config = SherpaOnnxOfflineRecognizerConfig::default();
+            config.feat_config.sample_rate = 16_000;
+            config.feat_config.feature_dim = 80;
+            config.model_config.num_threads = i32::from(num_threads.max(1));
+            config.model_config.provider = provider_c.as_ptr();
+            config.model_config.debug = 0;
+            config.decoding_method = decoding_c.as_ptr();
+
+            match model_set.arch {
+                ModelArch::SenseVoice => {
+                    config.model_config.tokens = tokens_c.as_ptr();
+                    config.model_config.sense_voice.model = encoder_c.as_ptr();
+                    config.model_config.sense_voice.language = sv_lang_c.as_ptr();
+                    config.model_config.sense_voice.use_itn = 1;
+                }
+                ModelArch::Whisper => {
+                    config.model_config.tokens = tokens_c.as_ptr();
+                    config.model_config.whisper.encoder = encoder_c.as_ptr();
+                    config.model_config.whisper.decoder =
+                        decoder_c.as_ref().expect("whisper decoder").as_ptr();
+                    config.model_config.whisper.language = whisper_lang_c.as_ptr();
+                    config.model_config.whisper.task = whisper_task_c.as_ptr();
+                    config.model_config.whisper.tail_paddings = -1;
+                }
+                ModelArch::Qwen3Asr => {
+                    config.model_config.qwen3_asr.conv_frontend =
+                        conv_c.as_ref().expect("qwen3 conv_frontend").as_ptr();
+                    config.model_config.qwen3_asr.encoder = encoder_c.as_ptr();
+                    config.model_config.qwen3_asr.decoder =
+                        decoder_c.as_ref().expect("qwen3 decoder").as_ptr();
+                    config.model_config.qwen3_asr.tokenizer = tokens_c.as_ptr();
+                    config.model_config.qwen3_asr.max_total_len = 512;
+                    config.model_config.qwen3_asr.max_new_tokens = 128;
+                    config.model_config.qwen3_asr.temperature = 1e-6;
+                    config.model_config.qwen3_asr.top_p = 0.8;
+                    config.model_config.qwen3_asr.seed = 42;
+                    config.model_config.qwen3_asr.hotwords = empty_c.as_ptr();
+                }
+                ModelArch::StreamingParaformer => unreachable!(),
+            }
+
+            unsafe { (api.create_offline_recognizer)(&config) }
+        };
+
+        let (recognizer, backend) = if prefer_cuda {
+            let gpu_ptr = try_create("cuda");
+            if !gpu_ptr.is_null() {
+                (gpu_ptr, InferenceBackend::Cuda)
+            } else {
+                (try_create("cpu"), InferenceBackend::Cpu)
+            }
+        } else {
+            (try_create("cpu"), InferenceBackend::Cpu)
+        };
+
         if recognizer.is_null() {
             return Err(AppError::new(
                 ErrorCode::AsrInitFailed,
@@ -100,16 +150,21 @@ impl OfflineAsrEngine {
             ));
         }
 
-        Ok(Self {
-            api,
-            _env: env.clone(),
-            recognizer,
-            arch: model_set.arch,
-            buf: Vec::with_capacity(16_000 * 24),
-            active: false,
-            samples_since_partial: 0,
-            last_text: String::new(),
-        })
+        Ok((
+            Self {
+                api,
+                _env: env.clone(),
+                recognizer,
+                arch: model_set.arch,
+                backend,
+                buf: Vec::with_capacity(16_000 * 24),
+                active: false,
+                samples_since_partial: 0,
+                partials_emitted: 0,
+                last_text: String::new(),
+            },
+            backend,
+        ))
     }
 
     fn decode_samples(&self, samples: &[f32]) -> AppResult<String> {
@@ -163,19 +218,36 @@ impl OfflineAsrEngine {
     }
 
     fn partial_stride_samples(&self) -> usize {
+        let on_gpu = self.backend == InferenceBackend::Cuda;
         match self.arch {
             ModelArch::SenseVoice => {
-                // SenseVoice runs in ~80-150ms on CPU; refresh live preview every 0.8s
-                // (or 1.2s once utterance exceeds 8s to keep CPU utilization low).
-                if self.buf.len() > 8 * 16_000 {
+                if on_gpu {
+                    12_800 // 0.8s live preview on CUDA
+                } else if self.buf.len() > 8 * 16_000 {
                     19_200
                 } else {
                     12_800
                 }
             }
             ModelArch::Whisper => {
-                // Whisper Turbo is heavier on CPU; refresh preview every 2.5s.
-                40_000
+                if on_gpu {
+                    32_000 // 2.0s live preview on CUDA
+                } else {
+                    48_000 // 3.0s on CPU
+                }
+            }
+            ModelArch::Qwen3Asr => {
+                // Autoregressive LLM decoder: refresh preview every 3.0s (4.0s on long utterances)
+                // on CUDA so total decode RTF stays well under 0.5x even at 2.0x playback speed.
+                if on_gpu {
+                    if self.buf.len() > 8 * 16_000 {
+                        64_000 // 4.0s
+                    } else {
+                        48_000 // 3.0s
+                    }
+                } else {
+                    80_000 // 5.0s on CPU
+                }
             }
             ModelArch::StreamingParaformer => 12_800,
         }
@@ -193,6 +265,7 @@ impl StreamingAsrEngine for OfflineAsrEngine {
         self.buf.clear();
         self.active = true;
         self.samples_since_partial = 0;
+        self.partials_emitted = 0;
         self.last_text.clear();
         Ok(())
     }
@@ -215,11 +288,29 @@ impl StreamingAsrEngine for OfflineAsrEngine {
         self.buf.extend_from_slice(&samples[..take]);
         self.samples_since_partial += take;
 
+        // Autoregressive LLM decoders (Qwen3-ASR) stay far faster than real-time
+        // if we emit at most 1 live preview during long utterances (>= 5s) and reserve
+        // full GPU compute for clean whole-utterance finalization on `finish()`.
+        if self.arch == ModelArch::Qwen3Asr {
+            if self.partials_emitted >= 1 || self.buf.len() < 80_000 {
+                return Ok(None);
+            }
+            self.samples_since_partial = 0;
+            self.partials_emitted += 1;
+            let text = self.decode_samples(&self.buf)?;
+            if text.is_empty() || text == self.last_text {
+                return Ok(None);
+            }
+            self.last_text.clone_from(&text);
+            return Ok(Some(text));
+        }
+
         // Require at least 0.45s of speech before first partial to avoid single-frame noise.
         if self.buf.len() < 7_200 || self.samples_since_partial < self.partial_stride_samples() {
             return Ok(None);
         }
         self.samples_since_partial = 0;
+        self.partials_emitted += 1;
 
         let text = self.decode_samples(&self.buf)?;
         if text.is_empty() || text == self.last_text {
@@ -255,13 +346,18 @@ impl StreamingAsrEngine for OfflineAsrEngine {
         self.active = false;
         self.buf.clear();
         self.samples_since_partial = 0;
+        self.partials_emitted = 0;
         self.last_text.clear();
+    }
+
+    fn skip_sped_up_partials(&self) -> bool {
+        self.arch == ModelArch::Qwen3Asr
     }
 
     fn max_queue_frames(&self) -> usize {
         match self.arch {
-            ModelArch::SenseVoice => 150, // 3.0s @ 20ms/frame
-            ModelArch::Whisper => 300,    // 6.0s @ 20ms/frame
+            ModelArch::SenseVoice => 150,                     // 3.0s @ 20ms/frame
+            ModelArch::Whisper | ModelArch::Qwen3Asr => 500,  // 10.0s @ 20ms/frame
             ModelArch::StreamingParaformer => 25,
         }
     }
@@ -328,6 +424,24 @@ fn ensure_non_empty_file(label: &str, path: &Path) -> AppResult<()> {
             ErrorCode::ModelInvalid,
             Stage::Asr,
             format!("invalid or empty {label} file: {}", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_dir_exists(label: &str, path: &Path) -> AppResult<()> {
+    let meta = std::fs::metadata(path).map_err(|err| {
+        AppError::new(
+            ErrorCode::ModelMissing,
+            Stage::Asr,
+            format!("missing {label} directory {}: {err}", path.display()),
+        )
+    })?;
+    if !meta.is_dir() {
+        return Err(AppError::new(
+            ErrorCode::ModelInvalid,
+            Stage::Asr,
+            format!("invalid {label} directory: {}", path.display()),
         ));
     }
     Ok(())

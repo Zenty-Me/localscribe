@@ -5,6 +5,7 @@ import { useAppStore } from "@/stores/app";
 import type { ViewId } from "@/stores/app";
 import { useSessionStore } from "@/stores/session";
 import { useModelsStore } from "@/stores/models";
+import { backendDisplayLabel } from "@/services/format";
 import LiveView from "@/views/LiveView.vue";
 import HistoryView from "@/views/HistoryView.vue";
 import ModelsView from "@/views/ModelsView.vue";
@@ -176,7 +177,7 @@ onMounted(() => {
             ></span>
             <span>{{ app.runtimeReady ? "引擎就绪" : "引擎未就绪" }}</span>
           </span>
-          <span class="engine-hint">CPU · 仅存文字</span>
+          <span class="engine-hint">{{ backendDisplayLabel(app.runtime?.backend) }}</span>
         </button>
 
         <div class="sidebar-model">

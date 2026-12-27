@@ -161,13 +161,21 @@ impl ModelService {
                         ModelFileRole::Decoder,
                         ModelFileRole::Tokens,
                     ],
+                    ModelArch::Qwen3Asr => &[
+                        ModelFileRole::ConvFrontend,
+                        ModelFileRole::Encoder,
+                        ModelFileRole::Decoder,
+                        ModelFileRole::Tokenizer,
+                    ],
                 };
                 for &role in required_roles {
-                    let f = v.file(role)?;
-                    if f.name.is_empty() || f.name.contains(['/', '\\']) {
+                    let _ = v.file(role)?;
+                }
+                for f in &v.files {
+                    if !is_safe_manifest_rel_path(&f.name) {
                         return Err(err(
                             ErrorCode::ModelInvalid,
-                            "manifest file name is not a plain name",
+                            format!("manifest file name is not a safe relative path: {}", f.name),
                         ));
                     }
                 }
@@ -353,16 +361,44 @@ impl ModelService {
         variant: &VariantSpec,
         dir: &Path,
     ) -> AppResult<ModelSet> {
-        let tokens = variant.file(ModelFileRole::Tokens)?;
-        let (encoder, decoder) = match model.arch {
+        let (conv_frontend, encoder, decoder, tokens) = match model.arch {
             ModelArch::SenseVoice => {
                 let single = variant.file(ModelFileRole::Model)?;
-                (dir.join(&single.name), PathBuf::new())
+                let tok = variant.file(ModelFileRole::Tokens)?;
+                (
+                    PathBuf::new(),
+                    dir.join(&single.name),
+                    PathBuf::new(),
+                    dir.join(&tok.name),
+                )
             }
             ModelArch::StreamingParaformer | ModelArch::Whisper => {
                 let encoder = variant.file(ModelFileRole::Encoder)?;
                 let decoder = variant.file(ModelFileRole::Decoder)?;
-                (dir.join(&encoder.name), dir.join(&decoder.name))
+                let tok = variant.file(ModelFileRole::Tokens)?;
+                (
+                    PathBuf::new(),
+                    dir.join(&encoder.name),
+                    dir.join(&decoder.name),
+                    dir.join(&tok.name),
+                )
+            }
+            ModelArch::Qwen3Asr => {
+                let conv = variant.file(ModelFileRole::ConvFrontend)?;
+                let encoder = variant.file(ModelFileRole::Encoder)?;
+                let decoder = variant.file(ModelFileRole::Decoder)?;
+                let tok_file = variant.file(ModelFileRole::Tokenizer)?;
+                let tok_dir = dir
+                    .join(&tok_file.name)
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| dir.to_path_buf());
+                (
+                    dir.join(&conv.name),
+                    dir.join(&encoder.name),
+                    dir.join(&decoder.name),
+                    tok_dir,
+                )
             }
         };
         Ok(ModelSet {
@@ -370,9 +406,10 @@ impl ModelService {
             arch: model.arch,
             version: model.version.clone(),
             precision: variant.precision,
+            conv_frontend,
             encoder,
             decoder,
-            tokens: dir.join(&tokens.name),
+            tokens,
             vad: self.vad_path.clone(),
         })
     }
@@ -482,6 +519,10 @@ impl ModelService {
             let mut input = File::open(&src)
                 .map_err(|e| import_err(format!("open {} failed: {e}", spec.name)))?;
             let dst = staging_dir.join(&spec.name);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| import_err(format!("create staging dir for {} failed: {e}", spec.name)))?;
+            }
             let mut output = File::create(&dst)
                 .map_err(|e| import_err(format!("create {} failed: {e}", spec.name)))?;
             let mut hasher = Sha256::new();
@@ -579,6 +620,10 @@ impl ModelService {
                 return Err(import_err(format!("{} exceeds manifest size", spec.name)));
             }
             let dst = staging_dir.join(&spec.name);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| import_err(format!("create staging dir for {} failed: {e}", spec.name)))?;
+            }
             let mut output = File::create(&dst)
                 .map_err(|e| import_err(format!("create staging {} failed: {e}", spec.name)))?;
             let mut hasher = Sha256::new();
@@ -676,6 +721,10 @@ impl ModelService {
                 ));
             }
             let dst = staging_dir.join(&spec.name);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| io_err(ErrorCode::ModelDownloadFailed, e))?;
+            }
             let mut output =
                 File::create(&dst).map_err(|e| io_err(ErrorCode::ModelDownloadFailed, e))?;
             let mut hasher = Sha256::new();
@@ -1251,6 +1300,19 @@ fn emit(
         message: message.map(str::to_string),
         error: error.map(str::to_string),
     });
+}
+
+fn is_safe_manifest_rel_path(name: &str) -> bool {
+    if name.is_empty() || name.contains('\\') || name.starts_with('/') || name.ends_with('/') {
+        return false;
+    }
+    let parts: Vec<&str> = name.split('/').collect();
+    if parts.len() > 2 {
+        return false;
+    }
+    parts
+        .iter()
+        .all(|p| !p.is_empty() && *p != "." && *p != ".." && !p.contains(':'))
 }
 
 fn state_from_progress(p: &ModelProgress) -> ModelJobState {

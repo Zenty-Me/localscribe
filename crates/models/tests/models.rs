@@ -217,12 +217,16 @@ fn embedded_manifest_parses_expected_sizes() {
     let fx = Fixture::new();
     let service = ModelService::new(fx.models_dir.clone(), fx.vad_path.clone(), None).unwrap();
     let catalog = service.list_models().unwrap();
-    assert_eq!(catalog.len(), 3);
+    assert_eq!(catalog.len(), 4);
     assert_eq!(
         catalog[0].id,
+        "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25"
+    );
+    assert_eq!(
+        catalog[1].id,
         "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
     );
-    assert_eq!(catalog[1].id, "sherpa-onnx-whisper-turbo");
+    assert_eq!(catalog[2].id, "sherpa-onnx-whisper-turbo");
     let model = catalog
         .iter()
         .find(|m| m.id == "sherpa-onnx-streaming-paraformer-bilingual-zh-en")

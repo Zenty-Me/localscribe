@@ -52,9 +52,10 @@ pub fn run_probe_subprocess(
         ModelArch::StreamingParaformer => "streaming_paraformer",
         ModelArch::SenseVoice => "sense_voice",
         ModelArch::Whisper => "whisper",
+        ModelArch::Qwen3Asr => "qwen3_asr",
     };
-    let mut child = Command::new(&exe)
-        .arg("--probe-model")
+    let mut cmd = Command::new(&exe);
+    cmd.arg("--probe-model")
         .arg("--arch")
         .arg(arch_str)
         .arg("--runtime-dir")
@@ -66,7 +67,11 @@ pub fn run_probe_subprocess(
         .arg("--tokens")
         .arg(&set.tokens)
         .arg("--vad")
-        .arg(&set.vad)
+        .arg(&set.vad);
+    if !set.conv_frontend.as_os_str().is_empty() {
+        cmd.arg("--conv-frontend").arg(&set.conv_frontend);
+    }
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -159,6 +164,7 @@ pub fn run_probe_cli_if_requested() -> Option<i32> {
 struct ProbeArgs {
     arch: ModelArch,
     runtime_dir: PathBuf,
+    conv_frontend: PathBuf,
     encoder: PathBuf,
     decoder: PathBuf,
     tokens: PathBuf,
@@ -172,6 +178,7 @@ fn parse_and_run_probe(args: &[String]) -> Result<(), String> {
         arch: parsed.arch,
         version: "probe".to_string(),
         precision: Precision::Int8,
+        conv_frontend: parsed.conv_frontend,
         encoder: parsed.encoder,
         decoder: parsed.decoder,
         tokens: parsed.tokens,
@@ -183,6 +190,7 @@ fn parse_and_run_probe(args: &[String]) -> Result<(), String> {
 fn parse_probe_args(args: &[String]) -> Result<ProbeArgs, String> {
     let mut arch = ModelArch::StreamingParaformer;
     let mut runtime_dir = None;
+    let mut conv_frontend = None;
     let mut encoder = None;
     let mut decoder = None;
     let mut tokens = None;
@@ -204,17 +212,19 @@ fn parse_probe_args(args: &[String]) -> Result<ProbeArgs, String> {
                     "streaming_paraformer" => ModelArch::StreamingParaformer,
                     "sense_voice" => ModelArch::SenseVoice,
                     "whisper" => ModelArch::Whisper,
+                    "qwen3_asr" => ModelArch::Qwen3Asr,
                     other => return Err(format!("unknown --arch: {other}")),
                 };
                 index += 2;
             }
-            key @ ("--runtime-dir" | "--encoder" | "--decoder" | "--tokens" | "--vad") => {
+            key @ ("--runtime-dir" | "--conv-frontend" | "--encoder" | "--decoder" | "--tokens" | "--vad") => {
                 let value = args
                     .get(index + 1)
                     .ok_or_else(|| format!("missing value for {key}"))?;
                 let path = PathBuf::from(value);
                 match key {
                     "--runtime-dir" => runtime_dir = Some(path),
+                    "--conv-frontend" => conv_frontend = Some(path),
                     "--encoder" => encoder = Some(path),
                     "--decoder" => decoder = Some(path),
                     "--tokens" => tokens = Some(path),
@@ -233,6 +243,7 @@ fn parse_probe_args(args: &[String]) -> Result<ProbeArgs, String> {
     Ok(ProbeArgs {
         arch,
         runtime_dir: runtime_dir.ok_or("missing --runtime-dir")?,
+        conv_frontend: conv_frontend.unwrap_or_default(),
         encoder: encoder.ok_or("missing --encoder")?,
         decoder: decoder.unwrap_or_default(),
         tokens: tokens.ok_or("missing --tokens")?,

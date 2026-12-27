@@ -4,6 +4,7 @@ import { useAppStore } from "@/stores/app";
 import { useSessionStore } from "@/stores/session";
 import { toAppError } from "@/services/errors";
 import {
+  backendDisplayLabel,
   cutReasonLabel,
   formatElapsed,
   formatTimestamp,
@@ -68,7 +69,7 @@ const precisionText = computed(() =>
   ),
 );
 const backendLabel = computed(() =>
-  app.runtime?.backend === "mock" ? "Mock · 仅存文字（测试后端）" : "CPU · 仅存文字",
+  backendDisplayLabel(session.active?.backend ?? app.runtime?.backend),
 );
 const startBlockedReason = computed<string | null>(() => {
   if (!app.activeModel) return "尚未激活模型，请先前往模型管理安装并激活模型";

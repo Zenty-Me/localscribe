@@ -14,6 +14,65 @@
   },
   "models": [
     {
+      "id": "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25",
+      "arch": "qwen3_asr",
+      "name": "Qwen3-ASR 0.6B（旗舰 LLM 语音大模型·推荐 GPU）",
+      "version": "2026-03-25-68818b23",
+      "languages": ["zh", "en"],
+      "sample_rate": 16000,
+      "license": "Apache-2.0",
+      "description": "阿里千问 Qwen3-ASR 0.6B 语音大模型，基于大语言模型解码器，具备极强的中英混说、技术术语、自然标点与上下文语义纠错能力；搭配 NVIDIA CUDA GPU 实时流畅运行。",
+      "mirrors": {
+        "official": "https://huggingface.co/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/resolve/68818b2313fe77bd06f6a7c5068ff3ef59d02b8a",
+        "hf_mirror": "https://hf-mirror.com/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/resolve/68818b2313fe77bd06f6a7c5068ff3ef59d02b8a"
+      },
+      "variants": {
+        "int8": {
+          "precision": "int8",
+          "recommended": true,
+          "total_bytes": 987015347,
+          "files": [
+            {
+              "role": "conv_frontend",
+              "name": "conv_frontend.onnx",
+              "size_bytes": 44148281,
+              "sha256": "d22dc4423e0940e49884e903d2ea2f7e5567c14fc1aed97e4e26d6b8f208ef9e"
+            },
+            {
+              "role": "encoder",
+              "name": "encoder.int8.onnx",
+              "size_bytes": 182491662,
+              "sha256": "60748d3e6744a57c9c91e1b17424a6c2990567e8adceb0783940c03ed98fa9d9"
+            },
+            {
+              "role": "decoder",
+              "name": "decoder.int8.onnx",
+              "size_bytes": 755914231,
+              "sha256": "4f6885be5959ae26af3089d38ee7972c5fafbeeb1cf8d5e76eab6d8b61ca5771"
+            },
+            {
+              "role": "tokenizer",
+              "name": "tokenizer/vocab.json",
+              "size_bytes": 2776833,
+              "sha256": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+            },
+            {
+              "role": "tokenizer",
+              "name": "tokenizer/merges.txt",
+              "size_bytes": 1671853,
+              "sha256": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5"
+            },
+            {
+              "role": "tokenizer",
+              "name": "tokenizer/tokenizer_config.json",
+              "size_bytes": 12487,
+              "sha256": "4942d005604266809309cabc9f4e9cb89ce855d59b14681fdc0e1cc62ea26c4c"
+            }
+          ]
+        }
+      }
+    },
+    {
       "id": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
       "arch": "sense_voice",
       "name": "SenseVoice-Small 高精度多语种（推荐·自带标点）",

@@ -1,5 +1,6 @@
 import type {
   CutReason,
+  InferenceBackend,
   ModelJobPhase,
   RevisionKind,
   SessionState,
@@ -122,6 +123,17 @@ export function sessionStateBadgeClass(state: SessionState): string {
 
 export function precisionLabel(precision: "int8" | "fp32"): string {
   return precision === "int8" ? "INT8" : "FP32";
+}
+
+export function backendDisplayLabel(backend: InferenceBackend | null | undefined): string {
+  switch (backend) {
+    case "cuda":
+      return "GPU (CUDA) · 仅存文字";
+    case "mock":
+      return "Mock · 仅存文字（测试后端）";
+    default:
+      return "CPU · 仅存文字";
+  }
 }
 
 export function modelPhaseLabel(phase: ModelJobPhase): string {
