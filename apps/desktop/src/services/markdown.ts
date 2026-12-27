@@ -134,10 +134,11 @@ export function renderMarkdown(source: string): RenderedMarkdown {
       continue;
     }
 
-    // ATX Heading (# .. ####)
-    const headingMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+    // ATX Heading (# .. ######)
+    const headingMatch = trimmed.match(/^(#{1,6})\s+(.+)$/);
     if (headingMatch) {
       const level = headingMatch[1].length;
+      const clampedLevel = Math.min(level, 4);
       const rawHeading = headingMatch[2].trim();
       const plainHeading = rawHeading
         .replace(/\[(\d{1,2}:\d{2}(?::\d{2})?)\]/g, "")
@@ -147,7 +148,9 @@ export function renderMarkdown(source: string): RenderedMarkdown {
       if (level >= 2 && level <= 3 && plainHeading) {
         outline.push({ id, level, text: plainHeading });
       }
-      html.push(`<h${level} id="${id}" class="md-h md-h${level}">${formatInline(rawHeading)}</h${level}>`);
+      html.push(
+        `<h${level} id="${id}" class="md-h md-h${clampedLevel}">${formatInline(rawHeading)}</h${level}>`,
+      );
       i += 1;
       continue;
     }
@@ -219,26 +222,31 @@ export function renderMarkdown(source: string): RenderedMarkdown {
       continue;
     }
 
-    // Paragraph (accumulate consecutive plain lines)
+    // Paragraph (accumulate consecutive plain lines; always consume at least one line)
     const paraLines: string[] = [];
     while (i < lines.length) {
       const cur = lines[i].trim();
+      if (!cur) break;
       if (
-        !cur ||
-        cur.startsWith("#") ||
-        cur.startsWith("```") ||
-        cur.startsWith(">") ||
-        /^[-*+]\s+/.test(cur) ||
-        /^\d+\.\s+/.test(cur) ||
-        /^(-{3,}|\*{3,}|_{3,})$/.test(cur) ||
-        (cur.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1]))
+        paraLines.length > 0 &&
+        (/^(#{1,6})\s+/.test(cur) ||
+          cur.startsWith("```") ||
+          cur.startsWith(">") ||
+          /^[-*+]\s+/.test(cur) ||
+          /^\d+\.\s+/.test(cur) ||
+          /^(-{3,}|\*{3,}|_{3,})$/.test(cur) ||
+          (cur.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1])))
       ) {
         break;
       }
       paraLines.push(cur);
       i += 1;
     }
-    html.push(`<p class="md-p">${paraLines.map((p) => formatInline(p)).join("<br />")}</p>`);
+    if (paraLines.length > 0) {
+      html.push(`<p class="md-p">${paraLines.map((p) => formatInline(p)).join("<br />")}</p>`);
+    } else {
+      i += 1;
+    }
   }
 
   return { html: html.join("\n"), outline };

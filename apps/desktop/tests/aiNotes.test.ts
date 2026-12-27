@@ -84,6 +84,23 @@ describe("markdown renderer & task toggler", () => {
     expect(toggleMarkdownTask(md, 1)).toBe("- [ ] A\n- [ ] B\n- [ ] C");
     expect(toggleMarkdownTask(md, 2)).toBe("- [ ] A\n- [x] B\n- [x] C");
   });
+
+  it("never loops infinitely on incomplete streaming prefixes (#, ##, #####, hashtags, partial fences/tables)", () => {
+    const sample = [
+      "# 标题",
+      "#tag 无空格",
+      "##### 五级标题",
+      "| A | B |",
+      "|---|---|",
+      "| 1 | 2 |",
+      "```ts",
+      "const x = 1;",
+    ].join("\n");
+    for (let k = 1; k <= sample.length; k += 1) {
+      const res = renderMarkdown(sample.slice(0, k));
+      expect(typeof res.html).toBe("string");
+    }
+  });
 });
 
 describe("useAiStore", () => {

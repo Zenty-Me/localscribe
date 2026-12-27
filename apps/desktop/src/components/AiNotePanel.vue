@@ -48,7 +48,7 @@ const isGeneratingHere = computed(
 
 const rendered = computed(() => {
   const src = isGeneratingHere.value
-    ? ai.streamingMarkdown
+    ? ai.streamingMarkdown.replace(/```localscribe-meta[\s\S]*$/i, "").trimEnd()
     : currentNote.value?.markdown ?? "";
   return renderMarkdown(src);
 });
