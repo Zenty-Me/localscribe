@@ -253,6 +253,103 @@ pub struct VideoMetadata {
     pub title: String,
     pub canonical_url: String,
     pub platform: String,
+    pub manual_sub_langs: Vec<String>,
+    pub auto_sub_langs: Vec<String>,
+}
+
+fn extract_lang_keys(v: &serde_json::Value, field: &str) -> Vec<String> {
+    v.get(field)
+        .and_then(|m| m.as_object())
+        .map(|obj| {
+            obj.iter()
+                .filter(|(k, entries)| {
+                    !k.eq_ignore_ascii_case("live_chat")
+                        && entries
+                            .as_array()
+                            .map(|arr| !arr.is_empty())
+                            .unwrap_or(false)
+                })
+                .map(|(k, _)| k.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Picks up to 2 best single-language subtitle targets `(is_manual, lang_code)` so `yt-dlp`
+/// downloads one exact track at a time instead of triggering YouTube 429 rate-limits on
+/// auto-translated tracks like `zh-Hans`.
+fn pick_best_subtitle_candidates(
+    manual: &[String],
+    auto: &[String],
+) -> Vec<(bool, String)> {
+    const PRIORITY: &[&str] = &[
+        "zh-hans",
+        "zh-cn",
+        "zh",
+        "zh-hant",
+        "zh-tw",
+        "zh-hk",
+        "ai-zh",
+        "en-orig",
+        "en",
+        "en-us",
+        "en-gb",
+    ];
+
+    let rank_of = |lang: &str| -> usize {
+        let lower = lang.to_ascii_lowercase();
+        if let Some(pos) = PRIORITY.iter().position(|p| *p == lower) {
+            return pos;
+        }
+        if lower.starts_with("zh") && !lower.contains("-en") {
+            return PRIORITY.len();
+        }
+        if lower.starts_with("en") && !lower.contains("-zh") {
+            return PRIORITY.len() + 1;
+        }
+        PRIORITY.len() + 2
+    };
+
+    let mut out = Vec::new();
+
+    if !manual.is_empty() {
+        let mut sorted: Vec<&String> = manual.iter().collect();
+        sorted.sort_by_key(|k| (rank_of(k), k.as_str()));
+        out.push((true, sorted[0].clone()));
+    }
+
+    if !auto.is_empty() {
+        // Prefer native / original auto-captions (skip YouTube translated pairs like "zh-Hans-en" or "en-zh")
+        let mut native: Vec<&String> = auto
+            .iter()
+            .filter(|k| {
+                let lower = k.to_ascii_lowercase();
+                PRIORITY.iter().any(|p| *p == lower)
+            })
+            .collect();
+        if native.is_empty() {
+            native = auto.iter().collect();
+        }
+        native.sort_by_key(|k| (rank_of(k), k.as_str()));
+        let best_auto = native[0].clone();
+        if !out.iter().any(|(is_m, l)| !is_m && l == &best_auto) {
+            out.push((false, best_auto));
+        }
+    }
+
+    out
+}
+
+fn friendly_yt_dlp_error(stderr: &str) -> String {
+    if stderr.contains("Could not copy") && stderr.to_ascii_lowercase().contains("cookie") {
+        return "无法读取所选浏览器 Cookie（Windows 下该浏览器正在运行时会锁定 Cookie 文件）。公开视频请将「浏览器 Cookie」改回「不使用（默认）」；如确需登录态，请先完全退出对应浏览器或改用 Firefox。".to_string();
+    }
+    stderr
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("解析视频失败")
+        .to_string()
 }
 
 fn fetch_video_metadata(
@@ -282,11 +379,7 @@ fn fetch_video_metadata(
     })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let msg = stderr
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("解析视频失败");
+        let msg = friendly_yt_dlp_error(&stderr);
         return Err(AppError::new(
             ErrorCode::ModelDownloadFailed,
             Stage::Ipc,
@@ -315,77 +408,76 @@ fn fetch_video_metadata(
         .unwrap_or(url)
         .to_string();
     let platform = detect_platform(&canonical_url);
+    let manual_sub_langs = extract_lang_keys(&v, "subtitles");
+    let auto_sub_langs = extract_lang_keys(&v, "automatic_captions");
     Ok(VideoMetadata {
         title,
         canonical_url,
         platform,
+        manual_sub_langs,
+        auto_sub_langs,
     })
 }
 
 fn try_download_subtitles(
     yt_dlp: &Path,
-    url: &str,
+    meta: &VideoMetadata,
     cookies_browser: Option<&str>,
     proxy: Option<&str>,
     work_dir: &Path,
 ) -> Option<Vec<ImportedSegmentInput>> {
-    let out_tmpl = work_dir.join("sub.%(ext)s");
-    let mut cmd = hidden_command(yt_dlp);
-    cmd.args([
-        "--skip-download",
-        "--ignore-no-formats-error",
-        "--no-playlist",
-        "--no-warnings",
-        "--write-subs",
-        "--write-auto-subs",
-        "--sub-langs",
-        "zh-Hans,zh-CN,zh-Hant,zh,ai-zh,en,en-orig",
-        "--sub-format",
-        "vtt/srt/best",
-        "-o",
-    ]);
-    cmd.arg(&out_tmpl);
-    apply_proxy_to_yt_dlp(&mut cmd, proxy);
-    apply_cookies_arg(&mut cmd, cookies_browser);
-    cmd.arg(url);
+    let candidates = pick_best_subtitle_candidates(&meta.manual_sub_langs, &meta.auto_sub_langs);
+    if candidates.is_empty() {
+        return None;
+    }
 
-    let _ = cmd.output().ok()?;
+    for (attempt, (is_manual, lang)) in candidates.into_iter().enumerate() {
+        let sub_dir = work_dir.join(format!("sub_{attempt}"));
+        let _ = fs::create_dir_all(&sub_dir);
+        let out_tmpl = sub_dir.join("sub.%(ext)s");
+        let mut cmd = hidden_command(yt_dlp);
+        cmd.args([
+            "--skip-download",
+            "--ignore-no-formats-error",
+            "--no-playlist",
+            "--no-warnings",
+            if is_manual {
+                "--write-subs"
+            } else {
+                "--write-auto-subs"
+            },
+            "--sub-langs",
+            &lang,
+            "--sub-format",
+            "vtt/srt/best",
+            "-o",
+        ]);
+        cmd.arg(&out_tmpl);
+        apply_proxy_to_yt_dlp(&mut cmd, proxy);
+        apply_cookies_arg(&mut cmd, cookies_browser);
+        cmd.arg(&meta.canonical_url);
 
-    // Pick the best subtitle file (prefer zh > en, manual > auto)
-    let mut sub_files: Vec<PathBuf> = fs::read_dir(work_dir)
-        .ok()?
-        .filter_map(|e| e.ok().map(|x| x.path()))
-        .filter(|p| {
-            p.extension()
-                .and_then(|e| e.to_str())
-                .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "vtt" | "srt"))
-                .unwrap_or(false)
-        })
-        .collect();
+        let _ = cmd.output();
 
-    sub_files.sort_by_key(|p| {
-        let name = p
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let lang_rank = if name.contains("zh-hans") || name.contains("zh-cn") {
-            0
-        } else if name.contains("zh") || name.contains("ai-zh") {
-            1
-        } else if name.contains("en") {
-            2
-        } else {
-            3
-        };
-        (lang_rank, name)
-    });
+        let sub_files: Vec<PathBuf> = fs::read_dir(&sub_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "vtt" | "srt"))
+                    .unwrap_or(false)
+            })
+            .collect();
 
-    for path in sub_files {
-        if let Ok(raw) = fs::read_to_string(&path) {
-            let parsed = parse_subtitle_content(&raw);
-            if !parsed.is_empty() {
-                return Some(parsed);
+        for path in sub_files {
+            if let Ok(raw) = fs::read_to_string(&path) {
+                let parsed = parse_subtitle_content(&raw);
+                if !parsed.is_empty() {
+                    return Some(parsed);
+                }
             }
         }
     }
@@ -744,10 +836,10 @@ fn offline_transcribe_video(
             Some(pct.min(95)),
         );
         let slice = &samples[*s..*e];
+        asr.begin()?;
         let text = if let Some(res) = asr.finish_with_audio(slice) {
             res?.unwrap_or_default()
         } else {
-            asr.begin()?;
             let _ = asr.push(slice)?;
             asr.finish()?.unwrap_or_default()
         };
@@ -809,7 +901,7 @@ pub fn run_video_import(
     let (segments, model_id, model_version, precision, backend, used_subtitles) =
         if let Some(sub_segments) = try_download_subtitles(
             &yt_dlp,
-            &meta.canonical_url,
+            &meta,
             cookies_browser,
             proxy.as_deref(),
             work_dir.path(),
@@ -1043,6 +1135,17 @@ mod tests {
         assert_eq!(
             normalize_proxy_server("socks5://127.0.0.1:1080").as_deref(),
             Some("socks5://127.0.0.1:1080")
+        );
+    }
+
+    #[test]
+    fn prefers_single_manual_subtitle_before_auto_captions() {
+        let manual = vec!["zh".to_string()];
+        let auto = vec!["zh-Hans".to_string(), "zh".to_string(), "en".to_string()];
+        let picked = pick_best_subtitle_candidates(&manual, &auto);
+        assert_eq!(
+            picked,
+            vec![(true, "zh".to_string()), (false, "zh-Hans".to_string())]
         );
     }
 }
