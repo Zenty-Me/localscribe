@@ -52,6 +52,8 @@ const starting = ref(false);
 const actionKind = ref<"pause" | "resume" | "stop" | null>(null);
 const refreshingDevices = ref(false);
 const exportingFormat = ref<ExportFormat | null>(null);
+const confirmingDiscard = ref(false);
+const resumeDeviceDirty = ref(false);
 
 const visibleCount = ref(PAGE_SIZE);
 const earlierBusy = ref(false);
@@ -83,6 +85,23 @@ const captureLocked = computed(
     session.state === "pausing" ||
     session.state === "stopping",
 );
+const deviceLocked = computed(
+  () =>
+    starting.value ||
+    session.isLive ||
+    session.state === "loading" ||
+    session.state === "pausing" ||
+    session.state === "stopping",
+);
+const speedLocked = computed(
+  () =>
+    starting.value ||
+    session.isLive ||
+    session.isPaused ||
+    session.state === "loading" ||
+    session.state === "pausing" ||
+    session.state === "stopping",
+);
 const controlsLocked = computed(
   () =>
     actionKind.value !== null ||
@@ -93,7 +112,7 @@ const canStart = computed(
   () =>
     startBlockedReason.value === null &&
     !starting.value &&
-    (session.state === "idle" || session.state === "error"),
+    (session.state === "idle" || (session.state === "error" && session.sessionId === null)),
 );
 const showNoSignal = computed(
   () => session.isLive && session.level?.no_signal === true,
@@ -207,6 +226,24 @@ watch(
   { immediate: true },
 );
 
+watch(selectedDeviceValue, () => {
+  if (session.isPaused) resumeDeviceDirty.value = true;
+});
+
+watch(
+  () => session.isPaused,
+  (paused) => {
+    if (!paused) resumeDeviceDirty.value = false;
+  },
+);
+
+watch(
+  () => session.unsavedCount,
+  (count) => {
+    if (count === 0) confirmingDiscard.value = false;
+  },
+);
+
 watch(
   () => session.sessionId,
   async () => {
@@ -216,6 +253,8 @@ watch(
     visibleCount.value = PAGE_SIZE;
     autoScroll.value = true;
     startedAt.value = null;
+    resumeDeviceDirty.value = false;
+    confirmingDiscard.value = false;
     if (session.isLive) startedAt.value = Date.now();
     await nextTick();
     scrollToBottom();
@@ -267,6 +306,7 @@ async function start(): Promise<void> {
   const active = app.activeModel;
   if (!active) return;
   starting.value = true;
+  resumeDeviceDirty.value = false;
   const customTitle = sessionTitleInput.value.trim();
   try {
     await session.startSession({
@@ -302,7 +342,8 @@ async function resume(): Promise<void> {
   if (controlsLocked.value) return;
   actionKind.value = "resume";
   try {
-    await session.resumeSession(deviceChoice());
+    await session.resumeSession(resumeDeviceDirty.value ? deviceChoice() : null);
+    resumeDeviceDirty.value = false;
   } catch (e) {
     app.pushToast(`继续录音失败：${toAppError(e).message}`, "error");
   } finally {
@@ -381,6 +422,11 @@ async function saveUnsavedCopy(): Promise<void> {
   }
 }
 
+async function confirmDiscardUnsaved(): Promise<void> {
+  confirmingDiscard.value = false;
+  await session.discardUnsaved();
+}
+
 function startEdit(segment: SegmentRow): void {
   editingId.value = segment.segment_id;
   editText.value = segment.text;
@@ -446,8 +492,7 @@ function dismissConflict(): void {
           <template
             v-if="
               session.state === 'idle' ||
-              session.state === 'error' ||
-              session.state === 'loading'
+              (session.state === 'error' && session.sessionId === null)
             "
           >
             <button
@@ -457,7 +502,17 @@ function dismissConflict(): void {
               @click="start"
             >
               <span class="record-dot" aria-hidden="true"></span>
-              {{ starting || session.state === "loading" ? "准备中…" : "开始录音" }}
+              {{ starting ? "准备中…" : "开始录音" }}
+            </button>
+          </template>
+          <template v-else-if="session.state === 'loading'">
+            <button
+              class="btn btn-danger btn-large"
+              type="button"
+              :disabled="controlsLocked"
+              @click="stop"
+            >
+              {{ actionKind === "stop" ? "取消中…" : "取消" }}
             </button>
           </template>
           <template v-else>
@@ -514,7 +569,8 @@ function dismissConflict(): void {
                 class="segmented-item num"
                 :class="{ active: app.preferences.playbackSpeedX100 === opt.value }"
                 :aria-pressed="app.preferences.playbackSpeedX100 === opt.value"
-                :disabled="session.isLive || session.state === 'loading'"
+                :disabled="speedLocked"
+                :title="speedLocked ? '倍速补偿仅可在开始录音前调整，下次录音生效' : '倍速补偿仅对下次开始录音生效'"
                 @click="app.updatePreferences({ playbackSpeedX100: opt.value })"
               >
                 {{ opt.label }}
@@ -550,7 +606,7 @@ function dismissConflict(): void {
               id="live-device"
               v-model="selectedDeviceValue"
               class="select"
-              :disabled="captureLocked"
+              :disabled="deviceLocked"
             >
               <option value="default">默认输出（{{ defaultDeviceLabel }}）</option>
               <option
@@ -649,11 +705,30 @@ function dismissConflict(): void {
         >
           {{ session.exporting ? "正在导出…" : "另存未保存文字" }}
         </button>
+        <template v-if="confirmingDiscard">
+          <button
+            class="btn btn-ghost btn-small"
+            type="button"
+            :disabled="session.discarding"
+            @click="confirmingDiscard = false"
+          >
+            取消
+          </button>
+          <button
+            class="btn btn-danger btn-small"
+            type="button"
+            :disabled="session.discarding"
+            @click="confirmDiscardUnsaved"
+          >
+            {{ session.discarding ? "正在放弃…" : "确认放弃" }}
+          </button>
+        </template>
         <button
+          v-else
           class="btn btn-danger btn-small"
           type="button"
           :disabled="session.discarding"
-          @click="session.discardUnsaved()"
+          @click="confirmingDiscard = true"
         >
           {{ session.discarding ? "正在放弃…" : "放弃未保存内容" }}
         </button>

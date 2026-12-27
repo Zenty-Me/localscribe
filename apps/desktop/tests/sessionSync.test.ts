@@ -3,11 +3,12 @@ import { createPinia, setActivePinia } from "pinia";
 import { setIpcTransport } from "@/services/ipc";
 import { useAppStore } from "@/stores/app";
 import { useSessionStore } from "@/stores/session";
-import type { GetSnapshotReq, SnapshotPage, WireEvent } from "@/types/protocol";
+import type { GetSnapshotReq, OpReceipt, SnapshotPage, WireEvent } from "@/types/protocol";
 import { MockTransport } from "./support/MockTransport";
 import {
   SESSION_ID,
   makeActive,
+  makeRevision,
   makeSegment,
   makeSession,
   makeSnapshot,
@@ -353,6 +354,112 @@ describe("session store synchronization", () => {
     );
     expect(acked).not.toContain("1:9");
     expect(acked).not.toContain("2:1");
+  });
+
+  it("advances lastAppliedSeq after editing a completed session segment", async () => {
+    const { transport, session } = setupStores();
+    const original = makeSegment({
+      segment_id: "seg-edit",
+      selected_rev: 1,
+      selection_seq: "5",
+      text: "旧文本",
+    });
+    transport.snapshotQueue.push(
+      makeSnapshot({
+        session: makeSession({ status: "completed", last_seq: "5" }),
+        last_seq: "5",
+        segments: [original],
+      }),
+    );
+    transport.editSegmentImpl = async (req) => ({
+      outcome: "updated",
+      segment: { ...original, selected_rev: 2, selection_seq: "8", text: "新文本" },
+      revision: makeRevision({ rev: 2, kind: "manual", text: req.text, base_rev: 1 }),
+      last_seq: "8",
+    });
+
+    await session.attach(SESSION_ID);
+    const result = await session.editSegment(original, "新文本");
+
+    expect(result.outcome).toBe("updated");
+    expect(session.lastSeq).toBe(5n);
+    expect(session.lastAppliedSeq).toBe("8");
+  });
+
+  it("ignores a late op receipt after a newer state event", async () => {
+    const { transport, session } = setupStores();
+    transport.snapshotQueue.push(makeSnapshot({ last_seq: "10" }));
+    await session.attach(SESSION_ID);
+    let resolveReceipt!: (receipt: OpReceipt) => void;
+    const receiptPromise = new Promise<OpReceipt>((resolve) => {
+      resolveReceipt = resolve;
+    });
+    vi.spyOn(transport, "pauseSession").mockImplementation((req) => {
+      transport.pauseSessionRequests.push(req);
+      return receiptPromise;
+    });
+
+    const pending = session.pauseSession();
+    const req = transport.pauseSessionRequests[0];
+    const emit = transport.subscribeCallbacks[0];
+    emit({
+      type: "state",
+      session_id: SESSION_ID,
+      epoch: 1,
+      generation: 1,
+      version: 5,
+      state: "stopping",
+      device_name: null,
+      reason: null,
+    });
+    resolveReceipt({
+      request_id: req.request_id,
+      session_id: SESSION_ID,
+      generation: req.generation,
+      state: "paused",
+    });
+    await pending;
+
+    expect(session.state).toBe("stopping");
+  });
+
+  it("ignores a late op receipt after switching sessions", async () => {
+    const { transport, session } = setupStores();
+    transport.snapshotQueue.push(makeSnapshot({ last_seq: "10" }));
+    await session.attach(SESSION_ID);
+    let resolveReceipt!: (receipt: OpReceipt) => void;
+    const receiptPromise = new Promise<OpReceipt>((resolve) => {
+      resolveReceipt = resolve;
+    });
+    vi.spyOn(transport, "pauseSession").mockImplementation((req) => {
+      transport.pauseSessionRequests.push(req);
+      return receiptPromise;
+    });
+
+    const pending = session.pauseSession();
+    const req = transport.pauseSessionRequests[0];
+    transport.subscriptionAck = makeSubscriptionAck({
+      state: "idle",
+      active: null,
+      last_seq: "5",
+    });
+    transport.snapshotQueue.push(
+      makeSnapshot({
+        session: makeSession({ id: "sess-2", status: "completed", last_seq: "5" }),
+        last_seq: "5",
+      }),
+    );
+    await session.attach("sess-2");
+    resolveReceipt({
+      request_id: req.request_id,
+      session_id: SESSION_ID,
+      generation: req.generation,
+      state: "paused",
+    });
+    await pending;
+
+    expect(session.sessionId).toBe("sess-2");
+    expect(session.state).toBe("idle");
   });
 
   it("attaches cleanly to a newly started loading session before SQLite row exists and ingests live events from seq 1", async () => {

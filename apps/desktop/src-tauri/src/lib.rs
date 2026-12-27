@@ -15,6 +15,74 @@ use tauri::{Manager, WindowEvent};
 
 use crate::state::AppState;
 
+/// Resolves a `localscribe-asset` request URI into `(session_id, file_name)`.
+///
+/// Windows WebView2 rewrites `http://localscribe-asset.localhost/...` into
+/// `localscribe-asset://localhost/...` before invoking the custom protocol handler.
+pub fn resolve_asset_rel_path(uri: &str) -> Option<(String, String)> {
+    let (scheme, rest) = uri.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("localscribe-asset")
+        && !scheme.eq_ignore_ascii_case("http")
+        && !scheme.eq_ignore_ascii_case("https")
+    {
+        return None;
+    }
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host.split(':').next().unwrap_or(host);
+    if host.is_empty() {
+        return None;
+    }
+    let host_lower = host.to_ascii_lowercase();
+    let (session_raw, file_raw) =
+        if host_lower == "localhost" || host_lower == "localscribe-asset.localhost" {
+            let trimmed = path.trim_start_matches('/');
+            let (session, file) = trimmed.split_once('/')?;
+            (session, file)
+        } else {
+            (host, path.trim_start_matches('/'))
+        };
+    let session_id = decode_percent_segment(session_raw)?;
+    let file_name = decode_percent_segment(file_raw)?;
+    if !is_safe_asset_segment(&session_id) || !is_safe_asset_segment(&file_name) {
+        return None;
+    }
+    Some((session_id, file_name))
+}
+
+fn decode_percent_segment(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn is_safe_asset_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && !segment.contains("..")
+        && !segment.contains('/')
+        && !segment.contains('\\')
+}
+
 fn serve_local_asset(data_dir: &std::path::Path, req_path: &str) -> tauri::http::Response<Vec<u8>> {
     let rel = req_path.trim_start_matches('/');
     let rel_path = std::path::Path::new(rel);
@@ -69,16 +137,17 @@ pub fn run() {
                     .body(b"app not ready".to_vec())
                     .unwrap();
             };
-            let uri = request.uri();
-            let host = uri.host().unwrap_or("");
-            let path = uri.path();
-            let combined =
-                if host.is_empty() || host.eq_ignore_ascii_case("localscribe-asset.localhost") {
-                    path.to_string()
-                } else {
-                    format!("{host}{path}")
-                };
-            serve_local_asset(&state.paths.data_dir, &combined)
+            let uri = request.uri().to_string();
+            let Some((session_id, file_name)) = resolve_asset_rel_path(&uri) else {
+                return tauri::http::Response::builder()
+                    .status(400)
+                    .body(b"invalid asset path".to_vec())
+                    .unwrap();
+            };
+            serve_local_asset(
+                &state.paths.data_dir,
+                &format!("{session_id}/{file_name}"),
+            )
         })
         .setup(|app| {
             let resource_dir = app.path().resource_dir().ok();
@@ -164,4 +233,49 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running localscribe desktop");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_windows_webview2_and_browser_asset_uris() {
+        let expected = Some(("vid-1".to_string(), "frame.jpg".to_string()));
+        assert_eq!(
+            resolve_asset_rel_path("localscribe-asset://localhost/vid-1/frame.jpg"),
+            expected
+        );
+        assert_eq!(
+            resolve_asset_rel_path("http://localscribe-asset.localhost/vid-1/frame.jpg"),
+            expected
+        );
+        assert_eq!(
+            resolve_asset_rel_path("localscribe-asset://vid-1/frame.jpg"),
+            expected
+        );
+    }
+
+    #[test]
+    fn percent_decodes_asset_uri_segments() {
+        assert_eq!(
+            resolve_asset_rel_path("localscribe-asset://localhost/vid%2D1/frame%20a.jpg"),
+            Some(("vid-1".to_string(), "frame a.jpg".to_string()))
+        );
+    }
+
+    #[test]
+    fn rejects_traversal_and_multi_segment_asset_paths() {
+        for uri in [
+            "localscribe-asset://localhost/vid-1/../secret.png",
+            "localscribe-asset://vid-1/..%2Fsecret.png",
+            "localscribe-asset://localhost/vid-1/a/b.png",
+            "localscribe-asset://localhost/..%5Csecret.png",
+            "localscribe-asset://vid-1/",
+            "localscribe-asset://localhost/",
+            "not-a-uri",
+        ] {
+            assert_eq!(resolve_asset_rel_path(uri), None, "uri: {uri}");
+        }
+    }
 }

@@ -1,10 +1,17 @@
 import { beforeEach, describe, expect, it } from "vitest";
+import { nextTick } from "vue";
+import { flushPromises, mount } from "@vue/test-utils";
 import { createPinia, setActivePinia } from "pinia";
 import { setIpcTransport } from "@/services/ipc";
 import { renderMarkdown, resolveAssetUrl, toggleMarkdownTask } from "@/services/markdown";
 import { useAiStore } from "@/stores/ai";
+import { useAppStore } from "@/stores/app";
+import { useHistoryStore } from "@/stores/history";
+import AiNotePanel from "@/components/AiNotePanel.vue";
+import AiConfigModal from "@/components/AiConfigModal.vue";
+import ImportVideoModal from "@/components/ImportVideoModal.vue";
 import { MockTransport } from "./support/MockTransport";
-import type { SessionNoteRow } from "@/types/protocol";
+import type { AiConfig, SessionNoteRow, SessionRow, VideoImportEvent } from "@/types/protocol";
 
 function makeNote(overrides: Partial<SessionNoteRow> = {}): SessionNoteRow {
   return {
@@ -130,11 +137,69 @@ describe("markdown renderer & task toggler", () => {
   });
 });
 
+const BASE_CONFIG: AiConfig = {
+  active_profile_id: "p1",
+  default_template: "auto",
+  auto_rename_unnamed: true,
+  profiles: [
+    {
+      id: "p1",
+      name: "模型一",
+      protocol: "openai_compatible",
+      base_url: "https://api.example.com/v1",
+      api_key: "sk-1",
+      model: "m1",
+      temperature: 0.3,
+    },
+    {
+      id: "p2",
+      name: "模型二",
+      protocol: "openai_compatible",
+      base_url: "https://api.example.com/v1",
+      api_key: "sk-2",
+      model: "m2",
+      temperature: 0.3,
+    },
+  ],
+  image_gen: {
+    enabled: true,
+    protocol: "magpie_cli",
+    base_url: "magpie",
+    api_key: "",
+    model: "",
+    size: "16:9",
+  },
+};
+
+function makeVideoSession(id: string, sourceUrl: string): SessionRow {
+  return {
+    id,
+    title: `视频 ${id}`,
+    started_utc: "2026-12-27T12:00:00Z",
+    ended_utc: "2026-12-27T12:05:00Z",
+    status: "completed",
+    model_id: "video-subtitle-import",
+    model_version: "yt-dlp",
+    precision: "int8",
+    backend: "cpu",
+    last_seq: "1",
+    last_committed_ms: 1000,
+    segment_count: 1,
+    gap_count: 0,
+    end_reason: "video_subtitle",
+    preview_text: "预览",
+    source_url: sourceUrl,
+    source_platform: "youtube",
+  };
+}
+
 describe("useAiStore", () => {
   let transport: MockTransport;
+  let pinia: ReturnType<typeof createPinia>;
 
   beforeEach(() => {
-    setActivePinia(createPinia());
+    pinia = createPinia();
+    setActivePinia(pinia);
     transport = new MockTransport();
     setIpcTransport(transport);
   });
@@ -294,5 +359,332 @@ describe("useAiStore", () => {
     );
     expect(imgAsset.asset_url).toBe("localscribe-asset://sess-vid-1/ai_mock.png");
     expect(ai.notesForSession("sess-vid-1")[0].markdown).toContain("![流程示意](localscribe-asset://sess-vid-1/ai_mock.png)");
+  });
+
+  it("keeps concurrent edits made while a frame capture is in flight", async () => {
+    const ai = useAiStore();
+    let resolveCapture!: () => void;
+    transport.captureVideoFrame = (req) =>
+      new Promise((resolve) => {
+        resolveCapture = () =>
+          resolve({
+            asset_url: `localscribe-asset://${req.session_id}/frame_${req.timestamp_ms}.jpg`,
+            local_path: "frame.jpg",
+            caption: req.caption ?? "视频关键帧",
+          });
+      });
+    const original = makeNote({ markdown: "初始正文" });
+    transport.notesBySession["sess-1"] = [original];
+    await ai.loadNotes("sess-1");
+    const pending = ai.captureFrameAndAppend(original, 10_000, "关键帧");
+    await flushPromises();
+    const latest = ai.notesForSession("sess-1")[0];
+    await ai.updateNote(latest, { markdown: "用户刚保存的新正文" });
+    resolveCapture();
+    await pending;
+    const finalMarkdown = ai.notesForSession("sess-1")[0].markdown;
+    expect(finalMarkdown).toContain("用户刚保存的新正文");
+    expect(finalMarkdown).toContain(
+      "![关键帧](localscribe-asset://sess-1/frame_10000.jpg)",
+    );
+  });
+
+  it("handles consecutive generateNote runs when completed arrives before the receipt", async () => {
+    const ai = useAiStore();
+    await ai.saveConfig(BASE_CONFIG);
+    let seq = 0;
+    transport.generateAiNoteImpl = async (_req, onEvent) => {
+      seq += 1;
+      const jobId = `job-${seq}`;
+      const note = makeNote({ note_id: `note-${seq}`, title: `笔记 ${seq}` });
+      onEvent({
+        type: "started",
+        job_id: jobId,
+        session_id: "sess-1",
+        model: "m1",
+        template: "auto",
+      });
+      onEvent({ type: "completed", job_id: jobId, note });
+      transport.notesBySession["sess-1"] = [note];
+      return { job_id: jobId };
+    };
+    const completedTitles: string[] = [];
+    const onCompleted = (n: SessionNoteRow) => {
+      completedTitles.push(n.title);
+    };
+    await ai.generateNote({ sessionId: "sess-1", template: "auto", onCompleted });
+    expect(ai.currentJobId).toBeNull();
+    await ai.generateNote({ sessionId: "sess-1", template: "auto", onCompleted });
+    expect(completedTitles).toEqual(["笔记 1", "笔记 2"]);
+    expect(ai.generating).toBe(false);
+    expect(ai.currentJobId).toBeNull();
+  });
+
+  it("handles consecutive importVideo runs when completed arrives before the receipt", async () => {
+    const ai = useAiStore();
+    let seq = 0;
+    transport.importVideo = async (req, onEvent) => {
+      seq += 1;
+      const jobId = `vid-${seq}`;
+      onEvent({
+        type: "progress",
+        job_id: jobId,
+        stage: "extracting",
+        message: "解析中",
+        percent: 50,
+      });
+      onEvent({
+        type: "completed",
+        job_id: jobId,
+        session: makeVideoSession(`sess-v-${seq}`, req.url),
+        used_subtitles: true,
+      });
+      return { job_id: jobId };
+    };
+    const completedIds: string[] = [];
+    const onCompleted = (session: SessionRow) => {
+      completedIds.push(session.id);
+    };
+    await ai.importVideo({ url: "https://example.com/1", cookiesBrowser: null, onCompleted });
+    expect(ai.importingVideo).toBe(false);
+    await ai.importVideo({ url: "https://example.com/2", cookiesBrowser: null, onCompleted });
+    expect(completedIds).toEqual(["sess-v-1", "sess-v-2"]);
+    expect(ai.importingVideo).toBe(false);
+  });
+
+  it("shows a completion warning toast instead of success when generation degrades", async () => {
+    const ai = useAiStore();
+    const app = useAppStore();
+    await ai.saveConfig(BASE_CONFIG);
+    transport.generateAiNoteImpl = async (_req, onEvent) => {
+      onEvent({
+        type: "started",
+        job_id: "job-warn",
+        session_id: "sess-1",
+        model: "m1",
+        template: "auto",
+      });
+      onEvent({
+        type: "progress",
+        job_id: "job-warn",
+        message: "⚠️ 配图生成失败，已跳过配图：timeout",
+      });
+      onEvent({ type: "completed", job_id: "job-warn", note: makeNote() });
+      return { job_id: "job-warn" };
+    };
+    await ai.generateNote({ sessionId: "sess-1", template: "auto" });
+    expect(app.toasts[app.toasts.length - 1]).toMatchObject({
+      kind: "info",
+      message: "⚠️ 配图生成失败，已跳过配图：timeout",
+    });
+    expect(app.toasts.some((t) => t.message === "AI 结构化笔记已生成并保存")).toBe(false);
+  });
+
+  it("keeps an explicit AI image opt-out across default changes", () => {
+    const ai = useAiStore();
+    ai.setVisualOptions({ include_ai_images: false });
+    expect(ai.visualOptionsTouched).toBe(true);
+    ai.syncImageGenDefault(true);
+    expect(ai.visualOptions.include_ai_images).toBe(false);
+  });
+});
+
+describe("AI note and config components", () => {
+  let transport: MockTransport;
+  let pinia: ReturnType<typeof createPinia>;
+
+  beforeEach(() => {
+    pinia = createPinia();
+    setActivePinia(pinia);
+    transport = new MockTransport();
+    setIpcTransport(transport);
+  });
+
+  it("blocks frame insertion while the markdown source has unsaved edits", async () => {
+    const ai = useAiStore();
+    const app = useAppStore();
+    await ai.saveConfig(BASE_CONFIG);
+    transport.notesBySession["sess-1"] = [makeNote()];
+    await ai.loadNotes("sess-1");
+    const captureCalls: number[] = [];
+    transport.captureVideoFrame = async (req) => {
+      captureCalls.push(req.timestamp_ms);
+      return {
+        asset_url: `localscribe-asset://${req.session_id}/frame_${req.timestamp_ms}.jpg`,
+        local_path: "frame.jpg",
+        caption: req.caption ?? "视频关键帧",
+      };
+    };
+    const wrapper = mount(AiNotePanel, {
+      props: {
+        sessionId: "sess-1",
+        sessionTitle: "测试会话",
+        segmentCount: 3,
+        hasVideoSource: true,
+      },
+      global: { plugins: [pinia] },
+    });
+    await flushPromises();
+    await wrapper.findAll("button").find((b) => b.text() === "源码")!.trigger("click");
+    const textarea = wrapper.find(".ai-source-textarea");
+    await textarea.setValue("# 未保存源码");
+    await wrapper.findAll("button").find((b) => b.text().includes("补图"))!.trigger("click");
+    await wrapper.find('input[aria-label="截取视频时间戳"]').setValue("00:30");
+    await wrapper.findAll("button").find((b) => b.text() === "截取该帧")!.trigger("click");
+    await flushPromises();
+    expect(captureCalls).toEqual([]);
+    expect(app.toasts.some((t) => t.message.includes("未保存的源码修改"))).toBe(true);
+    expect((textarea.element as HTMLTextAreaElement).value).toBe("# 未保存源码");
+    wrapper.unmount();
+  });
+
+  it("respects an explicit AI image opt-out in AiNotePanel when image config toggles", async () => {
+    const ai = useAiStore();
+    await ai.saveConfig(BASE_CONFIG);
+    const wrapper = mount(AiNotePanel, {
+      props: {
+        sessionId: "sess-1",
+        sessionTitle: "测试会话",
+        segmentCount: 3,
+        hasVideoSource: false,
+      },
+      global: { plugins: [pinia] },
+    });
+    await flushPromises();
+    const chip = wrapper.findAll(".visual-chip").find((l) => l.text().includes("AI 文生配图"))!;
+    const checkbox = chip.find('input[type="checkbox"]');
+    expect((checkbox.element as HTMLInputElement).checked).toBe(true);
+    await checkbox.setValue(false);
+    expect(ai.visualOptions.include_ai_images).toBe(false);
+    ai.config.image_gen = { ...ai.config.image_gen!, enabled: false };
+    await nextTick();
+    ai.config.image_gen = { ...ai.config.image_gen!, enabled: true };
+    await nextTick();
+    expect((checkbox.element as HTMLInputElement).checked).toBe(false);
+    expect(ai.visualOptions.include_ai_images).toBe(false);
+    wrapper.unmount();
+  });
+
+  it("uses the selected model override when regenerating and leaves overwrite dialogs to another view", async () => {
+    const ai = useAiStore();
+    await ai.saveConfig(BASE_CONFIG);
+    transport.notesBySession["sess-1"] = [makeNote()];
+    await ai.loadNotes("sess-1");
+    ai.pendingNoteOverwrite = {
+      noteId: "note-1",
+      grantId: "g-1",
+      path: "C:\\exports\\note.md",
+    };
+    let requestedProfileId: string | null | undefined = null;
+    transport.generateAiNoteImpl = async (req, onEvent) => {
+      requestedProfileId = req.profile_id;
+      const note = makeNote({ note_id: "note-2", model: "m2" });
+      onEvent({
+        type: "started",
+        job_id: "job-p2",
+        session_id: "sess-1",
+        model: "m2",
+        template: "auto",
+      });
+      onEvent({ type: "completed", job_id: "job-p2", note });
+      transport.notesBySession["sess-1"] = [note, makeNote()];
+      return { job_id: "job-p2" };
+    };
+    const wrapper = mount(AiNotePanel, {
+      props: {
+        sessionId: "sess-1",
+        sessionTitle: "测试会话",
+        segmentCount: 3,
+        hasVideoSource: false,
+      },
+      global: { plugins: [pinia] },
+    });
+    await flushPromises();
+    expect(wrapper.text()).not.toContain("文件已存在");
+    await wrapper.findAll("button").find((b) => b.text() === "重新整理")!.trigger("click");
+    await wrapper.find('select[aria-label="选择 AI 模型"]').setValue("p2");
+    await wrapper.findAll("button").find((b) => b.text() === "生成新版本")!.trigger("click");
+    await flushPromises();
+    expect(requestedProfileId).toBe("p2");
+    wrapper.unmount();
+  });
+
+  it("switches image-generation defaults and size options with the selected protocol", async () => {
+    const ai = useAiStore();
+    await ai.loadConfig();
+    await ai.loadVideoTools();
+    ai.openConfigModal();
+    const wrapper = mount(AiConfigModal, {
+      global: { plugins: [pinia], stubs: { teleport: true } },
+    });
+    await flushPromises();
+    await wrapper.find(".ai-image-gen-nav button").trigger("click");
+    await wrapper.find("#img-proto").setValue("openai_compatible");
+    expect((wrapper.find("#img-base").element as HTMLInputElement).value).toBe(
+      "https://api.openai.com/v1",
+    );
+    expect((wrapper.find("#img-model").element as HTMLInputElement).value).toBe("gpt-image-1");
+    expect((wrapper.find("#img-size").element as HTMLSelectElement).value).toBe("1536x1024");
+    expect(
+      wrapper.findAll("#img-size option").map((o) => (o.element as HTMLOptionElement).value),
+    ).toEqual(["1536x1024", "1024x1024", "1024x1536", "auto"]);
+
+    await wrapper.find("#img-proto").setValue("magpie_cli");
+    expect((wrapper.find("#img-base").element as HTMLInputElement).value).toBe("magpie");
+    expect((wrapper.find("#img-size").element as HTMLSelectElement).value).toBe("16:9");
+
+    await wrapper.find("#img-proto").setValue("gemini");
+    expect((wrapper.find("#img-base").element as HTMLInputElement).value).toBe(
+      "https://generativelanguage.googleapis.com",
+    );
+    expect((wrapper.find("#img-model").element as HTMLInputElement).value).toBe(
+      "gemini-2.5-flash-image",
+    );
+    expect(
+      wrapper.findAll("#img-size option").map((o) => (o.element as HTMLOptionElement).value),
+    ).toEqual(["16:9", "4:3", "1:1", "9:16"]);
+    wrapper.unmount();
+  });
+
+  it("does not auto-organize or navigate after the user cancels an import", async () => {
+    const ai = useAiStore();
+    const history = useHistoryStore();
+    await ai.loadConfig();
+    await ai.loadVideoTools();
+    let onEvent: ((ev: VideoImportEvent) => void) | null = null;
+    transport.importVideo = async (_req, cb) => {
+      onEvent = cb;
+      return { job_id: "cancel-job" };
+    };
+    const cancelledJobs: string[] = [];
+    transport.cancelVideoImport = async (req) => {
+      cancelledJobs.push(req.job_id);
+    };
+    let loadSessionsCalls = 0;
+    history.loadSessions = async () => {
+      loadSessionsCalls += 1;
+    };
+    ai.openImportModal();
+    const wrapper = mount(ImportVideoModal, {
+      global: { plugins: [pinia], stubs: { teleport: true } },
+    });
+    await flushPromises();
+    await wrapper.find("#video-url-input").setValue("https://example.com/video");
+    await wrapper.findAll("button").find((b) => b.text() === "开始导入")!.trigger("click");
+    await flushPromises();
+    expect(ai.importingVideo).toBe(true);
+    await wrapper.findAll("button").find((b) => b.text() === "取消导入")!.trigger("click");
+    await flushPromises();
+    expect(cancelledJobs).toEqual(["cancel-job"]);
+    expect(wrapper.find(".import-video-modal").exists()).toBe(false);
+    onEvent!({
+      type: "completed",
+      job_id: "cancel-job",
+      session: makeVideoSession("sess-cancelled", "https://example.com/video"),
+      used_subtitles: true,
+    });
+    await flushPromises();
+    expect(loadSessionsCalls).toBe(0);
+    wrapper.unmount();
   });
 });

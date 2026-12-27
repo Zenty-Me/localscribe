@@ -14,6 +14,7 @@ const autoOrganize = ref(true);
 const includeKeyframes = ref(true);
 const includeMermaid = ref(true);
 const includeAiImages = ref(false);
+const cancelledByUser = ref(false);
 
 const hasTools = computed(() => Boolean(ai.videoTools?.yt_dlp_path));
 const canSubmit = computed(
@@ -31,25 +32,34 @@ watch(
     if (!ai.configLoaded) {
       await ai.loadConfig().catch(() => {});
     }
-    includeAiImages.value = Boolean(ai.config.image_gen?.enabled);
+    ai.syncImageGenDefault(Boolean(ai.config.image_gen?.enabled));
+    includeAiImages.value = ai.visualOptions.include_ai_images;
   },
 );
 
+function onAiImagesChange(event: Event): void {
+  const checked = (event.target as HTMLInputElement).checked;
+  includeAiImages.value = checked;
+  ai.setVisualOptions({ include_ai_images: checked });
+}
+
 async function submit(): Promise<void> {
   if (!canSubmit.value) return;
+  cancelledByUser.value = false;
   const browser = cookiesBrowser.value || null;
   ai.preferredCookiesBrowser = browser;
-  ai.visualOptions = {
+  ai.setVisualOptions({
     include_keyframes: includeKeyframes.value,
     include_mermaid: includeMermaid.value,
     include_ai_images: includeAiImages.value,
     max_keyframes: 4,
     max_ai_images: 2,
-  };
+  });
   await ai.importVideo({
     url: url.value.trim(),
     cookiesBrowser: browser,
     onCompleted: async (session, usedSubtitles) => {
+      if (cancelledByUser.value) return;
       url.value = "";
       ai.closeImportModal();
       await history.loadSessions(true);
@@ -66,6 +76,7 @@ async function submit(): Promise<void> {
 
 function close(): void {
   if (ai.importingVideo) {
+    cancelledByUser.value = true;
     void ai.cancelVideoImport();
   }
   ai.closeImportModal();
@@ -145,7 +156,12 @@ function close(): void {
               <span>矢量流程图</span>
             </label>
             <label class="visual-chip" :class="{ active: includeAiImages }">
-              <input v-model="includeAiImages" type="checkbox" :disabled="ai.importingVideo" />
+              <input
+                :checked="includeAiImages"
+                type="checkbox"
+                :disabled="ai.importingVideo"
+                @change="onAiImagesChange"
+              />
               <span>AI 文生配图{{ ai.config.image_gen?.enabled ? "（Magpie）" : "" }}</span>
             </label>
           </div>

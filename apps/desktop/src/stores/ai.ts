@@ -224,7 +224,22 @@ export const useAiStore = defineStore("ai", () => {
     max_keyframes: 4,
     max_ai_images: 2,
   });
+  const visualOptionsTouched = ref(false);
   const capturingAsset = ref(false);
+
+  function setVisualOptions(patch: Partial<NoteVisualOptions>): void {
+    visualOptions.value = { ...visualOptions.value, ...patch };
+    if (patch.include_ai_images !== undefined) {
+      visualOptionsTouched.value = true;
+    }
+  }
+
+  function syncImageGenDefault(enabled: boolean): void {
+    if (visualOptionsTouched.value) return;
+    if (visualOptions.value.include_ai_images !== enabled) {
+      visualOptions.value = { ...visualOptions.value, include_ai_images: enabled };
+    }
+  }
 
   const activeProfile = computed<AiProviderProfile | null>(() => {
     const id = config.value.active_profile_id;
@@ -322,9 +337,12 @@ export const useAiStore = defineStore("ai", () => {
 
     generating.value = true;
     generatingSessionId.value = params.sessionId;
+    currentJobId.value = null;
     streamingMarkdown.value = "";
     progressMessage.value = "正在连接 AI 模型并分析转写内容…";
     generateError.value = null;
+    let settled = false;
+    let lastWarning: string | null = null;
 
     const effectiveVisuals: NoteVisualOptions = params.visuals ?? { ...visualOptions.value };
     const effectiveCookies = params.cookiesBrowser ?? preferredCookiesBrowser.value;
@@ -347,12 +365,14 @@ export const useAiStore = defineStore("ai", () => {
               break;
             case "progress":
               progressMessage.value = ev.message;
+              if (ev.message.startsWith("⚠️")) lastWarning = ev.message;
               break;
             case "chunk":
               progressMessage.value = null;
               streamingMarkdown.value += ev.delta;
               break;
             case "completed": {
+              settled = true;
               generating.value = false;
               generatingSessionId.value = null;
               currentJobId.value = null;
@@ -367,11 +387,16 @@ export const useAiStore = defineStore("ai", () => {
                 ],
               };
               selectedNoteId.value = ev.note.note_id;
-              useAppStore().pushToast("AI 结构化笔记已生成并保存", "success");
+              if (lastWarning) {
+                useAppStore().pushToast(lastWarning, "info");
+              } else {
+                useAppStore().pushToast("AI 结构化笔记已生成并保存", "success");
+              }
               params.onCompleted?.(ev.note);
               break;
             }
             case "cancelled":
+              settled = true;
               generating.value = false;
               generatingSessionId.value = null;
               currentJobId.value = null;
@@ -380,6 +405,7 @@ export const useAiStore = defineStore("ai", () => {
               useAppStore().pushToast("已取消 AI 整理", "info");
               break;
             case "error":
+              settled = true;
               generating.value = false;
               generatingSessionId.value = null;
               currentJobId.value = null;
@@ -390,8 +416,9 @@ export const useAiStore = defineStore("ai", () => {
           }
         },
       );
-      currentJobId.value = receipt.job_id;
+      if (!settled) currentJobId.value = receipt.job_id;
     } catch (e) {
+      settled = true;
       generating.value = false;
       generatingSessionId.value = null;
       currentJobId.value = null;
@@ -547,9 +574,11 @@ export const useAiStore = defineStore("ai", () => {
   }): Promise<void> {
     if (importingVideo.value) return;
     importingVideo.value = true;
+    currentVideoJobId.value = null;
     importError.value = null;
     importProgressMessage.value = "正在解析视频链接…";
     importProgressPercent.value = 5;
+    let settled = false;
 
     try {
       const receipt = await ipc().importVideo(
@@ -565,6 +594,7 @@ export const useAiStore = defineStore("ai", () => {
               importProgressPercent.value = ev.percent;
               break;
             case "completed":
+              settled = true;
               importingVideo.value = false;
               currentVideoJobId.value = null;
               importProgressMessage.value = null;
@@ -572,6 +602,7 @@ export const useAiStore = defineStore("ai", () => {
               params.onCompleted?.(ev.session, ev.used_subtitles);
               break;
             case "cancelled":
+              settled = true;
               importingVideo.value = false;
               currentVideoJobId.value = null;
               importProgressMessage.value = null;
@@ -579,6 +610,7 @@ export const useAiStore = defineStore("ai", () => {
               useAppStore().pushToast("已取消视频导入", "info");
               break;
             case "error":
+              settled = true;
               importingVideo.value = false;
               currentVideoJobId.value = null;
               importProgressMessage.value = null;
@@ -589,8 +621,9 @@ export const useAiStore = defineStore("ai", () => {
           }
         },
       );
-      currentVideoJobId.value = receipt.job_id;
+      if (!settled) currentVideoJobId.value = receipt.job_id;
     } catch (e) {
+      settled = true;
       importingVideo.value = false;
       currentVideoJobId.value = null;
       importProgressMessage.value = null;
@@ -606,22 +639,37 @@ export const useAiStore = defineStore("ai", () => {
     await ipc().cancelVideoImport({ job_id: jobId });
   }
 
+  async function appendAssetToLatestNote(
+    sessionId: string,
+    noteId: string,
+    asset: AssetCaptureResult,
+    successMessage: string,
+  ): Promise<void> {
+    const latest = (notesBySession.value[sessionId] ?? []).find((n) => n.note_id === noteId);
+    if (!latest) {
+      useAppStore().pushToast("原笔记已删除", "error");
+      return;
+    }
+    const nextMd = `${latest.markdown.trimEnd()}\n\n![${asset.caption}](${asset.asset_url})\n`;
+    await updateNote(latest, { markdown: nextMd });
+    useAppStore().pushToast(successMessage, "success");
+  }
+
   async function captureFrameAndAppend(
     note: SessionNoteRow,
     timestampMs: number,
     caption?: string,
   ): Promise<AssetCaptureResult> {
     capturingAsset.value = true;
+    const { session_id: sessionId, note_id: noteId } = note;
     try {
       const asset = await ipc().captureVideoFrame({
-        session_id: note.session_id,
+        session_id: sessionId,
         timestamp_ms: timestampMs,
         caption: caption || "视频关键帧",
         cookies_browser: preferredCookiesBrowser.value,
       });
-      const nextMd = `${note.markdown.trimEnd()}\n\n![${asset.caption}](${asset.asset_url})\n`;
-      await updateNote(note, { markdown: nextMd });
-      useAppStore().pushToast("已截取视频原画并插入笔记", "success");
+      await appendAssetToLatestNote(sessionId, noteId, asset, "已截取视频原画并插入笔记");
       return asset;
     } catch (e) {
       useAppStore().pushToast(`截取视频画面失败：${toAppError(e).message}`, "error");
@@ -637,15 +685,14 @@ export const useAiStore = defineStore("ai", () => {
     caption?: string,
   ): Promise<AssetCaptureResult> {
     capturingAsset.value = true;
+    const { session_id: sessionId, note_id: noteId } = note;
     try {
       const asset = await ipc().generateNoteImage({
-        session_id: note.session_id,
+        session_id: sessionId,
         prompt,
         caption: caption || "AI 概念配图",
       });
-      const nextMd = `${note.markdown.trimEnd()}\n\n![${asset.caption}](${asset.asset_url})\n`;
-      await updateNote(note, { markdown: nextMd });
-      useAppStore().pushToast("AI 配图已生成并插入笔记", "success");
+      await appendAssetToLatestNote(sessionId, noteId, asset, "AI 配图已生成并插入笔记");
       return asset;
     } catch (e) {
       useAppStore().pushToast(`AI 生图失败：${toAppError(e).message}`, "error");
@@ -682,6 +729,7 @@ export const useAiStore = defineStore("ai", () => {
     importError,
     preferredCookiesBrowser,
     visualOptions,
+    visualOptionsTouched,
     capturingAsset,
     activeProfile,
     hasConfiguredProvider,
@@ -705,6 +753,8 @@ export const useAiStore = defineStore("ai", () => {
     closeImportModal,
     importVideo,
     cancelVideoImport,
+    setVisualOptions,
+    syncImageGenDefault,
     captureFrameAndAppend,
     generateImageAndAppend,
   };

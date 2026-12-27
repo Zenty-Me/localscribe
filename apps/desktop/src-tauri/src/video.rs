@@ -1,8 +1,11 @@
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -25,6 +28,76 @@ fn hidden_command(exe: &Path) -> Command {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     cmd
+}
+
+/// Runs a child process while draining stdout/stderr on helper threads and polling `cancel`
+/// every 100ms so long-running `yt-dlp` / `ffmpeg` jobs can be killed promptly.
+pub(crate) fn run_cancellable_command(cmd: &mut Command, cancel: &AtomicBool) -> AppResult<Output> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(AppError::new(ErrorCode::Cancelled, Stage::Ipc, "已取消"));
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| {
+        AppError::new(
+            ErrorCode::Internal,
+            Stage::Ipc,
+            format!("启动子进程失败：{e}"),
+        )
+    })?;
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout = stdout_handle
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                let stderr = stderr_handle
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                return Ok(Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            Ok(None) => {
+                if cancel.load(Ordering::SeqCst) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(AppError::new(ErrorCode::Cancelled, Stage::Ipc, "已取消"));
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(AppError::new(
+                    ErrorCode::Internal,
+                    Stage::Ipc,
+                    format!("等待子进程失败：{e}"),
+                ));
+            }
+        }
+    }
 }
 
 fn find_in_path(names: &[&str]) -> Option<PathBuf> {
@@ -278,63 +351,102 @@ fn extract_lang_keys(v: &serde_json::Value, field: &str) -> Vec<String> {
 /// Picks up to 2 best single-language subtitle targets `(is_manual, lang_code)` so `yt-dlp`
 /// downloads one exact track at a time instead of triggering YouTube 429 rate-limits on
 /// auto-translated tracks like `zh-Hans`.
-fn pick_best_subtitle_candidates(
-    manual: &[String],
-    auto: &[String],
-) -> Vec<(bool, String)> {
-    const PRIORITY: &[&str] = &[
+fn pick_best_subtitle_candidates(manual: &[String], auto: &[String]) -> Vec<(bool, String)> {
+    const MANUAL_PRIORITY: &[&str] = &[
         "zh-hans",
         "zh-cn",
         "zh",
         "zh-hant",
         "zh-tw",
         "zh-hk",
-        "ai-zh",
-        "en-orig",
         "en",
+        "en-orig",
+        "en-us",
+        "en-gb",
+        "ai-zh",
+    ];
+    // Native/original audio auto-captions first; translated variants (zh-Hans etc.) after
+    // because YouTube rate-limits them aggressively.
+    const AUTO_PRIORITY: &[&str] = &[
+        "en-orig",
+        "zh",
+        "en",
+        "zh-hans",
+        "zh-cn",
+        "zh-hant",
+        "zh-tw",
+        "zh-hk",
+        "ai-zh",
         "en-us",
         "en-gb",
     ];
 
-    let rank_of = |lang: &str| -> usize {
+    fn rank(lang: &str, priority: &[&str]) -> (usize, String) {
         let lower = lang.to_ascii_lowercase();
-        if let Some(pos) = PRIORITY.iter().position(|p| *p == lower) {
-            return pos;
+        let pos = priority
+            .iter()
+            .position(|p| *p == lower)
+            .unwrap_or_else(|| {
+                if lower.starts_with("zh") {
+                    priority.len()
+                } else if lower.starts_with("en") {
+                    priority.len() + 1
+                } else {
+                    priority.len() + 2
+                }
+            });
+        (pos, lower)
+    }
+
+    fn is_zh_en(lang: &str) -> bool {
+        let lower = lang.to_ascii_lowercase();
+        lower.starts_with("zh") || lower.starts_with("en")
+    }
+
+    // Drop YouTube auto-translation pairs such as "zh-Hans-en" / "en-zh".
+    fn is_native_zh_en_auto(lang: &str) -> bool {
+        let lower = lang.to_ascii_lowercase();
+        if lower.starts_with("zh") {
+            !lower.ends_with("-en") && !lower.contains("-en-")
+        } else if lower.starts_with("en") {
+            !lower.ends_with("-zh") && !lower.contains("-zh-")
+        } else {
+            false
         }
-        if lower.starts_with("zh") && !lower.contains("-en") {
-            return PRIORITY.len();
+    }
+
+    fn push(out: &mut Vec<(bool, String)>, is_manual: bool, lang: &str) {
+        if out.len() >= 2 {
+            return;
         }
-        if lower.starts_with("en") && !lower.contains("-zh") {
-            return PRIORITY.len() + 1;
+        let item = (is_manual, lang.to_string());
+        if !out.contains(&item) {
+            out.push(item);
         }
-        PRIORITY.len() + 2
-    };
+    }
 
     let mut out = Vec::new();
 
-    if !manual.is_empty() {
-        let mut sorted: Vec<&String> = manual.iter().collect();
-        sorted.sort_by_key(|k| (rank_of(k), k.as_str()));
-        out.push((true, sorted[0].clone()));
+    let mut manual_zh_en: Vec<&String> = manual.iter().filter(|l| is_zh_en(l)).collect();
+    manual_zh_en.sort_by_key(|l| rank(l.as_str(), MANUAL_PRIORITY));
+    for lang in manual_zh_en {
+        push(&mut out, true, lang);
     }
 
-    if !auto.is_empty() {
-        // Prefer native / original auto-captions (skip YouTube translated pairs like "zh-Hans-en" or "en-zh")
-        let mut native: Vec<&String> = auto
-            .iter()
-            .filter(|k| {
-                let lower = k.to_ascii_lowercase();
-                PRIORITY.iter().any(|p| *p == lower)
-            })
-            .collect();
-        if native.is_empty() {
-            native = auto.iter().collect();
-        }
-        native.sort_by_key(|k| (rank_of(k), k.as_str()));
-        let best_auto = native[0].clone();
-        if !out.iter().any(|(is_m, l)| !is_m && l == &best_auto) {
-            out.push((false, best_auto));
-        }
+    let mut auto_native_zh_en: Vec<&String> = auto
+        .iter()
+        .filter(|l| is_native_zh_en_auto(l))
+        .collect();
+    auto_native_zh_en.sort_by_key(|l| rank(l.as_str(), AUTO_PRIORITY));
+    for lang in auto_native_zh_en {
+        push(&mut out, false, lang);
+    }
+
+    for lang in manual.iter().filter(|l| !is_zh_en(l)) {
+        push(&mut out, true, lang);
+    }
+    for lang in auto.iter().filter(|l| !is_native_zh_en_auto(l)) {
+        push(&mut out, false, lang);
     }
 
     out
@@ -357,6 +469,7 @@ fn fetch_video_metadata(
     url: &str,
     cookies_browser: Option<&str>,
     proxy: Option<&str>,
+    cancel: &AtomicBool,
 ) -> AppResult<VideoMetadata> {
     let mut cmd = hidden_command(yt_dlp);
     cmd.args([
@@ -370,12 +483,16 @@ fn fetch_video_metadata(
     apply_cookies_arg(&mut cmd, cookies_browser);
     cmd.arg(url);
 
-    let output = cmd.output().map_err(|e| {
-        AppError::new(
-            ErrorCode::Internal,
-            Stage::Ipc,
-            format!("启动 yt-dlp 失败：{e}"),
-        )
+    let output = run_cancellable_command(&mut cmd, cancel).map_err(|e| {
+        if e.code == ErrorCode::Cancelled {
+            e
+        } else {
+            AppError::new(
+                ErrorCode::Internal,
+                Stage::Ipc,
+                format!("启动 yt-dlp 失败：{}", e.message),
+            )
+        }
     })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -419,19 +536,53 @@ fn fetch_video_metadata(
     })
 }
 
+fn summarize_subtitle_failure(stderr: &str) -> String {
+    let lower = stderr.to_ascii_lowercase();
+    if let Some(idx) = lower.find("http error ") {
+        let digits: String = lower[idx + "http error ".len()..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if !digits.is_empty() {
+            return format!("HTTP {digits}");
+        }
+    }
+    if lower.contains("429") {
+        return "HTTP 429".to_string();
+    }
+    if lower.contains("requested format is not available") || lower.contains("no subtitle") {
+        return "无可用字幕格式".to_string();
+    }
+    stderr
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| l.trim().chars().take(80).collect())
+        .unwrap_or_else(|| "未知错误".to_string())
+}
+
 fn try_download_subtitles(
     yt_dlp: &Path,
     meta: &VideoMetadata,
     cookies_browser: Option<&str>,
     proxy: Option<&str>,
     work_dir: &Path,
-) -> Option<Vec<ImportedSegmentInput>> {
+    cancel: &AtomicBool,
+) -> AppResult<Vec<ImportedSegmentInput>> {
     let candidates = pick_best_subtitle_candidates(&meta.manual_sub_langs, &meta.auto_sub_langs);
     if candidates.is_empty() {
-        return None;
+        return Err(AppError::new(
+            ErrorCode::NotFound,
+            Stage::Ipc,
+            "该视频没有可用字幕",
+        ));
     }
 
+    let mut last_failure = "未找到可用字幕文件".to_string();
     for (attempt, (is_manual, lang)) in candidates.into_iter().enumerate() {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(AppError::new(ErrorCode::Cancelled, Stage::Ipc, "导入已取消"));
+        }
         let sub_dir = work_dir.join(format!("sub_{attempt}"));
         let _ = fs::create_dir_all(&sub_dir);
         let out_tmpl = sub_dir.join("sub.%(ext)s");
@@ -457,7 +608,11 @@ fn try_download_subtitles(
         apply_cookies_arg(&mut cmd, cookies_browser);
         cmd.arg(&meta.canonical_url);
 
-        let _ = cmd.output();
+        let output = run_cancellable_command(&mut cmd, cancel)?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            last_failure = summarize_subtitle_failure(&stderr);
+        }
 
         let sub_files: Vec<PathBuf> = fs::read_dir(&sub_dir)
             .ok()
@@ -472,16 +627,25 @@ fn try_download_subtitles(
             })
             .collect();
 
+        let mut found_file = false;
         for path in sub_files {
             if let Ok(raw) = fs::read_to_string(&path) {
+                found_file = true;
                 let parsed = parse_subtitle_content(&raw);
                 if !parsed.is_empty() {
-                    return Some(parsed);
+                    return Ok(parsed);
                 }
             }
         }
+        if output.status.success() && !found_file {
+            last_failure = "未找到可用字幕文件".to_string();
+        }
     }
-    None
+    Err(AppError::new(
+        ErrorCode::ModelDownloadFailed,
+        Stage::Ipc,
+        last_failure,
+    ))
 }
 
 pub fn parse_timestamp_token(raw: &str) -> Option<u64> {
@@ -532,7 +696,7 @@ fn strip_vtt_markup(input: &str) -> String {
 /// Parses `.vtt` / `.srt` subtitles, deduplicates YouTube rolling lines, and merges short cues
 /// into clean ~10–15s reading paragraphs with exact timestamps.
 pub fn parse_subtitle_content(raw: &str) -> Vec<ImportedSegmentInput> {
-    let mut cues: Vec<(u64, u64, String)> = Vec::new();
+    let mut cues: Vec<(u64, u64, Vec<String>)> = Vec::new();
     let lines: Vec<&str> = raw.lines().collect();
     let mut i = 0;
 
@@ -554,9 +718,8 @@ pub fn parse_subtitle_content(raw: &str) -> Vec<ImportedSegmentInput> {
                     }
                     i += 1;
                 }
-                let text = text_lines.join(" ").trim().to_string();
-                if !text.is_empty() {
-                    cues.push((start_ms, end_ms.max(start_ms), text));
+                if !text_lines.is_empty() {
+                    cues.push((start_ms, end_ms.max(start_ms), text_lines));
                 }
                 continue;
             }
@@ -564,23 +727,26 @@ pub fn parse_subtitle_content(raw: &str) -> Vec<ImportedSegmentInput> {
         i += 1;
     }
 
-    // Deduplicate overlapping rolling-caption lines (common in YouTube auto-captions)
+    // Deduplicate overlapping rolling-caption cues (common in YouTube auto-captions).
+    // Only cues within 1.5s of the previous cue are treated as rolling captions; repeated
+    // phrases spoken later must be preserved.
     let mut deduped: Vec<(u64, u64, String)> = Vec::new();
-    let mut prev_text = String::new();
-    for (start_ms, end_ms, text) in cues {
-        let trimmed = text.trim();
-        if trimmed.is_empty() || trimmed == prev_text {
-            continue;
-        }
-        // If this cue starts with the previous cue's full text, keep only the new suffix.
-        let novel = if !prev_text.is_empty() && trimmed.starts_with(&prev_text) {
-            trimmed[prev_text.len()..].trim().to_string()
+    let mut prev_end_ms: Option<u64> = None;
+    let mut prev_lines: Vec<String> = Vec::new();
+    for (start_ms, end_ms, new_lines) in cues {
+        let near_prev = prev_end_ms
+            .map(|pe| start_ms <= pe.saturating_add(1500))
+            .unwrap_or(false);
+        let novel = if near_prev && !prev_lines.is_empty() {
+            dedupe_rolling_cue_lines(&prev_lines, &new_lines)
         } else {
-            trimmed.to_string()
+            new_lines.join(" ")
         };
-        prev_text = trimmed.to_string();
-        if !novel.is_empty() {
-            deduped.push((start_ms, end_ms, novel));
+        prev_end_ms = Some(end_ms);
+        prev_lines = new_lines;
+        let trimmed = novel.trim();
+        if !trimmed.is_empty() {
+            deduped.push((start_ms, end_ms, trimmed.to_string()));
         }
     }
 
@@ -598,14 +764,12 @@ pub fn parse_subtitle_content(raw: &str) -> Vec<ImportedSegmentInput> {
 
         if should_merge {
             if let Some(last) = merged.last_mut() {
-                if !last.text.ends_with(|c: char| matches!(c, '。' | '！' | '？' | '.' | '!' | '?'))
-                    && last
-                        .text
-                        .chars()
-                        .last()
-                        .map(|c| c.is_ascii_alphanumeric())
-                        .unwrap_or(false)
-                {
+                let prev_last = last.text.chars().last();
+                let next_first = text.chars().next();
+                let needs_space = matches!(prev_last, Some(c) if c.is_ascii_alphanumeric()
+                    || matches!(c, '.' | '!' | '?' | ',' | ':' | ';'))
+                    && matches!(next_first, Some(c) if c.is_ascii_alphanumeric());
+                if needs_space && !last.text.ends_with(' ') {
                     last.text.push(' ');
                 }
                 last.text.push_str(&text);
@@ -621,6 +785,49 @@ pub fn parse_subtitle_content(raw: &str) -> Vec<ImportedSegmentInput> {
     }
 
     merged
+}
+
+/// Returns the novel text of `new_lines` relative to the previous rolling caption's `prev_lines`.
+/// Handles exact repeats, prefix continuations, repeated leading lines, and suffix-prefix overlap.
+fn dedupe_rolling_cue_lines(prev_lines: &[String], new_lines: &[String]) -> String {
+    let prev_full = prev_lines.join(" ");
+    let new_full = new_lines.join(" ");
+    if new_full == prev_full {
+        return String::new();
+    }
+    if let Some(rest) = new_full.strip_prefix(prev_full.as_str()) {
+        return rest.trim().to_string();
+    }
+    // YouTube multiline rolling captions often repeat the last line of the previous cue.
+    let mut drop_count = 0usize;
+    while drop_count < new_lines.len()
+        && prev_lines.iter().any(|p| p == &new_lines[drop_count])
+    {
+        drop_count += 1;
+    }
+    if drop_count > 0 {
+        return new_lines[drop_count..].join(" ");
+    }
+    // Longest word suffix of previous text matching a prefix of the new text.
+    let prev_words: Vec<&str> = prev_full.split_whitespace().collect();
+    let new_words: Vec<&str> = new_full.split_whitespace().collect();
+    let max_word_overlap = prev_words.len().min(new_words.len());
+    for overlap in (1..=max_word_overlap).rev() {
+        if prev_words[prev_words.len() - overlap..] == new_words[..overlap] {
+            return new_words[overlap..].join(" ");
+        }
+    }
+    // Char-level fallback for unspaced Chinese rolling captions, requiring >=2 chars to avoid
+    // trimming accidental single-character overlaps.
+    let prev_chars: Vec<char> = prev_full.chars().collect();
+    let new_chars: Vec<char> = new_full.chars().collect();
+    let max_char_overlap = prev_chars.len().min(new_chars.len());
+    for overlap in (2..=max_char_overlap).rev() {
+        if prev_chars[prev_chars.len() - overlap..] == new_chars[..overlap] {
+            return new_chars[overlap..].iter().collect::<String>().trim().to_string();
+        }
+    }
+    new_full
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -655,12 +862,16 @@ fn offline_transcribe_video(
     apply_cookies_arg(&mut dl, cookies_browser);
     dl.arg(url);
 
-    let dl_out = dl.output().map_err(|e| {
-        AppError::new(
-            ErrorCode::ModelDownloadFailed,
-            Stage::Ipc,
-            format!("下载视频音轨失败：{e}"),
-        )
+    let dl_out = run_cancellable_command(&mut dl, cancel).map_err(|e| {
+        if e.code == ErrorCode::Cancelled {
+            e
+        } else {
+            AppError::new(
+                ErrorCode::ModelDownloadFailed,
+                Stage::Ipc,
+                format!("下载视频音轨失败：{}", e.message),
+            )
+        }
     })?;
     if !dl_out.status.success() {
         let stderr = String::from_utf8_lossy(&dl_out.stderr);
@@ -694,19 +905,26 @@ fn offline_transcribe_video(
 
     on_progress("transcode", "正在转换为 16kHz 语音流…", Some(32));
     let wav_path = work_dir.join("audio_16k.wav");
-    let ff = hidden_command(ffmpeg)
-        .args(["-y", "-i"])
-        .arg(&downloaded_audio)
-        .args(["-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"])
-        .arg(&wav_path)
-        .output()
-        .map_err(|e| {
+    let mut ff_cmd = hidden_command(ffmpeg);
+    let ff = run_cancellable_command(
+        ff_cmd
+            .args(["-y", "-i"])
+            .arg(&downloaded_audio)
+            .args(["-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"])
+            .arg(&wav_path),
+        cancel,
+    )
+    .map_err(|e| {
+        if e.code == ErrorCode::Cancelled {
+            e
+        } else {
             AppError::new(
                 ErrorCode::Internal,
                 Stage::Audio,
-                format!("启动 ffmpeg 转码失败：{e}"),
+                format!("启动 ffmpeg 转码失败：{}", e.message),
             )
-        })?;
+        }
+    })?;
     if !ff.status.success() {
         return Err(AppError::new(
             ErrorCode::AudioPipelineError,
@@ -770,6 +988,7 @@ fn offline_transcribe_video(
     let mut in_speech = false;
     let mut seg_start = 0usize;
     let mut silence_count = 0usize;
+    let mut last_end = 0usize;
 
     let mut pos = 0usize;
     while pos + WIN <= samples.len() {
@@ -781,7 +1000,7 @@ fn offline_transcribe_video(
         if !in_speech {
             if prob >= SPEECH_THRESH {
                 in_speech = true;
-                seg_start = pos.saturating_sub(PRE_ROLL_SAMPLES);
+                seg_start = pos.saturating_sub(PRE_ROLL_SAMPLES).max(last_end);
                 silence_count = 0;
             }
         } else {
@@ -793,6 +1012,7 @@ fn offline_transcribe_video(
             let seg_len = (pos + WIN).saturating_sub(seg_start);
             if silence_count >= SILENCE_TAIL_WINDOWS || seg_len >= MAX_SEG_SAMPLES {
                 ranges.push((seg_start, pos + WIN));
+                last_end = pos + WIN;
                 in_speech = false;
                 silence_count = 0;
             }
@@ -878,13 +1098,16 @@ pub fn run_video_import(
         AppError::new(
             ErrorCode::NotFound,
             Stage::Ipc,
-            "未检测到 yt-dlp，请将 yt-dlp.exe 放入 PATH 或 %LOCALAPPDATA%\\LocalScribe\\tools\\",
+            format!(
+                "未检测到 yt-dlp，请将 yt-dlp.exe 放入 PATH 或 {}（通常为 %LOCALAPPDATA%\\LocalScribe\\data\\tools\\）",
+                data_dir.join("tools").display()
+            ),
         )
     })?;
 
     let proxy = detect_system_proxy();
     on_progress("metadata", "正在解析视频信息…", Some(5));
-    let meta = fetch_video_metadata(&yt_dlp, &url, cookies_browser, proxy.as_deref())?;
+    let meta = fetch_video_metadata(&yt_dlp, &url, cookies_browser, proxy.as_deref(), &cancel)?;
     if cancel.load(Ordering::SeqCst) {
         return Err(AppError::new(ErrorCode::Cancelled, Stage::Ipc, "导入已取消"));
     }
@@ -899,42 +1122,53 @@ pub fn run_video_import(
 
     on_progress("subtitles", &format!("正在提取字幕：{}…", meta.title), Some(15));
     let (segments, model_id, model_version, precision, backend, used_subtitles) =
-        if let Some(sub_segments) = try_download_subtitles(
+        match try_download_subtitles(
             &yt_dlp,
             &meta,
             cookies_browser,
             proxy.as_deref(),
             work_dir.path(),
+            &cancel,
         ) {
-            (
+            Ok(sub_segments) => (
                 sub_segments,
                 "video_subtitles".to_string(),
                 "yt-dlp".to_string(),
                 Precision::Int8,
                 InferenceBackend::Cpu,
                 true,
-            )
-        } else {
-            let ffmpeg = find_ffmpeg(data_dir).ok_or_else(|| {
-                AppError::new(
-                    ErrorCode::NotFound,
-                    Stage::Ipc,
-                    "视频无现成字幕，且未检测到 ffmpeg 无法转码音轨；请安装 ffmpeg 到 PATH",
-                )
-            })?;
-            let (segs, mid, mver, prec, back) = offline_transcribe_video(
-                &yt_dlp,
-                &ffmpeg,
-                runtime_dir,
-                models,
-                &meta.canonical_url,
-                cookies_browser,
-                proxy.as_deref(),
-                work_dir.path(),
-                &cancel,
-                &mut on_progress,
-            )?;
-            (segs, mid, mver, prec, back, false)
+            ),
+            Err(sub_err) if sub_err.code == ErrorCode::Cancelled => return Err(sub_err),
+            Err(sub_err) => {
+                on_progress(
+                    "subtitles",
+                    &format!(
+                        "字幕下载失败（{}），自动切换本机 GPU/CPU 离线转写…",
+                        sub_err.message
+                    ),
+                    Some(18),
+                );
+                let ffmpeg = find_ffmpeg(data_dir).ok_or_else(|| {
+                    AppError::new(
+                        ErrorCode::NotFound,
+                        Stage::Ipc,
+                        "视频无现成字幕，且未检测到 ffmpeg 无法转码音轨；请安装 ffmpeg 到 PATH",
+                    )
+                })?;
+                let (segs, mid, mver, prec, back) = offline_transcribe_video(
+                    &yt_dlp,
+                    &ffmpeg,
+                    runtime_dir,
+                    models,
+                    &meta.canonical_url,
+                    cookies_browser,
+                    proxy.as_deref(),
+                    work_dir.path(),
+                    &cancel,
+                    &mut on_progress,
+                )?;
+                (segs, mid, mver, prec, back, false)
+            }
         };
 
     if segments.is_empty() {
@@ -945,6 +1179,9 @@ pub fn run_video_import(
         ));
     }
 
+    if cancel.load(Ordering::SeqCst) {
+        return Err(AppError::new(ErrorCode::Cancelled, Stage::Ipc, "导入已取消"));
+    }
     on_progress("saving", "正在保存到本地记录库…", Some(97));
     let session_id = format!("vid-{}", Uuid::new_v4());
     let session = controller.import_video_session(ImportVideoSessionRequest {
@@ -967,6 +1204,7 @@ fn resolve_direct_video_stream_url(
     source_url: &str,
     cookies_browser: Option<&str>,
     proxy: Option<&str>,
+    cancel: &AtomicBool,
 ) -> AppResult<String> {
     let mut cmd = hidden_command(yt_dlp);
     cmd.args([
@@ -980,12 +1218,16 @@ fn resolve_direct_video_stream_url(
     apply_cookies_arg(&mut cmd, cookies_browser);
     cmd.arg(source_url);
 
-    let out = cmd.output().map_err(|e| {
-        AppError::new(
-            ErrorCode::Internal,
-            Stage::Ipc,
-            format!("解析视频流地址失败：{e}"),
-        )
+    let out = run_cancellable_command(&mut cmd, cancel).map_err(|e| {
+        if e.code == ErrorCode::Cancelled {
+            e
+        } else {
+            AppError::new(
+                ErrorCode::Internal,
+                Stage::Ipc,
+                format!("解析视频流地址失败：{}", e.message),
+            )
+        }
     })?;
     if !out.status.success() {
         return Err(AppError::new(
@@ -1035,8 +1277,13 @@ pub fn extract_keyframes_batch(
     })?;
 
     let proxy = detect_system_proxy();
-    let stream_url =
-        resolve_direct_video_stream_url(&yt_dlp, source_url, cookies_browser, proxy.as_deref())?;
+    let stream_url = resolve_direct_video_stream_url(
+        &yt_dlp,
+        source_url,
+        cookies_browser,
+        proxy.as_deref(),
+        cancel,
+    )?;
     let asset_dir = data_dir.join("assets").join(session_id);
     fs::create_dir_all(&asset_dir).map_err(|e| {
         AppError::new(
@@ -1078,9 +1325,11 @@ pub fn extract_keyframes_batch(
                 "scale='min(1280,iw)':-2",
             ]);
             cmd.arg(&out_path);
-            let ok = cmd.output().map(|o| o.status.success()).unwrap_or(false);
-            if !ok || !out_path.is_file() {
-                continue;
+            match run_cancellable_command(&mut cmd, cancel) {
+                Ok(o) if o.status.success() && out_path.is_file() => {}
+                Ok(_) => continue,
+                Err(e) if e.code == ErrorCode::Cancelled => return Err(e),
+                Err(_) => continue,
             }
         }
         results.push((
@@ -1145,7 +1394,114 @@ mod tests {
         let picked = pick_best_subtitle_candidates(&manual, &auto);
         assert_eq!(
             picked,
-            vec![(true, "zh".to_string()), (false, "zh-Hans".to_string())]
+            vec![(true, "zh".to_string()), (false, "zh".to_string())]
         );
+    }
+
+    #[test]
+    fn prefers_native_auto_over_other_language_manual_subtitles() {
+        let manual = vec!["fr".to_string()];
+        let auto = vec!["en-orig".to_string()];
+        let picked = pick_best_subtitle_candidates(&manual, &auto);
+        assert_eq!(
+            picked,
+            vec![(false, "en-orig".to_string()), (true, "fr".to_string())]
+        );
+    }
+
+    #[test]
+    fn prefers_original_audio_auto_before_translated_variants() {
+        let manual: Vec<String> = vec![];
+        let auto = vec!["zh-Hans".to_string(), "en-orig".to_string()];
+        let picked = pick_best_subtitle_candidates(&manual, &auto);
+        assert_eq!(
+            picked,
+            vec![(false, "en-orig".to_string()), (false, "zh-Hans".to_string())]
+        );
+    }
+
+    #[test]
+    fn dedups_rolling_suffix_prefix_overlap() {
+        let vtt = "WEBVTT\n\n\
+00:00:01.000 --> 00:00:03.000\n\
+A B\n\n\
+00:00:03.000 --> 00:00:05.000\n\
+B C\n";
+        let segs = parse_subtitle_content(vtt);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].text, "A B C");
+    }
+
+    #[test]
+    fn dedups_rolling_multiline_youtube_captions() {
+        let vtt = "WEBVTT\n\n\
+00:00:01.000 --> 00:00:03.000\n\
+line one\n\
+line two\n\n\
+00:00:03.000 --> 00:00:05.000\n\
+line two\n\
+line three\n";
+        let segs = parse_subtitle_content(vtt);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].text, "line one line two line three");
+    }
+
+    #[test]
+    fn keeps_far_apart_repeated_sentences() {
+        let vtt = "WEBVTT\n\n\
+00:00:01.000 --> 00:00:02.000\n\
+谢谢\n\n\
+00:01:00.000 --> 00:01:01.000\n\
+谢谢\n";
+        let segs = parse_subtitle_content(vtt);
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].text, "谢谢");
+        assert_eq!(segs[1].text, "谢谢");
+    }
+
+    #[test]
+    fn merges_english_cues_with_space_after_punctuation() {
+        let vtt = "WEBVTT\n\n\
+00:00:01.000 --> 00:00:03.000\n\
+Hello.\n\n\
+00:00:03.000 --> 00:00:05.000\n\
+Next\n";
+        let segs = parse_subtitle_content(vtt);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].text, "Hello. Next");
+    }
+
+    #[test]
+    fn run_cancellable_command_respects_pre_cancelled_flag() {
+        let cancel = AtomicBool::new(true);
+        let mut cmd = Command::new("definitely-not-a-real-binary-for-test");
+        let err = run_cancellable_command(&mut cmd, &cancel).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Cancelled);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_cancellable_command_captures_output() {
+        let cancel = AtomicBool::new(false);
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "echo", "hello"]);
+        let out = run_cancellable_command(&mut cmd, &cancel).unwrap();
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("hello"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_cancellable_command_kills_cancelled_child() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_for_thread = cancel.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            cancel_for_thread.store(true, Ordering::SeqCst);
+        });
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "ping", "-n", "10", "127.0.0.1"]);
+        let err = run_cancellable_command(&mut cmd, &cancel).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Cancelled);
     }
 }

@@ -190,6 +190,56 @@ fn open_creates_schema_lock_wal_and_foreign_keys() {
 }
 
 #[test]
+fn v3_migration_resumes_after_partial_column_add() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("localscribe.db");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(include_str!("../migrations/0001_init.sql"))
+            .unwrap();
+        conn.execute_batch(include_str!("../migrations/0002_ai_notes.sql"))
+            .unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, title, started_utc, status, model_id, model_version, \
+             precision, backend, last_seq, last_committed_ms) \
+             VALUES ('s-v2', 'old session', '2025-01-01T00:00:00.000Z', 'completed', \
+             'm', '1', 'int8', 'cpu', 1, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch("ALTER TABLE sessions ADD COLUMN source_url TEXT;")
+            .unwrap();
+        conn.execute(
+            "UPDATE sessions SET source_url = 'https://example.com/v' WHERE id = 's-v2'",
+            [],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 2).unwrap();
+    }
+
+    {
+        let storage = SqliteStorage::open(dir.path()).expect("upgrade partial v2 db");
+        let session = storage.get_session("s-v2").unwrap();
+        assert_eq!(session.title, "old session");
+        assert_eq!(session.source_url.as_deref(), Some("https://example.com/v"));
+        assert_eq!(session.source_platform, None);
+    }
+
+    let conn = Connection::open(&db_path).unwrap();
+    let user_version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(user_version, 3);
+    let columns: Vec<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(sessions)").unwrap();
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1)).unwrap();
+        rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    };
+    assert!(columns.iter().any(|c| c == "source_url"));
+    assert!(columns.iter().any(|c| c == "source_platform"));
+}
+
+#[test]
 fn session_lifecycle_timeline_and_errors() {
     let dir = tempfile::tempdir().unwrap();
     let storage = open_storage(&dir);
@@ -1554,6 +1604,13 @@ fn delete_session_rules_artifacts_cascade_and_replay() {
     );
     insert_artifact(&data_dir, "s-del", "pcm", "artifacts/s-del/missing.wav");
 
+    let session_assets = data_dir.join("assets").join("s-del");
+    fs::create_dir_all(&session_assets).unwrap();
+    fs::write(session_assets.join("frame_1.jpg"), b"asset").unwrap();
+    let other_assets = data_dir.join("assets").join("s-active");
+    fs::create_dir_all(&other_assets).unwrap();
+    fs::write(other_assets.join("keep.jpg"), b"keep").unwrap();
+
     expect_err_code(
         storage.write(WriteOp::DeleteSession {
             op_id: "del-stale".into(),
@@ -1563,6 +1620,7 @@ fn delete_session_rules_artifacts_cascade_and_replay() {
         ErrorCode::Conflict,
     );
     assert!(managed_file.is_file());
+    assert!(session_assets.is_dir());
     assert!(storage.get_session("s-del").is_ok());
 
     let ack = storage
@@ -1578,6 +1636,8 @@ fn delete_session_rules_artifacts_cascade_and_replay() {
     expect_err_code(storage.get_session("s-del"), ErrorCode::NotFound);
     assert!(!managed_file.exists());
     assert!(!nested_file.exists());
+    assert!(!session_assets.exists());
+    assert!(other_assets.join("keep.jpg").is_file());
     assert!(outside_file.is_file());
     assert_eq!(fs::read(&outside_file).unwrap(), b"keep-me");
 
@@ -2206,4 +2266,74 @@ fn import_video_session_and_asset_note_export() {
         .join("rust-async_assets")
         .join("frame_5000.jpg")
         .is_file());
+}
+
+#[test]
+fn export_note_encodes_asset_links_and_rejects_missing_assets() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let storage = SqliteStorage::open(dir.path()).unwrap();
+    create_session(&storage, "s-enc");
+
+    let asset_dir = dir.path().join("assets").join("s-enc");
+    fs::create_dir_all(&asset_dir).unwrap();
+    fs::write(asset_dir.join("frame#1.jpg"), b"jpeg").unwrap();
+
+    let save_note = |note_id: &str, markdown: &str| {
+        storage
+            .save_note(localscribe_protocol::SaveNoteRequest {
+                note_id: note_id.into(),
+                session_id: "s-enc".into(),
+                template: localscribe_protocol::AiNoteTemplate::TechVideo,
+                provider_id: "deepseek".into(),
+                model: "deepseek-chat".into(),
+                title: "编码测试".into(),
+                summary: "摘要".into(),
+                markdown: markdown.into(),
+                structured: None,
+                custom_instruction: None,
+                source_last_seq: 1,
+            })
+            .unwrap();
+    };
+    save_note(
+        "note-enc",
+        "# 导出\n\n![图](localscribe-asset://s-enc/frame#1.jpg)\n",
+    );
+
+    let md_path = out.path().join("my note #1.md");
+    storage
+        .export_note(&localscribe_protocol::ExportNoteRequest {
+            note_id: "note-enc".into(),
+            target_path: md_path.clone(),
+            overwrite_confirmed: false,
+        })
+        .unwrap();
+    let exported = fs::read_to_string(&md_path).unwrap();
+    assert!(
+        exported.contains("./my%20note%20%231_assets/frame%231.jpg"),
+        "unexpected exported markdown: {exported}"
+    );
+    assert!(out
+        .path()
+        .join("my note #1_assets")
+        .join("frame#1.jpg")
+        .is_file());
+
+    save_note(
+        "note-missing",
+        "# 缺失\n\n![图](localscribe-asset://s-enc/missing.jpg)\n",
+    );
+    let missing_path = out.path().join("missing.md");
+    let err = storage
+        .export_note(&localscribe_protocol::ExportNoteRequest {
+            note_id: "note-missing".into(),
+            target_path: missing_path.clone(),
+            overwrite_confirmed: false,
+        })
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::StorageIoFailed);
+    assert_eq!(err.stage, localscribe_protocol::Stage::Export);
+    assert!(err.message.contains("missing.jpg"), "message: {}", err.message);
+    assert!(!missing_path.exists());
 }

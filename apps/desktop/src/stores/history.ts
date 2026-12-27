@@ -11,6 +11,7 @@ import type {
   RevisionRow,
   SegmentRow,
   SessionRow,
+  SnapshotPage,
 } from "@/types/protocol";
 
 const LIST_LIMIT = 30;
@@ -57,6 +58,7 @@ export const useHistoryStore = defineStore("history", () => {
   const revisionsError = ref<AppError | null>(null);
 
   let detailToken = 0;
+  let listRequestVersion = 0;
 
   const editor = createSegmentEditor((segment, seq) => applyEditedSegment(segment, seq));
 
@@ -92,8 +94,8 @@ export const useHistoryStore = defineStore("history", () => {
   }
 
   async function loadSessions(reset = false): Promise<void> {
-    if (loadingList.value) return;
     if (!reset && listLoaded.value && !listCursor.value) return;
+    const version = ++listRequestVersion;
     loadingList.value = true;
     listError.value = null;
     const query = searchQuery.value.trim() || null;
@@ -103,6 +105,7 @@ export const useHistoryStore = defineStore("history", () => {
         limit: LIST_LIMIT,
         query,
       });
+      if (version !== listRequestVersion) return;
       if (reset) {
         sessions.value = [...page.sessions];
       } else {
@@ -112,9 +115,10 @@ export const useHistoryStore = defineStore("history", () => {
       listCursor.value = page.next_cursor;
       listLoaded.value = true;
     } catch (e) {
+      if (version !== listRequestVersion) return;
       listError.value = toAppError(e);
     } finally {
-      loadingList.value = false;
+      if (version === listRequestVersion) loadingList.value = false;
     }
   }
 
@@ -183,6 +187,37 @@ export const useHistoryStore = defineStore("history", () => {
     }
   }
 
+  function mergeOlderPage(page: SnapshotPage): void {
+    const pageSeq = BigInt(page.last_seq);
+    const merged = [...segments.value];
+    const indexById = new Map(merged.map((s, index) => [s.segment_id, index]));
+    const nextMap = { ...segmentSeq.value };
+    for (const incoming of page.segments) {
+      const applied = nextMap[incoming.segment_id];
+      if (applied !== undefined && applied > pageSeq) continue;
+      const index = indexById.get(incoming.segment_id);
+      if (index === undefined) {
+        indexById.set(incoming.segment_id, merged.length);
+        merged.push({ ...incoming });
+      } else {
+        merged[index] = { ...incoming };
+      }
+      nextMap[incoming.segment_id] = pageSeq;
+    }
+    segments.value = merged.sort(compareSegments);
+    segmentSeq.value = nextMap;
+    segmentCursor.value = page.next_cursor;
+  }
+
+  async function fetchOlderPage(id: string, cursor: string) {
+    return ipc().getSnapshot({
+      session_id: id,
+      before_cursor: cursor,
+      limit: SNAPSHOT_LIMIT,
+      as_of_seq: asOfSeq.value.toString(),
+    });
+  }
+
   async function loadOlderSegments(): Promise<void> {
     const id = selectedSessionId.value;
     const cursor = segmentCursor.value;
@@ -190,34 +225,35 @@ export const useHistoryStore = defineStore("history", () => {
     loadingOlderSegments.value = true;
     detailError.value = null;
     try {
-      const page = await ipc().getSnapshot({
-        session_id: id,
-        before_cursor: cursor,
-        limit: SNAPSHOT_LIMIT,
-        as_of_seq: asOfSeq.value.toString(),
-      });
+      const page = await fetchOlderPage(id, cursor);
       if (selectedSessionId.value !== id) return;
-      const pageSeq = BigInt(page.last_seq);
-      const merged = [...segments.value];
-      const indexById = new Map(merged.map((s, index) => [s.segment_id, index]));
-      const nextMap = { ...segmentSeq.value };
-      for (const incoming of page.segments) {
-        const applied = nextMap[incoming.segment_id];
-        if (applied !== undefined && applied > pageSeq) continue;
-        const index = indexById.get(incoming.segment_id);
-        if (index === undefined) {
-          indexById.set(incoming.segment_id, merged.length);
-          merged.push({ ...incoming });
-        } else {
-          merged[index] = { ...incoming };
-        }
-        nextMap[incoming.segment_id] = pageSeq;
-      }
-      segments.value = merged.sort(compareSegments);
-      segmentSeq.value = nextMap;
-      segmentCursor.value = page.next_cursor;
+      mergeOlderPage(page);
     } catch (e) {
       detailError.value = toAppError(e);
+    } finally {
+      loadingOlderSegments.value = false;
+    }
+  }
+
+  async function loadAllSegmentsForSelected(): Promise<SegmentRow[]> {
+    const id = selectedSessionId.value;
+    if (!id) return segments.value;
+    loadingOlderSegments.value = true;
+    detailError.value = null;
+    try {
+      while (segmentCursor.value !== null) {
+        const cursor = segmentCursor.value;
+        const page = await fetchOlderPage(id, cursor);
+        if (selectedSessionId.value !== id) {
+          throw makeAppError("invalid_state", "session", "会话已切换，无法加载完整原文");
+        }
+        mergeOlderPage(page);
+        if (page.next_cursor === cursor) break;
+      }
+      return segments.value;
+    } catch (e) {
+      detailError.value = toAppError(e);
+      throw e;
     } finally {
       loadingOlderSegments.value = false;
     }
@@ -406,6 +442,7 @@ export const useHistoryStore = defineStore("history", () => {
     renameSession,
     selectSession,
     loadOlderSegments,
+    loadAllSegmentsForSelected,
     editSegment,
     saveEditFromLatest: editor.saveFromLatest,
     adoptLatestEdit: editor.adoptLatest,

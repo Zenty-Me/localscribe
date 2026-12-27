@@ -641,7 +641,11 @@ impl SessionController {
 
     pub fn retry_save(&self) -> AppResult<u64> {
         let items: Vec<UnsavedSegment> = self.inner.control.lock().unsaved.clone();
+        if items.is_empty() {
+            return Ok(0);
+        }
         let mut saved = 0u64;
+        let mut first_error: Option<AppError> = None;
         for item in items {
             let op = WriteOp::CommitLiveSegment {
                 op_id: item.op_id.clone(),
@@ -654,8 +658,9 @@ impl SessionController {
                 cut_reason: item.cut_reason,
                 estimated: item.estimated,
             };
-            if let Ok(ack) = self.inner.deps.storage.write(op) {
-                {
+            let result = self.inner.deps.storage.write(op);
+            match result {
+                Ok(ack) => {
                     let mut ctrl = self.inner.control.lock();
                     ctrl.unsaved.retain(|u| u.op_id != item.op_id);
                     if let Some(active) = ctrl
@@ -682,9 +687,19 @@ impl SessionController {
                             true,
                         );
                     }
+                    saved += 1;
                 }
-                saved += 1;
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
             }
+        }
+        if saved == 0
+            && let Some(err) = first_error
+        {
+            return Err(err);
         }
         Ok(saved)
     }

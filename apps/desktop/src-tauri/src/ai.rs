@@ -180,7 +180,7 @@ pub fn test_connection(profile: &AiProviderProfile) -> AppResult<AiConnectionTes
     let mut on_delta = |delta: &str| {
         reply.push_str(delta);
     };
-    call_llm_streaming(
+    let _ = call_llm_streaming(
         profile,
         "You are a connectivity test assistant. Reply with 'OK' only.",
         "ping",
@@ -270,7 +270,7 @@ pub fn generate_session_note(
                 "以下是长录音的第 {}/{total} 段转写原文。请忠实提炼本段全部重要观点、步骤、结论、术语和待办，并务必保留关键原话的 [mm:ss] 时间戳，不要遗漏技术细节：\n\n{chunk_text}",
                 idx + 1
             );
-            call_llm_streaming(
+            match call_llm_streaming(
                 &profile,
                 "你是一位严谨的知识整理专家，负责将长录音分段高保真提炼为带时间戳的中文结构化要点。",
                 &chunk_prompt,
@@ -278,8 +278,29 @@ pub fn generate_session_note(
                 Some(2048),
                 cancel,
                 &mut |d| summary_part.push_str(d),
-            )?;
+            ) {
+                Ok(_) => {}
+                Err(e) if e.code == ErrorCode::Cancelled || cancel.load(Ordering::Acquire) => {
+                    emit(AiNoteStreamEvent::Cancelled {
+                        job_id: job_id.to_string(),
+                    });
+                    return Err(ai_err(ErrorCode::Cancelled, "已取消 AI 整理"));
+                }
+                Err(e) => return Err(e),
+            }
+            if cancel.load(Ordering::Acquire) {
+                emit(AiNoteStreamEvent::Cancelled {
+                    job_id: job_id.to_string(),
+                });
+                return Err(ai_err(ErrorCode::Cancelled, "已取消 AI 整理"));
+            }
             partials.push(format!("### 第 {} 段提炼\n{}", idx + 1, summary_part.trim()));
+        }
+        if cancel.load(Ordering::Acquire) {
+            emit(AiNoteStreamEvent::Cancelled {
+                job_id: job_id.to_string(),
+            });
+            return Err(ai_err(ErrorCode::Cancelled, "已取消 AI 整理"));
         }
         emit(AiNoteStreamEvent::Progress {
             job_id: job_id.to_string(),
@@ -289,6 +310,13 @@ pub fn generate_session_note(
     } else {
         build_user_prompt(&session, &transcript, custom_instruction, false)
     };
+
+    if cancel.load(Ordering::Acquire) {
+        emit(AiNoteStreamEvent::Cancelled {
+            job_id: job_id.to_string(),
+        });
+        return Err(ai_err(ErrorCode::Cancelled, "已取消 AI 整理"));
+    }
 
     let mut raw_output = String::new();
     let mut visible_emitted = 0usize;
@@ -334,14 +362,23 @@ pub fn generate_session_note(
         });
         return Err(ai_err(ErrorCode::Cancelled, "已取消 AI 整理"));
     }
-    call_res?;
+    let truncated = match call_res {
+        Ok(truncated) => truncated,
+        Err(e) if e.code == ErrorCode::Cancelled || cancel.load(Ordering::Acquire) => {
+            emit(AiNoteStreamEvent::Cancelled {
+                job_id: job_id.to_string(),
+            });
+            return Err(ai_err(ErrorCode::Cancelled, "已取消 AI 整理"));
+        }
+        Err(e) => return Err(e),
+    };
 
     let mut parsed = parse_ai_note_output(&raw_output, &session.title);
     if parsed.markdown.trim().is_empty() {
         return Err(ai_err(ErrorCode::Internal, "模型返回内容为空，请重试或更换模型"));
     }
 
-    parsed.markdown = materialize_visual_markers(
+    parsed.markdown = match materialize_visual_markers(
         &parsed.markdown,
         data_dir,
         &session,
@@ -351,7 +388,38 @@ pub fn generate_session_note(
         job_id,
         cancel,
         emit,
-    );
+    ) {
+        Ok(markdown) => markdown,
+        Err(e) if e.code == ErrorCode::Cancelled || cancel.load(Ordering::Acquire) => {
+            emit(AiNoteStreamEvent::Cancelled {
+                job_id: job_id.to_string(),
+            });
+            return Err(ai_err(ErrorCode::Cancelled, "已取消 AI 整理"));
+        }
+        Err(e) => return Err(e),
+    };
+
+    if truncated {
+        const TRUNCATION_NOTICE: &str = "> ⚠️ 注意：模型输出达到长度上限，笔记后半部分可能不完整，可尝试重新整理或切换长输出模型。";
+        let trimmed = parsed.markdown.trim_end();
+        parsed.markdown = if trimmed.is_empty() {
+            format!("{TRUNCATION_NOTICE}\n")
+        } else {
+            format!("{trimmed}\n\n{TRUNCATION_NOTICE}\n")
+        };
+        emit(AiNoteStreamEvent::Progress {
+            job_id: job_id.to_string(),
+            message: "⚠️ 模型输出达到长度上限，笔记后半部分可能不完整，可尝试重新整理或切换长输出模型"
+                .to_string(),
+        });
+    }
+
+    if cancel.load(Ordering::Acquire) {
+        emit(AiNoteStreamEvent::Cancelled {
+            job_id: job_id.to_string(),
+        });
+        return Err(ai_err(ErrorCode::Cancelled, "已取消 AI 整理"));
+    }
 
     let note = controller.save_note(SaveNoteRequest {
         note_id: format!("note-{}", uuid::Uuid::new_v4()),
@@ -551,6 +619,29 @@ fn build_system_prompt(
     )
 }
 
+fn short_failure_reason(message: &str) -> String {
+    let line = message
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if line.is_empty() {
+        return "未知原因".to_string();
+    }
+    let mut out: String = line.chars().take(80).collect();
+    if line.chars().count() > 80 {
+        out.push('…');
+    }
+    out
+}
+
+fn record_visual_failure(count: &mut usize, first: &mut Option<String>, reason: &str) {
+    *count += 1;
+    if first.is_none() {
+        *first = Some(short_failure_reason(reason));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn materialize_visual_markers(
     markdown: &str,
@@ -562,7 +653,10 @@ fn materialize_visual_markers(
     job_id: &str,
     cancel: &AtomicBool,
     emit: &mut dyn FnMut(AiNoteStreamEvent),
-) -> String {
+) -> AppResult<String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(ai_err(ErrorCode::Cancelled, "已取消 AI 整理"));
+    }
     let mut lines: Vec<String> = markdown.lines().map(str::to_string).collect();
 
     // 1. Collect & extract video keyframes if enabled
@@ -603,27 +697,52 @@ fn materialize_visual_markers(
         }
     }
 
+    let mut failure_count = 0usize;
+    let mut first_failure_reason: Option<String> = None;
+
     if !frame_lines.is_empty() {
         let max_f = visuals.max_keyframes as usize;
-        if visuals.include_keyframes
-            && let Some(source_url) = session.source_url.as_deref().filter(|s| !s.trim().is_empty())
+        if !visuals.include_keyframes {
+            for (idx, _, _) in &frame_lines {
+                lines[*idx].clear();
+            }
+        } else if let Some(source_url) = session
+            .source_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
-            let selected: Vec<(usize, u64, String)> = frame_lines.iter().take(max_f).cloned().collect();
+            if cancel.load(Ordering::Acquire) {
+                return Err(ai_err(ErrorCode::Cancelled, "已取消 AI 整理"));
+            }
+            let selected: Vec<(usize, u64, String)> =
+                frame_lines.iter().take(max_f).cloned().collect();
             emit(AiNoteStreamEvent::Progress {
                 job_id: job_id.to_string(),
                 message: format!("正在截取 {} 张视频原画关键帧…", selected.len()),
             });
-            let batch_req: Vec<(u64, String)> =
-                selected.iter().map(|(_, ms, cap)| (*ms, cap.clone())).collect();
-            let extracted = crate::video::extract_keyframes_batch(
+            let batch_req: Vec<(u64, String)> = selected
+                .iter()
+                .map(|(_, ms, cap)| (*ms, cap.clone()))
+                .collect();
+            let extracted_result = crate::video::extract_keyframes_batch(
                 data_dir,
                 &session.id,
                 source_url,
                 cookies_browser,
                 &batch_req,
                 cancel,
-            )
-            .unwrap_or_default();
+            );
+            if cancel.load(Ordering::Acquire) {
+                return Err(ai_err(ErrorCode::Cancelled, "已取消 AI 整理"));
+            }
+            let (extracted, batch_error) = match extracted_result {
+                Ok(items) => (items, None),
+                Err(e) if e.code == ErrorCode::Cancelled => {
+                    return Err(ai_err(ErrorCode::Cancelled, "已取消 AI 整理"));
+                }
+                Err(e) => (Vec::new(), Some(short_failure_reason(&e.message))),
+            };
 
             for (idx, ms, caption) in &frame_lines {
                 if let Some((_, asset)) = extracted.iter().find(|(ems, _)| *ems == *ms) {
@@ -634,12 +753,30 @@ fn materialize_visual_markers(
                         asset.asset_url
                     );
                 } else {
-                    lines[*idx].clear();
+                    let reason = batch_error
+                        .as_deref()
+                        .unwrap_or("未截取到该时间点画面");
+                    lines[*idx] = format!(
+                        "> ⚠️ 视频关键帧截取失败（[{}]）：{}（可点上方「+ 补图」重试）",
+                        format_mmss(*ms),
+                        reason
+                    );
+                    record_visual_failure(
+                        &mut failure_count,
+                        &mut first_failure_reason,
+                        reason,
+                    );
                 }
             }
         } else {
-            for (idx, _, _) in &frame_lines {
-                lines[*idx].clear();
+            for (idx, ms, _) in &frame_lines {
+                let reason = "会话缺少视频源链接";
+                lines[*idx] = format!(
+                    "> ⚠️ 视频关键帧截取失败（[{}]）：{}（可点上方「+ 补图」重试）",
+                    format_mmss(*ms),
+                    reason
+                );
+                record_visual_failure(&mut failure_count, &mut first_failure_reason, reason);
             }
         }
     }
@@ -651,27 +788,46 @@ fn materialize_visual_markers(
         {
             let total = image_lines.len().min(max_i);
             for (rank, (idx, prompt, caption)) in image_lines.iter().enumerate() {
-                if rank >= max_i || cancel.load(Ordering::Acquire) {
+                if rank >= max_i {
                     lines[*idx].clear();
                     continue;
+                }
+                if cancel.load(Ordering::Acquire) {
+                    return Err(ai_err(ErrorCode::Cancelled, "已取消 AI 整理"));
                 }
                 emit(AiNoteStreamEvent::Progress {
                     job_id: job_id.to_string(),
                     message: format!("正在生成 AI 概念配图（{}/{total}）…", rank + 1),
                 });
-                match crate::media::generate_image_asset(
+                let result = crate::media::generate_image_asset(
                     img_cfg,
                     data_dir,
                     &session.id,
                     prompt,
                     caption,
                     cancel,
-                ) {
+                );
+                if cancel.load(Ordering::Acquire) {
+                    return Err(ai_err(ErrorCode::Cancelled, "已取消 AI 整理"));
+                }
+                match result {
                     Ok(asset) => {
                         lines[*idx] = format!("![{}]({})", asset.caption, asset.asset_url);
                     }
-                    Err(_) => {
-                        lines[*idx].clear();
+                    Err(e) if e.code == ErrorCode::Cancelled => {
+                        return Err(ai_err(ErrorCode::Cancelled, "已取消 AI 整理"));
+                    }
+                    Err(e) => {
+                        let reason = short_failure_reason(&e.message);
+                        lines[*idx] = format!(
+                            "> ⚠️ AI 配图生成失败：{}（可点上方「+ 补图」重试）",
+                            reason
+                        );
+                        record_visual_failure(
+                            &mut failure_count,
+                            &mut first_failure_reason,
+                            &reason,
+                        );
                     }
                 }
             }
@@ -682,7 +838,17 @@ fn materialize_visual_markers(
         }
     }
 
-    lines.join("\n")
+    if failure_count > 0 {
+        let reason = first_failure_reason.unwrap_or_else(|| "未知原因".to_string());
+        emit(AiNoteStreamEvent::Progress {
+            job_id: job_id.to_string(),
+            message: format!("⚠️ 视觉素材生成有 {failure_count} 项失败，首个原因：{reason}"),
+        });
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Err(ai_err(ErrorCode::Cancelled, "已取消 AI 整理"));
+    }
+    Ok(lines.join("\n"))
 }
 
 fn build_user_prompt(
@@ -714,7 +880,10 @@ fn call_llm_streaming(
     max_tokens: Option<u32>,
     cancel: &AtomicBool,
     on_delta: &mut dyn FnMut(&str),
-) -> AppResult<()> {
+) -> AppResult<bool> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(ai_err(ErrorCode::Cancelled, "已取消 AI 整理"));
+    }
     let client = build_http_client(180)?;
     let temp = profile.temperature.clamp(0.0, 2.0);
     let api_key = profile.api_key.trim();
@@ -789,6 +958,9 @@ fn call_llm_streaming(
         err.retryable = true;
         err
     })?;
+    if cancel.load(Ordering::Acquire) {
+        return Err(ai_err(ErrorCode::Cancelled, "已取消 AI 整理"));
+    }
 
     let status = response.status();
     if !status.is_success() {
@@ -820,9 +992,24 @@ fn call_llm_streaming(
         let body_text = response
             .text()
             .map_err(|e| ai_err(ErrorCode::Internal, format!("读取响应失败：{e}")))?;
-        if let Some(text) = extract_non_stream_text(profile.protocol, &body_text) {
+        if cancel.load(Ordering::Acquire) {
+            return Err(ai_err(ErrorCode::Cancelled, "已取消 AI 整理"));
+        }
+        let parsed: Option<Value> = serde_json::from_str(&body_text).ok();
+        if let Some(val) = parsed.as_ref()
+            && let Some(message) = api_error_message(val)
+        {
+            return Err(ai_err(ErrorCode::Internal, message));
+        }
+        let truncated = parsed
+            .as_ref()
+            .is_some_and(|val| response_is_truncated(profile.protocol, val));
+        if let Some(text) = parsed
+            .as_ref()
+            .and_then(|val| extract_non_stream_text_value(profile.protocol, val))
+        {
             on_delta(&text);
-            return Ok(());
+            return Ok(truncated);
         }
         return Err(ai_err(
             ErrorCode::Internal,
@@ -835,49 +1022,167 @@ fn call_llm_streaming(
 
     let mut reader = BufReader::new(response);
     let mut line = String::new();
+    let mut event_name: Option<String> = None;
+    let mut truncated = false;
     loop {
         if cancel.load(Ordering::Acquire) {
-            return Ok(());
+            return Err(ai_err(ErrorCode::Cancelled, "已取消 AI 整理"));
         }
         line.clear();
         let n = reader
             .read_line(&mut line)
             .map_err(|e| ai_err(ErrorCode::Internal, format!("读取流式响应中断：{e}")))?;
         if n == 0 {
+            if event_name.as_deref() == Some("error") {
+                return Err(ai_err(
+                    ErrorCode::Internal,
+                    "AI 接口返回错误：流式响应返回错误事件",
+                ));
+            }
             break;
         }
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with(':') || trimmed.starts_with("event:") {
+        if trimmed.is_empty() || trimmed.starts_with(':') {
+            continue;
+        }
+        if let Some(name) = trimmed.strip_prefix("event:") {
+            event_name = Some(name.trim().to_ascii_lowercase());
             continue;
         }
         let payload = trimmed.strip_prefix("data:").map(str::trim).unwrap_or(trimmed);
+        let is_error_event = event_name.as_deref() == Some("error");
         if payload == "[DONE]" {
+            if is_error_event {
+                return Err(ai_err(
+                    ErrorCode::Internal,
+                    "AI 接口返回错误：流式响应返回错误事件",
+                ));
+            }
             break;
         }
-        if let Some(delta) = extract_sse_delta(profile.protocol, payload)
+        let (delta, event_truncated) = parse_sse_event(profile.protocol, is_error_event, payload)?;
+        if event_truncated {
+            truncated = true;
+        }
+        if let Some(delta) = delta
             && !delta.is_empty()
         {
             on_delta(&delta);
         }
+        event_name = None;
     }
-    Ok(())
+    if cancel.load(Ordering::Acquire) {
+        return Err(ai_err(ErrorCode::Cancelled, "已取消 AI 整理"));
+    }
+    Ok(truncated)
 }
 
-pub fn extract_sse_delta(protocol: AiProviderProtocol, payload: &str) -> Option<String> {
-    let val: Value = serde_json::from_str(payload).ok()?;
+fn api_error_message(val: &Value) -> Option<String> {
+    let error = val.get("error").filter(|v| !v.is_null());
+    let is_error_type = val
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("error"));
+    if error.is_none() && !is_error_type {
+        return None;
+    }
+    let raw_msg = error
+        .and_then(|e| {
+            e.get("message")
+                .and_then(Value::as_str)
+                .or_else(|| e.as_str())
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            val.get("message")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            error
+                .map(Value::to_string)
+                .unwrap_or_else(|| "未知错误".to_string())
+        });
+    let code = error
+        .and_then(|e| {
+            e.get("code")
+                .and_then(|c| {
+                    c.as_str()
+                        .map(str::to_string)
+                        .or_else(|| c.as_i64().map(|n| n.to_string()))
+                })
+                .or_else(|| e.get("type").and_then(Value::as_str).map(str::to_string))
+        })
+        .filter(|s| !s.is_empty());
+    Some(match code {
+        Some(code) if code != raw_msg => format!("AI 接口返回错误（{code}）：{raw_msg}"),
+        _ => format!("AI 接口返回错误：{raw_msg}"),
+    })
+}
+
+fn response_is_truncated(protocol: AiProviderProtocol, val: &Value) -> bool {
+    match protocol {
+        AiProviderProtocol::OpenaiCompatible => {
+            val.pointer("/choices/0/finish_reason").and_then(Value::as_str) == Some("length")
+        }
+        AiProviderProtocol::Anthropic => ["/stop_reason", "/message/stop_reason", "/delta/stop_reason"]
+            .iter()
+            .any(|path| val.pointer(path).and_then(Value::as_str) == Some("max_tokens")),
+        AiProviderProtocol::Gemini => val
+            .pointer("/candidates/0/finishReason")
+            .and_then(Value::as_str)
+            .is_some_and(|reason| reason.eq_ignore_ascii_case("MAX_TOKENS")),
+    }
+}
+
+fn parse_sse_event(
+    protocol: AiProviderProtocol,
+    is_error_event: bool,
+    payload: &str,
+) -> AppResult<(Option<String>, bool)> {
+    let parsed: Option<Value> = serde_json::from_str(payload).ok();
+    if is_error_event {
+        if let Some(message) = parsed.as_ref().and_then(api_error_message) {
+            return Err(ai_err(ErrorCode::Internal, message));
+        }
+        let detail = parsed
+            .as_ref()
+            .and_then(|val| val.get("message").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| payload.trim());
+        let detail = if detail.is_empty() {
+            "流式响应返回错误事件".to_string()
+        } else {
+            detail.chars().take(240).collect()
+        };
+        return Err(ai_err(
+            ErrorCode::Internal,
+            format!("AI 接口返回错误：{detail}"),
+        ));
+    }
+    let Some(val) = parsed else {
+        return Ok((None, false));
+    };
+    if let Some(message) = api_error_message(&val) {
+        return Err(ai_err(ErrorCode::Internal, message));
+    }
+    let truncated = response_is_truncated(protocol, &val);
+    let delta = extract_sse_delta_value(protocol, &val);
+    Ok((delta, truncated))
+}
+
+fn extract_sse_delta_value(protocol: AiProviderProtocol, val: &Value) -> Option<String> {
     match protocol {
         AiProviderProtocol::OpenaiCompatible => val
-            .get("choices")
-            .and_then(|c| c.get(0))
-            .and_then(|c| c.get("delta"))
-            .and_then(|d| d.get("content"))
-            .and_then(|s| s.as_str())
+            .pointer("/choices/0/delta/content")
+            .and_then(Value::as_str)
             .map(str::to_string),
         AiProviderProtocol::Anthropic => {
             if val.get("type").and_then(|t| t.as_str()) == Some("content_block_delta") {
-                val.get("delta")
-                    .and_then(|d| d.get("text"))
-                    .and_then(|s| s.as_str())
+                val.pointer("/delta/text")
+                    .and_then(Value::as_str)
                     .map(str::to_string)
             } else {
                 None
@@ -885,10 +1190,7 @@ pub fn extract_sse_delta(protocol: AiProviderProtocol, payload: &str) -> Option<
         }
         AiProviderProtocol::Gemini => {
             let parts = val
-                .get("candidates")
-                .and_then(|c| c.get(0))
-                .and_then(|c| c.get("content"))
-                .and_then(|c| c.get("parts"))
+                .pointer("/candidates/0/content/parts")
                 .and_then(|p| p.as_array())?;
             let mut acc = String::new();
             for part in parts {
@@ -901,15 +1203,16 @@ pub fn extract_sse_delta(protocol: AiProviderProtocol, payload: &str) -> Option<
     }
 }
 
-fn extract_non_stream_text(protocol: AiProviderProtocol, body: &str) -> Option<String> {
-    let val: Value = serde_json::from_str(body).ok()?;
+pub fn extract_sse_delta(protocol: AiProviderProtocol, payload: &str) -> Option<String> {
+    let val: Value = serde_json::from_str(payload).ok()?;
+    extract_sse_delta_value(protocol, &val)
+}
+
+fn extract_non_stream_text_value(protocol: AiProviderProtocol, val: &Value) -> Option<String> {
     match protocol {
         AiProviderProtocol::OpenaiCompatible => val
-            .get("choices")
-            .and_then(|c| c.get(0))
-            .and_then(|c| c.get("message"))
-            .and_then(|m| m.get("content"))
-            .and_then(|s| s.as_str())
+            .pointer("/choices/0/message/content")
+            .and_then(Value::as_str)
             .map(str::to_string),
         AiProviderProtocol::Anthropic => {
             let blocks = val.get("content").and_then(|c| c.as_array())?;
@@ -921,7 +1224,7 @@ fn extract_non_stream_text(protocol: AiProviderProtocol, body: &str) -> Option<S
             }
             (!acc.is_empty()).then_some(acc)
         }
-        AiProviderProtocol::Gemini => extract_sse_delta(AiProviderProtocol::Gemini, body),
+        AiProviderProtocol::Gemini => extract_sse_delta_value(AiProviderProtocol::Gemini, val),
     }
 }
 
@@ -1162,6 +1465,82 @@ mod tests {
             .as_deref(),
             Some("笔记")
         );
+    }
+
+    #[test]
+    fn detects_explicit_api_errors_in_stream_and_non_stream_payloads() {
+        let openai = parse_sse_event(
+            AiProviderProtocol::OpenaiCompatible,
+            false,
+            r#"{"error":{"message":"Invalid API key","code":"invalid_api_key"}}"#,
+        )
+        .unwrap_err();
+        assert!(openai.message.contains("Invalid API key"));
+        assert!(openai.message.contains("invalid_api_key"));
+
+        let anthropic = parse_sse_event(
+            AiProviderProtocol::Anthropic,
+            true,
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+        )
+        .unwrap_err();
+        assert!(anthropic.message.contains("Overloaded"));
+
+        let raw_error_event =
+            parse_sse_event(AiProviderProtocol::Anthropic, true, "upstream unavailable")
+                .unwrap_err();
+        assert!(raw_error_event.message.contains("upstream unavailable"));
+
+        let gemini_error = api_error_message(&json!({
+            "error": { "code": 429, "message": "Resource exhausted" }
+        }))
+        .expect("gemini error field should be detected");
+        assert!(gemini_error.contains("429"));
+        assert!(gemini_error.contains("Resource exhausted"));
+    }
+
+    #[test]
+    fn detects_truncation_markers_for_all_protocols() {
+        let (_, openai_stream_truncated) = parse_sse_event(
+            AiProviderProtocol::OpenaiCompatible,
+            false,
+            r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#,
+        )
+        .unwrap();
+        assert!(openai_stream_truncated);
+
+        let (_, anthropic_stream_truncated) = parse_sse_event(
+            AiProviderProtocol::Anthropic,
+            false,
+            r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}"#,
+        )
+        .unwrap();
+        assert!(anthropic_stream_truncated);
+
+        let (_, gemini_stream_truncated) = parse_sse_event(
+            AiProviderProtocol::Gemini,
+            false,
+            r#"{"candidates":[{"content":{"parts":[{"text":"笔记"}]},"finishReason":"MAX_TOKENS"}]}"#,
+        )
+        .unwrap();
+        assert!(gemini_stream_truncated);
+
+        assert!(response_is_truncated(
+            AiProviderProtocol::OpenaiCompatible,
+            &json!({"choices":[{"message":{"content":"x"},"finish_reason":"length"}]})
+        ));
+        assert!(response_is_truncated(
+            AiProviderProtocol::Anthropic,
+            &json!({"content":[{"type":"text","text":"x"}],"stop_reason":"max_tokens"})
+        ));
+        assert!(response_is_truncated(
+            AiProviderProtocol::Gemini,
+            &json!({"candidates":[{"content":{"parts":[{"text":"x"}]},"finishReason":"MAX_TOKENS"}]})
+        ));
+        assert!(!response_is_truncated(
+            AiProviderProtocol::OpenaiCompatible,
+            &json!({"choices":[{"message":{"content":"x"},"finish_reason":"stop"}]})
+        ));
     }
 
     #[test]

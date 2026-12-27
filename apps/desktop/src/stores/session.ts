@@ -127,6 +127,7 @@ export const useSessionStore = defineStore("session", () => {
   let resyncInFlight: Promise<void> | null = null;
   let dataEpoch = 0;
   let stateVersion = 0;
+  let stateEventVersion = 0;
   let committedSegments = new Set<string>();
   let clearedPartials = new Map<string, number>();
   let pendingAck: PartialCaption | null = null;
@@ -134,7 +135,10 @@ export const useSessionStore = defineStore("session", () => {
 
   const editor = createSegmentEditor((segment, seq) => applyEditedSegment(segment, seq));
 
-  const lastAppliedSeq = computed(() => lastSeq.value.toString());
+  const editedSelectionSeq = ref(0n);
+  const lastAppliedSeq = computed(() =>
+    (editedSelectionSeq.value > lastSeq.value ? editedSelectionSeq.value : lastSeq.value).toString(),
+  );
   const isLive = computed(() => state.value === "live");
   const isPaused = computed(() => state.value === "paused");
 
@@ -160,6 +164,8 @@ export const useSessionStore = defineStore("session", () => {
     currentGeneration.value = null;
     pendingOverwrite.value = null;
     stateVersion = 0;
+    stateEventVersion = 0;
+    editedSelectionSeq.value = 0n;
     committedSegments = new Set();
     clearedPartials = new Map();
     pendingAck = null;
@@ -179,6 +185,7 @@ export const useSessionStore = defineStore("session", () => {
     timeline.value = [...page.timeline];
     nextCursor.value = page.next_cursor;
     lastSeq.value = snapshotSeq;
+    editedSelectionSeq.value = 0n;
     historyHighWater.value = snapshotSeq;
     session.value = page.session;
     savedCount.value = page.session.segment_count;
@@ -224,7 +231,13 @@ export const useSessionStore = defineStore("session", () => {
   }
 
   function applyEditedSegment(segment: SegmentRow, lastSeqStr: string): void {
-    applySegment(segment, BigInt(lastSeqStr));
+    const seq = BigInt(lastSeqStr);
+    applySegment(segment, seq);
+    const selectionSeq = BigInt(segment.selection_seq);
+    const exportSeq = selectionSeq > seq ? selectionSeq : seq;
+    if (exportSeq > editedSelectionSeq.value) {
+      editedSelectionSeq.value = exportSeq;
+    }
   }
 
   function acceptPartial(incoming: PartialCaption): void {
@@ -348,6 +361,7 @@ export const useSessionStore = defineStore("session", () => {
   function applyStateEvent(ev: Extract<WireEvent, { type: "state" }>): void {
     if (ev.version < stateVersion) return;
     stateVersion = ev.version;
+    stateEventVersion += 1;
     const isCurrentSession =
       ev.session_id === null || sessionId.value === null || ev.session_id === sessionId.value;
     if (!isCurrentSession) return;
@@ -374,6 +388,7 @@ export const useSessionStore = defineStore("session", () => {
 
   function handleStopped(summary: StoppedSummary): void {
     if (sessionId.value !== null && summary.session_id !== sessionId.value) return;
+    stateEventVersion += 1;
     stoppedSummary.value = summary;
     savedCount.value = summary.saved_count;
     gapCount.value = summary.gap_count;
@@ -778,20 +793,34 @@ export const useSessionStore = defineStore("session", () => {
     return { clientId: app.clientId, sessionId: id, generation: gen };
   }
 
+  function applyOpReceipt(
+    receipt: OpReceipt,
+    beforeSessionId: string,
+    beforeStateEventVersion: number,
+  ): void {
+    if (sessionId.value !== beforeSessionId || stateEventVersion !== beforeStateEventVersion) {
+      return;
+    }
+    state.value = receipt.state;
+    stateEventVersion += 1;
+  }
+
   async function pauseSession(): Promise<OpReceipt> {
     const ctx = requireOpContext();
+    const beforeStateEventVersion = stateEventVersion;
     const receipt = await ipc().pauseSession({
       client_id: ctx.clientId,
       request_id: newOpId(),
       session_id: ctx.sessionId,
       generation: ctx.generation,
     });
-    state.value = receipt.state;
+    applyOpReceipt(receipt, ctx.sessionId, beforeStateEventVersion);
     return receipt;
   }
 
   async function resumeSession(device?: DeviceChoice | null): Promise<OpReceipt> {
     const ctx = requireOpContext();
+    const beforeStateEventVersion = stateEventVersion;
     const req: ResumeSessionReq = {
       client_id: ctx.clientId,
       request_id: newOpId(),
@@ -800,19 +829,20 @@ export const useSessionStore = defineStore("session", () => {
       device: device ?? null,
     };
     const receipt = await ipc().resumeSession(req);
-    state.value = receipt.state;
+    applyOpReceipt(receipt, ctx.sessionId, beforeStateEventVersion);
     return receipt;
   }
 
   async function stopSession(): Promise<OpReceipt> {
     const ctx = requireOpContext();
+    const beforeStateEventVersion = stateEventVersion;
     const receipt = await ipc().stopSession({
       client_id: ctx.clientId,
       request_id: newOpId(),
       session_id: ctx.sessionId,
       generation: ctx.generation,
     });
-    state.value = receipt.state;
+    applyOpReceipt(receipt, ctx.sessionId, beforeStateEventVersion);
     return receipt;
   }
 

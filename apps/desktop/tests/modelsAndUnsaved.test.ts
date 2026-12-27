@@ -254,6 +254,15 @@ describe("live view unsaved captions warning bar", () => {
       .find((b) => b.text().includes("放弃未保存内容"));
     await discardButton!.trigger("click");
     await flushPromises();
+    expect(transport.discardUnsavedCalls).toBe(0);
+
+    const confirmDiscardButton = wrapper
+      .find(".unsaved-bar")
+      .findAll("button")
+      .find((b) => b.text().includes("确认放弃"));
+    expect(confirmDiscardButton).toBeTruthy();
+    await confirmDiscardButton!.trigger("click");
+    await flushPromises();
     expect(transport.discardUnsavedCalls).toBe(1);
     expect(wrapper.find(".unsaved-bar").exists()).toBe(false);
     wrapper.unmount();

@@ -147,6 +147,27 @@ watch(
   { immediate: true },
 );
 
+async function consumePendingOrganize(): Promise<boolean> {
+  const pending = app.consumePendingOrganize();
+  if (!pending) return false;
+  await history.selectSession(pending.sessionId);
+  if (pending.autoGenerate) {
+    detailMode.value = "ai";
+    await nextTick();
+    autoStartCounter.value += 1;
+  } else {
+    detailMode.value = "transcript";
+  }
+  return true;
+}
+
+watch(
+  () => app.pendingOrganize,
+  (pending) => {
+    if (pending) void consumePendingOrganize();
+  },
+);
+
 onMounted(async () => {
   window.addEventListener("click", closeAllMenus);
   if (!ai.configLoaded) {
@@ -154,18 +175,7 @@ onMounted(async () => {
   }
   await history.loadSessions(true);
 
-  const pending = app.consumePendingOrganize();
-  if (pending) {
-    await history.selectSession(pending.sessionId);
-    if (pending.autoGenerate) {
-      detailMode.value = "ai";
-      await nextTick();
-      autoStartCounter.value += 1;
-    } else {
-      detailMode.value = "transcript";
-    }
-    return;
-  }
+  if (await consumePendingOrganize()) return;
 
   autoSelectIfNeeded();
 });
@@ -325,14 +335,18 @@ async function copyText(text: string, successMessage: string): Promise<void> {
   }
 }
 
-function copyFullTranscript(): void {
+async function copyFullTranscript(): Promise<void> {
   closeAllMenus();
-  const list = history.segments;
-  if (list.length === 0) {
-    app.pushToast("当前记录暂无文字", "info");
-    return;
+  try {
+    const list = await history.loadAllSegmentsForSelected();
+    if (list.length === 0) {
+      app.pushToast("当前记录暂无文字", "info");
+      return;
+    }
+    await copyText(list.map((s) => s.text).join("\n"), `已复制原文（${list.length} 段）`);
+  } catch (e) {
+    app.pushToast(`加载全部原文失败：${toAppError(e).message}`, "error");
   }
-  void copyText(list.map((s) => s.text).join("\n"), `已复制原文（${list.length} 段）`);
 }
 
 function copyActiveNote(): void {
@@ -388,6 +402,17 @@ async function exportFormat(format: ExportFormat): Promise<void> {
 }
 
 async function jumpToTimestamp(ms: number): Promise<void> {
+  while (history.segmentCursor !== null) {
+    const earliest = history.segments.reduce(
+      (min, seg) => (seg.start_ms < min ? seg.start_ms : min),
+      Number.POSITIVE_INFINITY,
+    );
+    if (earliest <= ms) break;
+    const cursor = history.segmentCursor;
+    const id = history.selectedSessionId;
+    await history.loadOlderSegments();
+    if (history.segmentCursor === cursor || history.selectedSessionId !== id) break;
+  }
   const list = history.segments;
   if (list.length === 0) return;
   let target = list.find((seg) => seg.start_ms <= ms && ms <= seg.end_ms) ?? null;
@@ -864,7 +889,7 @@ async function confirmDelete(): Promise<void> {
                   class="dropdown-item"
                   type="button"
                   role="menuitem"
-                  :disabled="history.segments.length === 0"
+                  :disabled="history.selectedSessionId === null"
                   @click="copyFullTranscript"
                 >
                   复制全部原文
@@ -1048,6 +1073,16 @@ async function confirmDelete(): Promise<void> {
     </section>
 
     <ConfirmOverwriteDialog />
+    <ConfirmDialog
+      v-if="ai.pendingNoteOverwrite && detailMode === 'transcript'"
+      title="文件已存在"
+      :message="`文件 ${ai.pendingNoteOverwrite.path} 已存在，是否覆盖？`"
+      confirm-label="覆盖导出"
+      danger
+      :busy="ai.exportingNote"
+      @confirm="ai.confirmNoteOverwrite()"
+      @cancel="ai.cancelNoteOverwrite()"
+    />
     <EditConflictDialog
       :draft="history.editDraft"
       :saving="history.editSaving"

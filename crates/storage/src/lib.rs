@@ -238,7 +238,7 @@ fn writer_loop(mut conn: Connection, data_dir: PathBuf, rx: Receiver<WriteMsg>) 
 }
 
 fn open_writer_connection(db_path: &Path) -> AppResult<Connection> {
-    let conn = Connection::open(db_path).map_err(sql_err)?;
+    let mut conn = Connection::open(db_path).map_err(sql_err)?;
     conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
         .map_err(sql_err)?;
     conn.pragma_update(None, "foreign_keys", "ON")
@@ -266,10 +266,37 @@ fn open_writer_connection(db_path: &Path) -> AppResult<Connection> {
             .map_err(sql_err)?;
     }
     if version < 3 {
-        conn.execute_batch(include_str!("../migrations/0003_video_and_assets.sql"))
-            .map_err(sql_err)?;
+        migrate_v3(&mut conn)?;
     }
     Ok(conn)
+}
+
+fn migrate_v3(conn: &mut Connection) -> AppResult<()> {
+    let tx = begin_immediate(conn)?;
+    let existing_columns: Vec<String> = {
+        let mut stmt = tx.prepare("PRAGMA table_info(sessions)").map_err(sql_err)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(sql_err)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sql_err)?
+    };
+    for (column, ddl) in [
+        (
+            "source_url",
+            "ALTER TABLE sessions ADD COLUMN source_url TEXT",
+        ),
+        (
+            "source_platform",
+            "ALTER TABLE sessions ADD COLUMN source_platform TEXT",
+        ),
+    ] {
+        if !existing_columns.iter().any(|c| c == column) {
+            tx.execute_batch(ddl).map_err(sql_err)?;
+        }
+    }
+    tx.pragma_update(None, "user_version", 3).map_err(sql_err)?;
+    tx.commit().map_err(sql_err)?;
+    Ok(())
 }
 
 fn open_reader_connection(db_path: &Path) -> AppResult<Connection> {
@@ -2234,8 +2261,28 @@ fn apply_write_op(
             };
             save_idempotency(&tx, session_id, op_id, &fingerprint, &ack_to_json(&ack)?)?;
             tx.commit().map_err(sql_err)?;
+            remove_session_assets(data_dir, session_id)?;
             Ok(ack)
         }
+    }
+}
+
+fn remove_session_assets(data_dir: &Path, session_id: &str) -> AppResult<()> {
+    let is_safe = !session_id.is_empty()
+        && !session_id.contains('/')
+        && !session_id.contains('\\')
+        && !session_id.contains("..");
+    if !is_safe {
+        return Ok(());
+    }
+    let asset_dir = data_dir.join("assets").join(session_id);
+    match std::fs::remove_dir_all(&asset_dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(storage_error(
+            ErrorCode::StorageIoFailed,
+            format!("remove session assets {}: {e}", asset_dir.display()),
+        )),
     }
 }
 
@@ -2994,29 +3041,61 @@ fn copy_and_rewrite_note_assets(
         let rel = &after[..end];
         rest = &after[end..];
 
-        let safe_src = resolve_managed_path(&data_dir.join("assets"), rel);
-        if let Some(src_path) = safe_src.filter(|p| p.is_file()) {
-            let file_name = src_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("image.png");
-            std::fs::create_dir_all(&asset_dest_dir).map_err(|e| {
+        let src_path = resolve_managed_path(&data_dir.join("assets"), rel)
+            .filter(|p| p.is_file())
+            .ok_or_else(|| {
                 AppError::new(
                     ErrorCode::StorageIoFailed,
                     Stage::Export,
-                    format!("create asset export dir {}: {e}", asset_dest_dir.display()),
+                    format!("note asset not found: {rel}"),
                 )
             })?;
-            let dest_path = asset_dest_dir.join(file_name);
-            let _ = std::fs::copy(&src_path, &dest_path);
-            out.push_str(&format!("./{asset_folder_name}/{file_name}"));
-        } else {
-            out.push_str(PREFIX);
-            out.push_str(rel);
-        }
+        let file_name = src_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::StorageIoFailed,
+                    Stage::Export,
+                    format!("invalid note asset file name: {rel}"),
+                )
+            })?;
+        std::fs::create_dir_all(&asset_dest_dir).map_err(|e| {
+            AppError::new(
+                ErrorCode::StorageIoFailed,
+                Stage::Export,
+                format!("create asset export dir {}: {e}", asset_dest_dir.display()),
+            )
+        })?;
+        let dest_path = asset_dest_dir.join(file_name);
+        std::fs::copy(&src_path, &dest_path).map_err(|e| {
+            AppError::new(
+                ErrorCode::StorageIoFailed,
+                Stage::Export,
+                format!("copy note asset {rel} to {}: {e}", dest_path.display()),
+            )
+        })?;
+        out.push_str(&format!(
+            "./{}/{}",
+            percent_encode_path_segment(&asset_folder_name),
+            percent_encode_path_segment(file_name)
+        ));
     }
     out.push_str(rest);
     Ok(out)
+}
+
+fn percent_encode_path_segment(segment: &str) -> String {
+    let mut encoded = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                encoded.push(byte as char);
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
 }
 
 fn note_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(

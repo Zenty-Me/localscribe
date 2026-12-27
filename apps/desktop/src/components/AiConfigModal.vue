@@ -29,6 +29,51 @@ const draftImageGen = ref<ImageGenConfig>({
 const showKey = ref(false);
 const pickingPreset = ref(false);
 
+const OPENAI_IMAGE_SIZES = ["1536x1024", "1024x1024", "1024x1536", "auto"];
+const RATIO_IMAGE_SIZES = ["16:9", "4:3", "1:1", "9:16"];
+
+function isHttpUrl(value: string): boolean {
+  return /^https?:\/\//i.test(value.trim());
+}
+
+const imageSizeOptions = computed(() =>
+  draftImageGen.value.protocol === "openai_compatible"
+    ? OPENAI_IMAGE_SIZES
+    : RATIO_IMAGE_SIZES,
+);
+
+watch(
+  () => draftImageGen.value.protocol,
+  (protocol) => {
+    if (!editingImageGen.value) return;
+    const cfg = draftImageGen.value;
+    if (protocol === "magpie_cli") {
+      if (!cfg.base_url.trim() || isHttpUrl(cfg.base_url)) {
+        cfg.base_url = ai.videoTools?.magpie_path || "D:\\magpie\\magpie.exe";
+      }
+      cfg.size = "16:9";
+      return;
+    }
+    if (protocol === "openai_compatible") {
+      if (!isHttpUrl(cfg.base_url)) {
+        cfg.base_url = "https://api.openai.com/v1";
+      }
+      cfg.model = "gpt-image-1";
+      if (!OPENAI_IMAGE_SIZES.includes(cfg.size)) {
+        cfg.size = "1536x1024";
+      }
+      return;
+    }
+    if (!isHttpUrl(cfg.base_url)) {
+      cfg.base_url = "https://generativelanguage.googleapis.com";
+    }
+    cfg.model = "gemini-2.5-flash-image";
+    if (!RATIO_IMAGE_SIZES.includes(cfg.size)) {
+      cfg.size = "16:9";
+    }
+  },
+);
+
 const editingProfile = computed<AiProviderProfile | null>(
   () => draftProfiles.value.find((p) => p.id === editingId.value) ?? null,
 );
@@ -333,7 +378,7 @@ async function saveAll(): Promise<void> {
                       draftImageGen.protocol === 'magpie_cli'
                         ? '留空使用 Magpie 默认生图模型'
                         : draftImageGen.protocol === 'gemini'
-                          ? 'gemini-2.5-flash-image-preview'
+                          ? 'gemini-2.5-flash-image'
                           : 'gpt-image-1 / black-forest-labs/FLUX.1-schnell'
                     "
                   />
@@ -341,13 +386,11 @@ async function saveAll(): Promise<void> {
 
                 <div class="field">
                   <label class="field-label" for="img-size">画面比例 / 尺寸</label>
-                  <input
-                    id="img-size"
-                    v-model="draftImageGen.size"
-                    class="input"
-                    type="text"
-                    placeholder="16:9 或 1536x1024"
-                  />
+                  <select id="img-size" v-model="draftImageGen.size" class="select">
+                    <option v-for="size in imageSizeOptions" :key="size" :value="size">
+                      {{ size }}
+                    </option>
+                  </select>
                 </div>
 
                 <div v-if="draftImageGen.protocol !== 'magpie_cli'" class="field field-span-2">

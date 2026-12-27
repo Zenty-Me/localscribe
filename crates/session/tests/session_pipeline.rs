@@ -524,6 +524,10 @@ fn storage_failure_keeps_unsaved_export_discard_and_retry() {
     let stop = h.controller.wait_until_stopped(&sid, 5000);
     assert!(stop.is_err(), "unsaved segments must surface as an error");
 
+    let retry_err = h.controller.retry_save().unwrap_err();
+    assert_eq!(retry_err.code, ErrorCode::StorageIoFailed);
+    assert_eq!(h.controller.get_status().unwrap().unsaved_count, 1);
+
     let target = h._tmp.path().join("unsaved.md");
     let receipt = h.controller.export_unsaved(target.clone(), false).unwrap();
     assert_eq!(receipt.segment_count, 1);

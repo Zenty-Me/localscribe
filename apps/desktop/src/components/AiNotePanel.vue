@@ -26,7 +26,7 @@ const ai = useAiStore();
 const app = useAppStore();
 
 const selectedTemplate = ref<AiNoteTemplate>(ai.config.default_template ?? "auto");
-const selectedProfileId = ref<string>(ai.activeProfile?.id ?? "");
+const selectedProfileId = ref<string>("");
 const customInstruction = ref("");
 const showRegenerateDrawer = ref(false);
 const showInsertDrawer = ref(false);
@@ -111,16 +111,19 @@ const doneTaskCount = computed(
 );
 const activeProfileDisplay = computed(() => {
   const chosen =
-    ai.config.profiles.find((p) => p.id === selectedProfileId.value) ?? ai.activeProfile;
+    (selectedProfileId.value &&
+      ai.config.profiles.find((p) => p.id === selectedProfileId.value)) ||
+    ai.activeProfile;
   return chosen ? `${chosen.name}（${chosen.model}）` : "未配置 AI 模型";
 });
 
 watch(
-  () => ai.activeProfile?.id,
-  (id) => {
-    if (id && !selectedProfileId.value) selectedProfileId.value = id;
+  () => ai.config.profiles.map((p) => p.id),
+  (ids) => {
+    if (selectedProfileId.value && !ids.includes(selectedProfileId.value)) {
+      selectedProfileId.value = ai.activeProfile?.id ?? "";
+    }
   },
-  { immediate: true },
 );
 
 watch(
@@ -162,12 +165,17 @@ watch(
 watch(
   () => ai.config.image_gen?.enabled,
   (enabled) => {
-    if (enabled !== undefined && !ai.visualOptions.include_ai_images) {
-      includeAiImages.value = Boolean(enabled);
-    }
+    ai.syncImageGenDefault(Boolean(enabled));
+    includeAiImages.value = ai.visualOptions.include_ai_images;
   },
   { immediate: true },
 );
+
+function onAiImagesToggle(event: Event): void {
+  const checked = (event.target as HTMLInputElement).checked;
+  includeAiImages.value = checked;
+  ai.setVisualOptions({ include_ai_images: checked });
+}
 
 onMounted(() => {
   void renderMermaidDiagrams();
@@ -182,10 +190,14 @@ async function startGenerate(): Promise<void> {
     app.pushToast("当前记录暂无转写文字，无法整理", "info");
     return;
   }
+  const isRegenerate = Boolean(currentNote.value);
   showRegenerateDrawer.value = false;
   await ai.generateNote({
     sessionId: props.sessionId,
-    profileId: selectedProfileId.value || ai.activeProfile?.id || null,
+    profileId:
+      isRegenerate && selectedProfileId.value
+        ? selectedProfileId.value
+        : ai.activeProfile?.id ?? null,
     template: selectedTemplate.value,
     customInstruction: customInstruction.value,
     visuals: {
@@ -211,15 +223,26 @@ function parseMmSsToMs(input: string): number | null {
   return null;
 }
 
+function syncSourceDraftAfterInsert(noteId: string): void {
+  if (!sourceDirty.value && currentNote.value?.note_id === noteId) {
+    sourceDraft.value = currentNote.value.markdown;
+  }
+}
+
 async function insertExtraFrame(): Promise<void> {
   const note = currentNote.value;
   if (!note) return;
+  if (sourceDirty.value) {
+    app.pushToast("有未保存的源码修改，请先保存或取消后再补图", "warning");
+    return;
+  }
   const ms = parseMmSsToMs(extraFrameTs.value);
   if (ms === null) {
     app.pushToast("请输入有效时间戳，例如 01:25", "error");
     return;
   }
   await ai.captureFrameAndAppend(note, ms, `视频画面 [${extraFrameTs.value.trim()}]`);
+  syncSourceDraftAfterInsert(note.note_id);
   extraFrameTs.value = "";
   showInsertDrawer.value = false;
 }
@@ -227,7 +250,12 @@ async function insertExtraFrame(): Promise<void> {
 async function insertExtraAiImage(): Promise<void> {
   const note = currentNote.value;
   if (!note || !extraPrompt.value.trim()) return;
+  if (sourceDirty.value) {
+    app.pushToast("有未保存的源码修改，请先保存或取消后再补图", "warning");
+    return;
+  }
   await ai.generateImageAndAppend(note, extraPrompt.value.trim(), "AI 概念配图");
+  syncSourceDraftAfterInsert(note.note_id);
   extraPrompt.value = "";
   showInsertDrawer.value = false;
 }
@@ -420,7 +448,7 @@ defineExpose({ startGenerate, currentNote });
             <span>矢量流程图</span>
           </label>
           <label class="visual-chip" :class="{ active: includeAiImages }">
-            <input v-model="includeAiImages" type="checkbox" />
+            <input :checked="includeAiImages" type="checkbox" @change="onAiImagesToggle" />
             <span>AI 文生配图{{ ai.config.image_gen?.enabled ? "（Magpie）" : "" }}</span>
           </label>
         </div>
@@ -585,6 +613,7 @@ defineExpose({ startGenerate, currentNote });
           class="select select-compact"
           aria-label="选择 AI 模型"
         >
+          <option value="">跟随默认模型</option>
           <option v-for="p in ai.config.profiles" :key="p.id" :value="p.id">
             {{ p.name }}（{{ p.model }}）
           </option>
@@ -598,7 +627,7 @@ defineExpose({ startGenerate, currentNote });
           <span>流程图</span>
         </label>
         <label class="visual-chip" :class="{ active: includeAiImages }">
-          <input v-model="includeAiImages" type="checkbox" />
+          <input :checked="includeAiImages" type="checkbox" @change="onAiImagesToggle" />
           <span>AI 配图</span>
         </label>
         <input
@@ -778,17 +807,6 @@ defineExpose({ startGenerate, currentNote });
       @confirm="confirmDeleteNote"
       @cancel="deleteNoteConfirm = null"
     />
-    <ConfirmDialog
-      v-if="ai.pendingNoteOverwrite"
-      title="文件已存在"
-      :message="`文件 ${ai.pendingNoteOverwrite.path} 已存在，是否覆盖？`"
-      confirm-label="覆盖导出"
-      danger
-      :busy="ai.exportingNote"
-      @confirm="ai.confirmNoteOverwrite()"
-      @cancel="ai.cancelNoteOverwrite()"
-    />
-
     <Teleport to="body">
       <div
         v-if="lightboxImage"

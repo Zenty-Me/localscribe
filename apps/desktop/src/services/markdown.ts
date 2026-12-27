@@ -64,7 +64,7 @@ function formatInline(raw: string): string {
   });
 
   // Interactive [mm:ss] or [hh:mm:ss] timestamp pills that jump straight to transcript.
-  text = text.replace(/\[(\d{1,2}:\d{2}(?::\d{2})?)\]/g, (full, ts: string) => {
+  text = text.replace(/\[(\d{1,3}:\d{2}(?::\d{2})?)\]/g, (full, ts: string) => {
     const ms = parseTimestampMs(ts);
     if (ms === null) return full;
     return `<button type="button" class="md-ts-pill num" data-ts-ms="${ms}" title="跳转到原文 ${ts}">${ts}</button>`;
@@ -191,7 +191,7 @@ export function renderMarkdown(source: string): RenderedMarkdown {
       const clampedLevel = Math.min(level, 4);
       const rawHeading = headingMatch[2].trim();
       const plainHeading = rawHeading
-        .replace(/\[(\d{1,2}:\d{2}(?::\d{2})?)\]/g, "")
+        .replace(/\[(\d{1,3}:\d{2}(?::\d{2})?)\]/g, "")
         .replace(/[*_`~]/g, "")
         .trim();
       const id = `note-h-${++headingCounter}`;
@@ -310,7 +310,13 @@ export function renderMarkdown(source: string): RenderedMarkdown {
 export function toggleMarkdownTask(markdown: string, targetIndex: number): string {
   const lines = markdown.replace(/\r\n/g, "\n").split("\n");
   let idx = 0;
+  let inFence = false;
   for (let i = 0; i < lines.length; i += 1) {
+    if (/^\s*```/.test(lines[i])) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
     const match = lines[i].match(/^(\s*[-*+]\s+\[)([ xX])(\]\s+.*)$/);
     if (!match) continue;
     if (idx === targetIndex) {
