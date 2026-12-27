@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import { registerOverlayEscape } from "@/services/overlayEscape";
+import { trapFocus } from "@/services/focusTrap";
 import { AI_PROVIDER_PRESETS, AI_TEMPLATE_OPTIONS, useAiStore } from "@/stores/ai";
 import type { AiProviderPreset } from "@/stores/ai";
 import AppIcon from "@/components/AppIcon.vue";
@@ -30,31 +31,72 @@ const draftImageGen = ref<ImageGenConfig>({
 });
 const showKey = ref(false);
 const pickingPreset = ref(false);
+const confirmRemoveLastId = ref<string | null>(null);
+interface ProfileFieldErrors {
+  name?: string;
+  model?: string;
+  base_url?: string;
+}
+const validationErrors = ref<Record<string, ProfileFieldErrors>>({});
+const modalEl = ref<HTMLElement | null>(null);
+const closeButtonEl = ref<HTMLButtonElement | null>(null);
+let previouslyFocused: HTMLElement | null = null;
 let unregisterOverlay: (() => void) | null = null;
+
+const canEdit = computed(() => ai.configLoaded && !ai.configError && !ai.loadingConfig);
+const loadingInitial = computed(() => ai.loadingConfig && !ai.configLoaded);
+const showLoadError = computed(
+  () => !ai.configLoaded && Boolean(ai.configError) && !ai.loadingConfig,
+);
+
+function attemptClose(): void {
+  if (ai.configSaving) return;
+  ai.closeConfigModal();
+}
+
+function onTab(event: KeyboardEvent): void {
+  trapFocus(event, modalEl.value);
+}
+
 watch(
   () => ai.configModalOpen,
   (open) => {
-    if (open && unregisterOverlay === null) {
-      unregisterOverlay = registerOverlayEscape(() => {
-        ai.closeConfigModal();
-        return true;
-      });
-    } else if (!open && unregisterOverlay !== null) {
-      unregisterOverlay();
-      unregisterOverlay = null;
+    if (open) {
+      previouslyFocused =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      if (unregisterOverlay === null) {
+        unregisterOverlay = registerOverlayEscape(() => {
+          attemptClose();
+          return true;
+        });
+      }
+      void nextTick(() => closeButtonEl.value?.focus());
+    } else {
+      if (unregisterOverlay !== null) {
+        unregisterOverlay();
+        unregisterOverlay = null;
+      }
+      if (previouslyFocused?.isConnected) previouslyFocused.focus();
+      previouslyFocused = null;
     }
   },
   { immediate: true },
 );
 onUnmounted(() => {
   unregisterOverlay?.();
+  if (previouslyFocused?.isConnected) previouslyFocused.focus();
 });
 
 const OPENAI_IMAGE_SIZES = ["1536x1024", "1024x1024", "1024x1536", "auto"];
 const RATIO_IMAGE_SIZES = ["16:9", "4:3", "1:1", "9:16"];
 
 function isHttpUrl(value: string): boolean {
-  return /^https?:\/\//i.test(value.trim());
+  try {
+    const url = new URL(value.trim());
+    return (url.protocol === "http:" || url.protocol === "https:") && Boolean(url.hostname);
+  } catch {
+    return false;
+  }
 }
 
 const imageSizeOptions = computed(() =>
@@ -63,37 +105,29 @@ const imageSizeOptions = computed(() =>
     : RATIO_IMAGE_SIZES,
 );
 
-watch(
-  () => draftImageGen.value.protocol,
-  (protocol) => {
-    if (!editingImageGen.value) return;
-    const cfg = draftImageGen.value;
-    if (protocol === "magpie_cli") {
-      if (!cfg.base_url.trim() || isHttpUrl(cfg.base_url)) {
-        cfg.base_url = ai.videoTools?.magpie_path || "D:\\magpie\\magpie.exe";
-      }
-      cfg.size = "16:9";
-      return;
-    }
-    if (protocol === "openai_compatible") {
-      if (!isHttpUrl(cfg.base_url)) {
-        cfg.base_url = "https://api.openai.com/v1";
-      }
-      cfg.model = "gpt-image-1";
-      if (!OPENAI_IMAGE_SIZES.includes(cfg.size)) {
-        cfg.size = "1536x1024";
-      }
-      return;
-    }
-    if (!isHttpUrl(cfg.base_url)) {
-      cfg.base_url = "https://generativelanguage.googleapis.com";
-    }
-    cfg.model = "gemini-2.5-flash-image";
-    if (!RATIO_IMAGE_SIZES.includes(cfg.size)) {
-      cfg.size = "16:9";
-    }
-  },
-);
+function onImageProtocolChange(event: Event): void {
+  if (ai.configSaving) return;
+  const select = event.target as HTMLSelectElement;
+  const protocol = select.value as ImageGenConfig["protocol"];
+  draftImageGen.value.protocol = protocol;
+  const cfg = draftImageGen.value;
+  cfg.api_key = "";
+  if (protocol === "magpie_cli") {
+    cfg.base_url = ai.videoTools?.magpie_path || "D:\\magpie\\magpie.exe";
+    cfg.model = "";
+    cfg.size = "16:9";
+    return;
+  }
+  if (protocol === "openai_compatible") {
+    cfg.base_url = "https://api.openai.com/v1";
+    cfg.model = "gpt-image-1";
+    cfg.size = "1536x1024";
+    return;
+  }
+  cfg.base_url = "https://generativelanguage.googleapis.com";
+  cfg.model = "gemini-2.5-flash-image";
+  cfg.size = "16:9";
+}
 
 const editingProfile = computed<AiProviderProfile | null>(
   () => draftProfiles.value.find((p) => p.id === editingId.value) ?? null,
@@ -111,6 +145,45 @@ const matchedPreset = computed<AiProviderPreset | null>(() => {
   );
 });
 
+const testResultVisible = computed(
+  () =>
+    Boolean(ai.lastTestResult) &&
+    ai.configModalOpen &&
+    ai.testTargetProfileId === editingId.value &&
+    editingProfile.value !== null &&
+    ai.testTargetSignature === ai.profileSignature(editingProfile.value),
+);
+
+function initializeDraft(): void {
+  draftProfiles.value = ai.config.profiles.map((p) => ({ ...p }));
+  activeProfileId.value = ai.config.active_profile_id ?? draftProfiles.value[0]?.id ?? null;
+  defaultTemplate.value = ai.config.default_template ?? "auto";
+  autoRenameUnnamed.value = ai.config.auto_rename_unnamed ?? true;
+  draftImageGen.value = ai.config.image_gen
+    ? { ...ai.config.image_gen }
+    : {
+        enabled: Boolean(ai.videoTools?.magpie_path),
+        protocol: "magpie_cli",
+        base_url: ai.videoTools?.magpie_path ?? "",
+        api_key: "",
+        model: "",
+        size: "16:9",
+      };
+  const requestedId = ai.configModalInitialProfileId;
+  const targetId =
+    requestedId && draftProfiles.value.some((p) => p.id === requestedId)
+      ? requestedId
+      : (activeProfileId.value ?? draftProfiles.value[0]?.id ?? null);
+  editingId.value = targetId;
+  const openOnImageTab = ai.configModalInitialTab === "image" && !requestedId;
+  editingImageGen.value = openOnImageTab;
+  pickingPreset.value = !openOnImageTab && draftProfiles.value.length === 0;
+  showKey.value = false;
+  confirmRemoveLastId.value = null;
+  validationErrors.value = {};
+  ai.clearTestResult();
+}
+
 watch(
   () => ai.configModalOpen,
   async (open) => {
@@ -118,30 +191,55 @@ watch(
     if (!ai.configLoaded) {
       await ai.loadConfig().catch(() => {});
     }
+    if (!ai.configModalOpen) return;
+    if (!ai.configLoaded) return;
     if (!ai.videoTools) {
       void ai.loadVideoTools().catch(() => {});
     }
-    draftProfiles.value = ai.config.profiles.map((p) => ({ ...p }));
-    activeProfileId.value = ai.config.active_profile_id ?? draftProfiles.value[0]?.id ?? null;
-    defaultTemplate.value = ai.config.default_template ?? "auto";
-    autoRenameUnnamed.value = ai.config.auto_rename_unnamed ?? true;
-    draftImageGen.value = ai.config.image_gen
-      ? { ...ai.config.image_gen }
-      : {
-          enabled: Boolean(ai.videoTools?.magpie_path),
-          protocol: "magpie_cli",
-          base_url: ai.videoTools?.magpie_path ?? "",
-          api_key: "",
-          model: "",
-          size: "16:9",
-        };
-    editingId.value = activeProfileId.value ?? draftProfiles.value[0]?.id ?? null;
-    const openOnImageTab = ai.configModalInitialTab === "image";
-    editingImageGen.value = openOnImageTab;
-    pickingPreset.value = !openOnImageTab && draftProfiles.value.length === 0;
-    showKey.value = false;
+    initializeDraft();
+    await nextTick();
+    closeButtonEl.value?.focus();
   },
   { immediate: true },
+);
+
+async function retryLoad(): Promise<void> {
+  if (ai.loadingConfig) return;
+  await ai.loadConfig().catch(() => {});
+  if (ai.configLoaded) initializeDraft();
+}
+
+watch(editingId, () => {
+  showKey.value = false;
+  confirmRemoveLastId.value = null;
+  validationErrors.value = {};
+  ai.clearTestResult();
+});
+
+watch(
+  () => {
+    const cur = editingProfile.value;
+    return cur ? [cur.protocol, cur.base_url, cur.model, cur.api_key] as const : null;
+  },
+  () => {
+    if (!editingProfile.value) return;
+    const id = editingProfile.value.id;
+    const errors = validationErrors.value[id];
+    if (errors) {
+      const next = { ...errors };
+      delete next.base_url;
+      delete next.model;
+      if (Object.keys(next).length === 0) {
+        const all = { ...validationErrors.value };
+        delete all[id];
+        validationErrors.value = all;
+      } else {
+        validationErrors.value = { ...validationErrors.value, [id]: next };
+      }
+    }
+    if (ai.testingConnection || ai.lastTestResult) ai.clearTestResult();
+  },
+  { flush: "sync" },
 );
 
 function protocolLabel(protocol: AiProviderProtocol): string {
@@ -155,7 +253,18 @@ function protocolLabel(protocol: AiProviderProtocol): string {
   }
 }
 
+function beginAddProfile(): void {
+  if (ai.configSaving || !canEdit.value) return;
+  editingImageGen.value = false;
+  pickingPreset.value = true;
+  editingId.value = null;
+  showKey.value = false;
+  confirmRemoveLastId.value = null;
+  ai.clearTestResult();
+}
+
 function addFromPreset(preset: AiProviderPreset): void {
+  if (ai.configSaving || !canEdit.value) return;
   const id = `${preset.key}-${Date.now().toString(36)}`;
   const profile: AiProviderProfile = {
     id,
@@ -167,31 +276,38 @@ function addFromPreset(preset: AiProviderPreset): void {
     temperature: 0.3,
   };
   draftProfiles.value = [...draftProfiles.value, profile];
+  editingImageGen.value = false;
   editingId.value = id;
   if (!activeProfileId.value) activeProfileId.value = id;
   pickingPreset.value = false;
-  ai.lastTestResult = null;
+  showKey.value = false;
+  ai.clearTestResult();
 }
 
 function selectProfile(id: string): void {
+  if (ai.configSaving) return;
   editingId.value = id;
   editingImageGen.value = false;
   pickingPreset.value = false;
   showKey.value = false;
-  ai.lastTestResult = null;
+  ai.clearTestResult();
 }
 
 function selectImageGenPanel(): void {
+  if (ai.configSaving) return;
   editingImageGen.value = true;
   pickingPreset.value = false;
   showKey.value = false;
+  confirmRemoveLastId.value = null;
+  ai.clearTestResult();
 }
 
 function setAsActive(id: string): void {
+  if (ai.configSaving) return;
   activeProfileId.value = id;
 }
 
-function removeProfile(id: string): void {
+function performRemoveProfile(id: string): void {
   draftProfiles.value = draftProfiles.value.filter((p) => p.id !== id);
   if (activeProfileId.value === id) {
     activeProfileId.value = draftProfiles.value[0]?.id ?? null;
@@ -200,15 +316,69 @@ function removeProfile(id: string): void {
     editingId.value = draftProfiles.value[0]?.id ?? null;
     if (!editingId.value) pickingPreset.value = true;
   }
+  showKey.value = false;
+  confirmRemoveLastId.value = null;
+  ai.clearTestResult();
+}
+
+function removeProfile(id: string): void {
+  if (ai.configSaving) return;
+  if (draftProfiles.value.length <= 1) {
+    confirmRemoveLastId.value = id;
+    return;
+  }
+  performRemoveProfile(id);
+}
+
+function confirmRemoveLast(): void {
+  if (!confirmRemoveLastId.value) return;
+  performRemoveProfile(confirmRemoveLastId.value);
+}
+
+function cancelRemoveLast(): void {
+  confirmRemoveLastId.value = null;
+}
+
+function clearProfileFieldError(id: string | undefined, field: keyof ProfileFieldErrors): void {
+  if (!id) return;
+  const errors = validationErrors.value[id];
+  if (!errors || !(field in errors)) return;
+  const next = { ...errors };
+  delete next[field];
+  const all = { ...validationErrors.value };
+  if (Object.keys(next).length === 0) delete all[id];
+  else all[id] = next;
+  validationErrors.value = all;
+}
+
+function validateProfiles(): boolean {
+  const errors: Record<string, ProfileFieldErrors> = {};
+  for (const p of draftProfiles.value) {
+    const e: ProfileFieldErrors = {};
+    if (!p.name.trim()) e.name = "请填写配置名称";
+    if (!p.model.trim()) e.model = "请填写模型 ID";
+    if (!isHttpUrl(p.base_url)) e.base_url = "请输入完整的 http(s) 接口地址";
+    if (Object.keys(e).length > 0) errors[p.id] = e;
+  }
+  validationErrors.value = errors;
+  const firstInvalid = Object.keys(errors)[0];
+  if (firstInvalid) {
+    editingImageGen.value = false;
+    pickingPreset.value = false;
+    editingId.value = firstInvalid;
+  }
+  return Object.keys(errors).length === 0;
 }
 
 async function runTest(): Promise<void> {
   const cur = editingProfile.value;
-  if (!cur || ai.testingConnection) return;
+  if (!cur || ai.testingConnection || ai.configSaving) return;
   await ai.testConnection({ ...cur });
 }
 
 async function saveAll(): Promise<void> {
+  if (!canEdit.value || ai.configSaving) return;
+  if (!validateProfiles()) return;
   const next: AiConfig = {
     active_profile_id: activeProfileId.value ?? draftProfiles.value[0]?.id ?? null,
     default_template: defaultTemplate.value,
@@ -243,13 +413,15 @@ async function saveAll(): Promise<void> {
       v-if="ai.configModalOpen"
       class="modal-backdrop"
       role="presentation"
-      @click.self="ai.closeConfigModal()"
+      @click.self="attemptClose"
     >
       <section
+        ref="modalEl"
         class="modal ai-config-modal"
         role="dialog"
         aria-modal="true"
         aria-labelledby="ai-config-title"
+        @keydown.tab="onTab"
       >
         <header class="ai-modal-head">
           <div>
@@ -259,355 +431,444 @@ async function saveAll(): Promise<void> {
             </p>
           </div>
           <button
+            ref="closeButtonEl"
             class="btn btn-ghost btn-small"
             type="button"
             aria-label="关闭"
-            @click="ai.closeConfigModal()"
+            :disabled="ai.configSaving"
+            @click="attemptClose"
           >
             关闭
           </button>
         </header>
 
-        <div class="ai-modal-body">
-          <aside class="ai-profile-sidebar">
-            <div class="ai-profile-sidebar-head">
-              <span class="field-label">文字模型（{{ draftProfiles.length }}）</span>
-              <button
-                class="btn btn-primary btn-small"
-                type="button"
-                @click="editingImageGen = false; pickingPreset = true"
-              >
-                <AppIcon name="plus" :size="14" />
-                添加
-              </button>
-            </div>
+        <div class="ai-modal-body ai-config-body">
+          <div v-if="loadingInitial" class="ai-config-state" role="status">
+            <p class="field-hint">正在读取 AI 模型配置…</p>
+          </div>
 
-            <ul v-if="draftProfiles.length > 0" class="ai-profile-list">
-              <li v-for="item in draftProfiles" :key="item.id">
+          <div v-else-if="showLoadError" class="ai-config-state">
+            <div class="banner banner-danger" role="alert">
+              <span>
+                读取 AI 模型配置失败：{{ ai.configError?.message }}
+                <template v-if="ai.configError?.code"> [{{ ai.configError.code }}]</template>
+              </span>
+            </div>
+            <button
+              class="btn btn-ghost"
+              type="button"
+              :disabled="ai.loadingConfig"
+              @click="retryLoad"
+            >
+              {{ ai.loadingConfig ? "正在重新读取…" : "重新读取" }}
+            </button>
+          </div>
+
+          <fieldset
+            v-else
+            class="ai-config-lock"
+            :disabled="ai.configSaving || !canEdit"
+          >
+            <aside class="ai-profile-sidebar">
+              <div class="ai-profile-sidebar-head">
+                <span class="field-label">文字模型（{{ draftProfiles.length }}）</span>
+                <button
+                  class="btn btn-primary btn-small"
+                  type="button"
+                  @click="beginAddProfile"
+                >
+                  <AppIcon name="plus" :size="14" />
+                  添加
+                </button>
+              </div>
+
+              <ul v-if="draftProfiles.length > 0" class="ai-profile-list">
+                <li v-for="item in draftProfiles" :key="item.id">
+                  <button
+                    type="button"
+                    class="ai-profile-item"
+                    :class="{
+                      selected: !editingImageGen && !pickingPreset && editingId === item.id,
+                      active: activeProfileId === item.id,
+                    }"
+                    @click="selectProfile(item.id)"
+                  >
+                    <span class="ai-profile-name">{{ item.name || "未命名配置" }}</span>
+                    <span class="ai-profile-sub num">{{ item.model || "未填模型" }}</span>
+                    <span v-if="activeProfileId === item.id" class="badge badge-teal">默认</span>
+                  </button>
+                </li>
+              </ul>
+              <p v-else class="empty-inline">尚未添加模型，请从右侧选择厂商一键预设。</p>
+
+              <div class="ai-image-gen-nav">
+                <span class="field-label">配图模型（文生图）</span>
                 <button
                   type="button"
                   class="ai-profile-item"
-                  :class="{
-                    selected: !editingImageGen && !pickingPreset && editingId === item.id,
-                    active: activeProfileId === item.id,
-                  }"
-                  @click="selectProfile(item.id)"
+                  :class="{ selected: editingImageGen }"
+                  @click="selectImageGenPanel"
                 >
-                  <span class="ai-profile-name">{{ item.name || "未命名配置" }}</span>
-                  <span class="ai-profile-sub num">{{ item.model || "未填模型" }}</span>
-                  <span v-if="activeProfileId === item.id" class="badge badge-teal">默认</span>
+                  <span class="ai-profile-name">AI 概念配图</span>
+                  <span class="ai-profile-sub">
+                    {{
+                      draftImageGen.enabled
+                        ? draftImageGen.protocol === "magpie_cli"
+                          ? "Magpie 本地客户端"
+                          : draftImageGen.model || draftImageGen.protocol
+                        : "未启用"
+                    }}
+                  </span>
+                  <span
+                    class="badge"
+                    :class="draftImageGen.enabled ? 'badge-ok' : 'badge-neutral'"
+                  >
+                    {{ draftImageGen.enabled ? "已启用" : "已关闭" }}
+                  </span>
                 </button>
-              </li>
-            </ul>
-            <p v-else class="empty-inline">尚未添加模型，请从右侧选择厂商一键预设。</p>
+              </div>
 
-            <div class="ai-image-gen-nav">
-              <span class="field-label">配图模型（文生图）</span>
-              <button
-                type="button"
-                class="ai-profile-item"
-                :class="{ selected: editingImageGen }"
-                @click="selectImageGenPanel"
-              >
-                <span class="ai-profile-name">AI 概念配图</span>
-                <span class="ai-profile-sub">
-                  {{
-                    draftImageGen.enabled
-                      ? draftImageGen.protocol === "magpie_cli"
-                        ? "Magpie 本地客户端"
-                        : draftImageGen.model || draftImageGen.protocol
-                      : "未启用"
-                  }}
-                </span>
-                <span
-                  class="badge"
-                  :class="draftImageGen.enabled ? 'badge-ok' : 'badge-neutral'"
-                >
-                  {{ draftImageGen.enabled ? "已启用" : "已关闭" }}
-                </span>
-              </button>
-            </div>
-
-            <div class="ai-global-prefs">
-              <label class="field-label" for="ai-default-tpl">默认整理模板</label>
-              <select id="ai-default-tpl" v-model="defaultTemplate" class="select">
-                <option
-                  v-for="tpl in AI_TEMPLATE_OPTIONS"
-                  :key="tpl.value"
-                  :value="tpl.value"
-                >
-                  {{ tpl.label }}
-                </option>
-              </select>
-              <label class="ai-check-row">
-                <input v-model="autoRenameUnnamed" type="checkbox" />
-                <span>整理时自动为「未命名会话」填入 AI 标题</span>
-              </label>
-            </div>
-          </aside>
-
-          <div class="ai-profile-editor">
-            <template v-if="editingImageGen">
-              <div class="editor-head-row">
-                <h3 class="section-title">AI 概念配图模型（文生图）</h3>
+              <div class="ai-global-prefs">
+                <label class="field-label" for="ai-default-tpl">默认整理模板</label>
+                <select id="ai-default-tpl" v-model="defaultTemplate" class="select">
+                  <option
+                    v-for="tpl in AI_TEMPLATE_OPTIONS"
+                    :key="tpl.value"
+                    :value="tpl.value"
+                  >
+                    {{ tpl.label }}
+                  </option>
+                </select>
                 <label class="ai-check-row">
-                  <input v-model="draftImageGen.enabled" type="checkbox" />
-                  <span><strong>启用 AI 配图</strong></span>
+                  <input v-model="autoRenameUnnamed" type="checkbox" />
+                  <span>整理时自动为「未命名会话」填入 AI 标题</span>
                 </label>
               </div>
-              <p class="field-hint">
-                支持直接调用本机 Magpie 客户端（复用 Magpie 里配好的图像模型，无需重复填 Key），也支持 OpenAI 兼容或 Gemini 生图接口。
-              </p>
+            </aside>
 
-              <div class="ai-form-grid">
-                <div class="field field-span-2">
-                  <label class="field-label" for="img-proto">生图方式</label>
-                  <select id="img-proto" v-model="draftImageGen.protocol" class="select">
-                    <option value="magpie_cli">Magpie 本地客户端（推荐 · 免填 Key）</option>
-                    <option value="openai_compatible">OpenAI 兼容接口（/images/generations）</option>
-                    <option value="gemini">Google Gemini 原生生图</option>
-                  </select>
-                </div>
-
-                <div class="field field-span-2">
-                  <label class="field-label" for="img-base">
-                    {{ draftImageGen.protocol === "magpie_cli" ? "Magpie 可执行文件路径（留空自动检测）" : "API Base URL" }}
+            <div class="ai-profile-editor">
+              <template v-if="editingImageGen">
+                <div class="editor-head-row">
+                  <h3 class="section-title">AI 概念配图模型（文生图）</h3>
+                  <label class="ai-check-row">
+                    <input v-model="draftImageGen.enabled" type="checkbox" />
+                    <span><strong>启用 AI 配图</strong></span>
                   </label>
-                  <input
-                    id="img-base"
-                    v-model="draftImageGen.base_url"
-                    class="input"
-                    type="text"
-                    :placeholder="
-                      draftImageGen.protocol === 'magpie_cli'
-                        ? ai.videoTools?.magpie_path || 'D:\\magpie\\magpie.exe'
-                        : draftImageGen.protocol === 'gemini'
-                          ? 'https://generativelanguage.googleapis.com'
-                          : 'https://api.openai.com/v1'
-                    "
-                  />
                 </div>
+                <p class="field-hint">
+                  支持直接调用本机 Magpie 客户端（复用 Magpie 里配好的图像模型，无需重复填 Key），也支持 OpenAI 兼容或 Gemini 生图接口。
+                </p>
 
-                <div class="field">
-                  <label class="field-label" for="img-model">
-                    {{ draftImageGen.protocol === "magpie_cli" ? "指定模型（留空用 Magpie 默认）" : "生图模型 ID" }}
-                  </label>
-                  <input
-                    id="img-model"
-                    v-model="draftImageGen.model"
-                    class="input"
-                    type="text"
-                    :placeholder="
-                      draftImageGen.protocol === 'magpie_cli'
-                        ? '留空使用 Magpie 默认生图模型'
-                        : draftImageGen.protocol === 'gemini'
-                          ? 'gemini-2.5-flash-image'
-                          : 'gpt-image-1 / black-forest-labs/FLUX.1-schnell'
-                    "
-                  />
-                </div>
-
-                <div class="field">
-                  <label class="field-label" for="img-size">画面比例 / 尺寸</label>
-                  <select id="img-size" v-model="draftImageGen.size" class="select">
-                    <option v-for="size in imageSizeOptions" :key="size" :value="size">
-                      {{ size }}
-                    </option>
-                  </select>
-                </div>
-
-                <div v-if="draftImageGen.protocol !== 'magpie_cli'" class="field field-span-2">
-                  <label class="field-label" for="img-key">API Key</label>
-                  <input
-                    id="img-key"
-                    v-model="draftImageGen.api_key"
-                    class="input"
-                    :type="showKey ? 'text' : 'password'"
-                    placeholder="sk-..."
-                  />
-                </div>
-              </div>
-            </template>
-
-            <template v-else-if="pickingPreset || !editingProfile">
-              <h3 class="section-title">选择主流模型一键预设</h3>
-              <p class="field-hint">
-                覆盖全球全部主流 LLM 协议，选择后自动填好接口地址与协议，只需填入 API Key（本地 Ollama 无需 Key）。
-              </p>
-              <div class="preset-grid">
-                <button
-                  v-for="preset in AI_PROVIDER_PRESETS"
-                  :key="preset.key"
-                  type="button"
-                  class="preset-card"
-                  @click="addFromPreset(preset)"
-                >
-                  <div class="preset-card-top">
-                    <span class="preset-name">{{ preset.name }}</span>
-                    <span class="badge badge-neutral">
-                      {{
-                        preset.protocol === "anthropic"
-                          ? "Claude"
-                          : preset.protocol === "gemini"
-                            ? "Gemini"
-                            : preset.needsKey
-                              ? "OpenAI 兼容"
-                              : "本地离线"
-                      }}
-                    </span>
-                  </div>
-                  <p class="preset-hint">{{ preset.hint }}</p>
-                </button>
-              </div>
-            </template>
-
-            <template v-else>
-              <div class="editor-head-row">
-                <h3 class="section-title">{{ editingProfile.name || "编辑模型配置" }}</h3>
-                <div class="editor-head-actions">
-                  <button
-                    v-if="activeProfileId !== editingProfile.id"
-                    class="btn btn-ghost btn-small"
-                    type="button"
-                    @click="setAsActive(editingProfile.id)"
-                  >
-                    设为默认模型
-                  </button>
-                  <span v-else class="badge badge-ok">当前默认模型</span>
-                  <button
-                    class="btn btn-danger btn-small"
-                    type="button"
-                    @click="removeProfile(editingProfile.id)"
-                  >
-                    删除
-                  </button>
-                </div>
-              </div>
-
-              <div class="ai-form-grid">
-                <div class="field">
-                  <label class="field-label" for="ai-name">显示名称</label>
-                  <input
-                    id="ai-name"
-                    v-model="editingProfile.name"
-                    class="input"
-                    type="text"
-                    placeholder="例如：DeepSeek Chat"
-                  />
-                </div>
-
-                <div class="field">
-                  <label class="field-label" for="ai-proto">接口协议</label>
-                  <select id="ai-proto" v-model="editingProfile.protocol" class="select">
-                    <option value="openai_compatible">
-                      {{ protocolLabel("openai_compatible") }}
-                    </option>
-                    <option value="anthropic">{{ protocolLabel("anthropic") }}</option>
-                    <option value="gemini">{{ protocolLabel("gemini") }}</option>
-                  </select>
-                </div>
-
-                <div class="field field-span-2">
-                  <label class="field-label" for="ai-base-url">API Base URL</label>
-                  <input
-                    id="ai-base-url"
-                    v-model="editingProfile.base_url"
-                    class="input"
-                    type="url"
-                    placeholder="https://api.deepseek.com/v1"
-                    autocomplete="off"
-                  />
-                  <p class="field-hint">
-                    支持所有官方地址、第三方中转站（https://）以及本地 Ollama / LM Studio（http://localhost）。
-                  </p>
-                </div>
-
-                <div class="field field-span-2">
-                  <label class="field-label" for="ai-model">模型 ID</label>
-                  <input
-                    id="ai-model"
-                    v-model="editingProfile.model"
-                    class="input"
-                    type="text"
-                    placeholder="例如：deepseek-chat / gpt-4.1-mini / claude-sonnet-4-5 / gemini-2.5-flash"
-                    autocomplete="off"
-                  />
-                  <div
-                    v-if="matchedPreset && matchedPreset.modelExamples.length > 0"
-                    class="model-chip-row"
-                  >
-                    <span class="field-hint">常用模型：</span>
-                    <button
-                      v-for="m in matchedPreset.modelExamples"
-                      :key="m"
-                      type="button"
-                      class="model-chip"
-                      @click="editingProfile.model = m"
+                <div class="ai-form-grid">
+                  <div class="field field-span-2">
+                    <label class="field-label" for="img-proto">生图方式</label>
+                    <select
+                      id="img-proto"
+                      class="select"
+                      :value="draftImageGen.protocol"
+                      @change="onImageProtocolChange"
                     >
-                      {{ m }}
-                    </button>
+                      <option value="magpie_cli">Magpie 本地客户端（推荐 · 免填 Key）</option>
+                      <option value="openai_compatible">OpenAI 兼容接口（/images/generations）</option>
+                      <option value="gemini">Google Gemini 原生生图</option>
+                    </select>
+                  </div>
+
+                  <div class="field field-span-2">
+                    <label class="field-label" for="img-base">
+                      {{ draftImageGen.protocol === "magpie_cli" ? "Magpie 可执行文件路径（留空自动检测）" : "API Base URL" }}
+                    </label>
+                    <input
+                      id="img-base"
+                      v-model="draftImageGen.base_url"
+                      class="input"
+                      type="text"
+                      :placeholder="
+                        draftImageGen.protocol === 'magpie_cli'
+                          ? ai.videoTools?.magpie_path || 'D:\\magpie\\magpie.exe'
+                          : draftImageGen.protocol === 'gemini'
+                            ? 'https://generativelanguage.googleapis.com'
+                            : 'https://api.openai.com/v1'
+                      "
+                    />
+                  </div>
+
+                  <div class="field">
+                    <label class="field-label" for="img-model">
+                      {{ draftImageGen.protocol === "magpie_cli" ? "指定模型（留空用 Magpie 默认）" : "生图模型 ID" }}
+                    </label>
+                    <input
+                      id="img-model"
+                      v-model="draftImageGen.model"
+                      class="input"
+                      type="text"
+                      :placeholder="
+                        draftImageGen.protocol === 'magpie_cli'
+                          ? '留空使用 Magpie 默认生图模型'
+                          : draftImageGen.protocol === 'gemini'
+                            ? 'gemini-2.5-flash-image'
+                            : 'gpt-image-1 / black-forest-labs/FLUX.1-schnell'
+                      "
+                    />
+                  </div>
+
+                  <div class="field">
+                    <label class="field-label" for="img-size">画面比例 / 尺寸</label>
+                    <select id="img-size" v-model="draftImageGen.size" class="select">
+                      <option v-for="size in imageSizeOptions" :key="size" :value="size">
+                        {{ size }}
+                      </option>
+                    </select>
+                  </div>
+
+                  <div v-if="draftImageGen.protocol !== 'magpie_cli'" class="field field-span-2">
+                    <label class="field-label" for="img-key">API Key</label>
+                    <div class="key-input-row">
+                      <input
+                        id="img-key"
+                        v-model="draftImageGen.api_key"
+                        class="input"
+                        :type="showKey ? 'text' : 'password'"
+                        placeholder="sk-..."
+                        autocomplete="off"
+                      />
+                      <button
+                        class="btn btn-ghost btn-small"
+                        type="button"
+                        :aria-label="showKey ? '隐藏 API Key' : '显示 API Key'"
+                        @click="showKey = !showKey"
+                      >
+                        {{ showKey ? "隐藏" : "显示" }}
+                      </button>
+                    </div>
                   </div>
                 </div>
+              </template>
 
-                <div class="field field-span-2">
-                  <label class="field-label" for="ai-key">
-                    API Key
-                    <span class="field-hint">（本地 Ollama / LM Studio 可留空）</span>
-                  </label>
-                  <div class="key-input-row">
-                    <input
-                      id="ai-key"
-                      v-model="editingProfile.api_key"
-                      class="input"
-                      :type="showKey ? 'text' : 'password'"
-                      placeholder="sk-..."
-                      autocomplete="off"
-                    />
+              <template v-else-if="pickingPreset || !editingProfile">
+                <h3 class="section-title">选择主流模型一键预设</h3>
+                <p class="field-hint">
+                  覆盖全球全部主流 LLM 协议，选择后自动填好接口地址与协议，只需填入 API Key（本地 Ollama 无需 Key）。
+                </p>
+                <div class="preset-grid">
+                  <button
+                    v-for="preset in AI_PROVIDER_PRESETS"
+                    :key="preset.key"
+                    type="button"
+                    class="preset-card"
+                    @click="addFromPreset(preset)"
+                  >
+                    <div class="preset-card-top">
+                      <span class="preset-name">{{ preset.name }}</span>
+                      <span class="badge badge-neutral">
+                        {{
+                          preset.protocol === "anthropic"
+                            ? "Claude"
+                            : preset.protocol === "gemini"
+                              ? "Gemini"
+                              : preset.needsKey
+                                ? "OpenAI 兼容"
+                                : "本地离线"
+                        }}
+                      </span>
+                    </div>
+                    <p class="preset-hint">{{ preset.hint }}</p>
+                  </button>
+                </div>
+              </template>
+
+              <template v-else>
+                <div class="editor-head-row">
+                  <h3 class="section-title">{{ editingProfile.name || "编辑模型配置" }}</h3>
+                  <div class="editor-head-actions">
                     <button
+                      v-if="activeProfileId !== editingProfile.id"
                       class="btn btn-ghost btn-small"
                       type="button"
-                      @click="showKey = !showKey"
+                      @click="setAsActive(editingProfile.id)"
                     >
-                      {{ showKey ? "隐藏" : "显示" }}
+                      设为默认模型
+                    </button>
+                    <span v-else class="badge badge-ok">当前默认模型</span>
+                    <button
+                      class="btn btn-danger btn-small"
+                      type="button"
+                      @click="removeProfile(editingProfile.id)"
+                    >
+                      删除
                     </button>
                   </div>
                 </div>
 
-                <div class="field">
-                  <label class="field-label" for="ai-temp">
-                    温度（Temperature）：<span class="num">{{ editingProfile.temperature.toFixed(1) }}</span>
-                  </label>
-                  <input
-                    id="ai-temp"
-                    v-model.number="editingProfile.temperature"
-                    type="range"
-                    min="0"
-                    max="1"
-                    step="0.1"
-                  />
-                  <p class="field-hint">推荐 0.2–0.4，事实更严谨、结构更稳定。</p>
+                <div
+                  v-if="confirmRemoveLastId === editingProfile.id"
+                  class="banner banner-warn delete-last-confirm"
+                  role="alert"
+                >
+                  <span>删除最后一个配置将停用 AI 整理，可稍后重新配置。确定删除吗？</span>
+                  <div class="delete-last-actions">
+                    <button class="btn btn-ghost btn-small" type="button" @click="cancelRemoveLast">
+                      取消
+                    </button>
+                    <button class="btn btn-danger btn-small" type="button" @click="confirmRemoveLast">
+                      确认删除
+                    </button>
+                  </div>
                 </div>
-              </div>
 
-              <div class="test-conn-row">
-                <button
-                  class="btn btn-ghost"
-                  type="button"
-                  :disabled="ai.testingConnection"
-                  @click="runTest"
-                >
-                  {{ ai.testingConnection ? "正在测试连通性…" : "测试连接" }}
-                </button>
-                <span
-                  v-if="ai.lastTestResult"
-                  class="test-result-pill"
-                  :class="ai.lastTestResult.ok ? 'ok' : 'fail'"
-                >
-                  {{ ai.lastTestResult.message }}
-                </span>
-              </div>
-            </template>
-          </div>
+                <div class="ai-form-grid">
+                  <div class="field">
+                    <label class="field-label" for="ai-name">显示名称</label>
+                    <input
+                      id="ai-name"
+                      v-model="editingProfile.name"
+                      class="input"
+                      type="text"
+                      placeholder="例如：DeepSeek Chat"
+                      :aria-invalid="Boolean(validationErrors[editingProfile.id]?.name)"
+                      @input="clearProfileFieldError(editingProfile.id, 'name')"
+                    />
+                    <p
+                      v-if="validationErrors[editingProfile.id]?.name"
+                      class="field-error"
+                      role="alert"
+                    >
+                      {{ validationErrors[editingProfile.id]?.name }}
+                    </p>
+                  </div>
+
+                  <div class="field">
+                    <label class="field-label" for="ai-proto">接口协议</label>
+                    <select id="ai-proto" v-model="editingProfile.protocol" class="select">
+                      <option value="openai_compatible">
+                        {{ protocolLabel("openai_compatible") }}
+                      </option>
+                      <option value="anthropic">{{ protocolLabel("anthropic") }}</option>
+                      <option value="gemini">{{ protocolLabel("gemini") }}</option>
+                    </select>
+                  </div>
+
+                  <div class="field field-span-2">
+                    <label class="field-label" for="ai-base-url">API Base URL</label>
+                    <input
+                      id="ai-base-url"
+                      v-model="editingProfile.base_url"
+                      class="input"
+                      type="url"
+                      placeholder="https://api.deepseek.com/v1"
+                      autocomplete="off"
+                      :aria-invalid="Boolean(validationErrors[editingProfile.id]?.base_url)"
+                      @input="clearProfileFieldError(editingProfile.id, 'base_url')"
+                    />
+                    <p
+                      v-if="validationErrors[editingProfile.id]?.base_url"
+                      class="field-error"
+                      role="alert"
+                    >
+                      {{ validationErrors[editingProfile.id]?.base_url }}
+                    </p>
+                    <p class="field-hint">
+                      支持所有官方地址、第三方中转站（https://）以及本地 Ollama / LM Studio（http://localhost）。
+                    </p>
+                  </div>
+
+                  <div class="field field-span-2">
+                    <label class="field-label" for="ai-model">模型 ID</label>
+                    <input
+                      id="ai-model"
+                      v-model="editingProfile.model"
+                      class="input"
+                      type="text"
+                      placeholder="例如：deepseek-chat / gpt-4.1-mini / claude-sonnet-4-5 / gemini-2.5-flash"
+                      autocomplete="off"
+                      :aria-invalid="Boolean(validationErrors[editingProfile.id]?.model)"
+                      @input="clearProfileFieldError(editingProfile.id, 'model')"
+                    />
+                    <p
+                      v-if="validationErrors[editingProfile.id]?.model"
+                      class="field-error"
+                      role="alert"
+                    >
+                      {{ validationErrors[editingProfile.id]?.model }}
+                    </p>
+                    <div
+                      v-if="matchedPreset && matchedPreset.modelExamples.length > 0"
+                      class="model-chip-row"
+                    >
+                      <span class="field-hint">常用模型：</span>
+                      <button
+                        v-for="m in matchedPreset.modelExamples"
+                        :key="m"
+                        type="button"
+                        class="model-chip"
+                        @click="editingProfile.model = m"
+                      >
+                        {{ m }}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="field field-span-2">
+                    <label class="field-label" for="ai-key">
+                      API Key
+                      <span class="field-hint">（本地 Ollama / LM Studio 可留空）</span>
+                    </label>
+                    <div class="key-input-row">
+                      <input
+                        id="ai-key"
+                        v-model="editingProfile.api_key"
+                        class="input"
+                        :type="showKey ? 'text' : 'password'"
+                        placeholder="sk-..."
+                        autocomplete="off"
+                      />
+                      <button
+                        class="btn btn-ghost btn-small"
+                        type="button"
+                        :aria-label="showKey ? '隐藏 API Key' : '显示 API Key'"
+                        @click="showKey = !showKey"
+                      >
+                        {{ showKey ? "隐藏" : "显示" }}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="field">
+                    <label class="field-label" for="ai-temp">
+                      温度（Temperature）：<span class="num">{{ editingProfile.temperature.toFixed(1) }}</span>
+                    </label>
+                    <input
+                      id="ai-temp"
+                      v-model.number="editingProfile.temperature"
+                      type="range"
+                      min="0"
+                      max="1"
+                      step="0.1"
+                    />
+                    <p class="field-hint">推荐 0.2–0.4，事实更严谨、结构更稳定。</p>
+                  </div>
+                </div>
+
+                <div class="test-conn-row">
+                  <button
+                    class="btn btn-ghost"
+                    type="button"
+                    :disabled="ai.testingConnection || ai.configSaving"
+                    @click="runTest"
+                  >
+                    {{ ai.testingConnection ? "正在测试连通性…" : "测试连接" }}
+                  </button>
+                  <span
+                    v-if="testResultVisible && ai.lastTestResult"
+                    class="test-result-pill"
+                    :class="ai.lastTestResult.ok ? 'ok' : 'fail'"
+                  >
+                    {{ ai.lastTestResult.message }}
+                  </span>
+                </div>
+              </template>
+            </div>
+          </fieldset>
         </div>
 
         <footer class="ai-modal-foot">
@@ -615,14 +876,14 @@ async function saveAll(): Promise<void> {
             class="btn btn-ghost"
             type="button"
             :disabled="ai.configSaving"
-            @click="ai.closeConfigModal()"
+            @click="attemptClose"
           >
             取消
           </button>
           <button
             class="btn btn-primary"
             type="button"
-            :disabled="ai.configSaving"
+            :disabled="ai.configSaving || !canEdit"
             @click="saveAll"
           >
             {{ ai.configSaving ? "保存中…" : "保存配置" }}

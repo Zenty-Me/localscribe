@@ -1,9 +1,14 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
-import { useModelsStore } from "@/stores/models";
+import { isBusyModelPhase, useModelsStore } from "@/stores/models";
 import { useAppStore } from "@/stores/app";
 import { toAppError } from "@/services/errors";
-import { formatBytes, precisionLabel } from "@/services/format";
+import {
+  formatBytes,
+  formatProgressPercent,
+  modelPhaseLabel,
+  precisionLabel,
+} from "@/services/format";
 import type {
   InstallModelSourceInput,
   ModelInfo,
@@ -19,9 +24,13 @@ const models = useModelsStore();
 const recommended = computed<ModelPrecisionInfo | null>(
   () => props.model.variants.find((v) => v.recommended) ?? props.model.variants[0] ?? null,
 );
-const precision = ref<Precision>(
-  recommended.value?.precision ?? app.preferences.defaultPrecision,
-);
+const initialPrecision = computed<Precision>(() => {
+  const preferred = app.preferredPrecision;
+  return props.model.variants.some((v) => v.precision === preferred)
+    ? preferred
+    : (recommended.value?.precision ?? preferred);
+});
+const precision = ref<Precision>(initialPrecision.value);
 const selectedVariant = computed<ModelPrecisionInfo | null>(
   () => props.model.variants.find((v) => v.precision === precision.value) ?? null,
 );
@@ -34,6 +43,28 @@ const sourceValid = computed(() => onlineSource.value !== "custom_https" || cust
 const picking = ref<"folder" | "archive" | null>(null);
 const busy = computed(() => models.installing || models.submitting || picking.value !== null);
 const canDownload = computed(() => !busy.value && sourceValid.value && selectedVariant.value !== null);
+
+const activationLocked = computed(() => models.activatingKey !== null);
+
+const modelJob = computed(() => {
+  for (let i = models.jobs.length - 1; i >= 0; i -= 1) {
+    const job = models.jobs[i];
+    if (job.model_id === props.model.id) return job;
+  }
+  return null;
+});
+const jobIndeterminate = computed(
+  () =>
+    modelJob.value !== null &&
+    isBusyModelPhase(modelJob.value.phase) &&
+    (modelJob.value.total === null || modelJob.value.total <= 0),
+);
+const jobPercent = computed(() => {
+  const current = modelJob.value;
+  if (!current) return 0;
+  if (current.phase === "completed") return 100;
+  return formatProgressPercent(current.bytes, current.total);
+});
 
 const activatingPrecision = computed<Precision | null>(() => {
   const key = models.activatingKey;
@@ -80,10 +111,21 @@ async function importOffline(kind: "folder" | "archive"): Promise<void> {
 }
 
 async function activate(variant: ModelPrecisionInfo): Promise<void> {
+  if (activationLocked.value) return;
   try {
     await models.activate(props.model.id, props.model.version, variant.precision);
   } catch (e) {
     app.pushToast(`切换模型失败：${toAppError(e).message}`, "error");
+  }
+}
+
+async function cancelModelJob(): Promise<void> {
+  const current = modelJob.value;
+  if (!current) return;
+  try {
+    await models.cancel(current.job_id);
+  } catch (e) {
+    app.pushToast(`取消模型任务失败：${toAppError(e).message}`, "error");
   }
 }
 
@@ -119,6 +161,71 @@ function variantNote(variant: ModelPrecisionInfo): string {
       </div>
     </header>
 
+    <section
+      v-if="modelJob"
+      class="job-panel model-job-inline"
+      aria-label="模型任务进度"
+    >
+      <header class="job-header">
+        <div>
+          <h2 class="job-title">模型任务：{{ modelPhaseLabel(modelJob.phase) }}</h2>
+          <p class="job-meta num">
+            {{ modelJob.model_id }} · {{ precisionLabel(modelJob.precision) }} · 任务 {{ modelJob.job_id }}
+          </p>
+        </div>
+        <button
+          v-if="isBusyModelPhase(modelJob.phase)"
+          class="btn btn-danger btn-small"
+          type="button"
+          :disabled="models.cancellingJobId !== null"
+          @click="cancelModelJob"
+        >
+          {{ models.cancellingJobId !== null ? "正在取消…" : "取消任务" }}
+        </button>
+      </header>
+      <div class="progress-block">
+        <div
+          class="progress-track"
+          role="progressbar"
+          aria-valuemin="0"
+          aria-valuemax="100"
+          :aria-valuenow="jobIndeterminate ? undefined : jobPercent"
+        >
+          <div
+            class="progress-fill"
+            :class="{ indeterminate: jobIndeterminate }"
+            :style="{ width: jobIndeterminate ? undefined : `${jobPercent}%` }"
+          ></div>
+        </div>
+        <div class="progress-meta">
+          <span v-if="modelJob.file">
+            当前文件：<code class="code-inline">{{ modelJob.file }}</code>
+          </span>
+          <span v-else-if="modelJob.message">{{ modelJob.message }}</span>
+          <span v-else>等待任务回报…</span>
+          <span class="num">
+            {{ formatBytes(modelJob.bytes) }} /
+            {{ modelJob.total !== null ? formatBytes(modelJob.total) : "未知" }}（{{
+              jobIndeterminate ? "进行中" : `${jobPercent}%`
+            }}）
+          </span>
+        </div>
+        <p
+          v-if="modelJob.phase === 'failed' && modelJob.error"
+          class="banner banner-danger"
+          role="alert"
+        >
+          任务失败：{{ modelJob.error }}
+        </p>
+        <p v-else-if="modelJob.phase === 'completed'" class="field-hint">
+          模型已安装并激活，可前往「实时转写」开始使用。
+        </p>
+        <p v-else-if="modelJob.phase === 'cancelled'" class="field-hint">
+          任务已取消，未完成的临时文件不会被激活。
+        </p>
+      </div>
+    </section>
+
     <section class="model-section">
       <h3 class="section-title">已安装变体</h3>
       <div class="variant-grid">
@@ -141,7 +248,7 @@ function variantNote(variant: ModelPrecisionInfo): string {
             v-if="variant.installed && !variant.active"
             class="btn btn-ghost btn-small"
             type="button"
-            :disabled="activatingPrecision !== null"
+            :disabled="activationLocked"
             @click="activate(variant)"
           >
             {{
@@ -228,8 +335,8 @@ function variantNote(variant: ModelPrecisionInfo): string {
       </div>
     </section>
 
-    <section class="model-section">
-      <h3 class="section-title">离线导入</h3>
+    <details class="model-section model-offline-details">
+      <summary class="section-title">离线导入</summary>
       <p class="field-hint">
         适用于无网络环境：通过系统文件选择框授权本地模型目录或 <code class="code-inline">.tar.bz2</code> 离线包，导入时使用上方选择的精度（{{ precisionLabel(precision) }}）。
       </p>
@@ -251,6 +358,6 @@ function variantNote(variant: ModelPrecisionInfo): string {
           {{ picking === "archive" ? "正在选择离线包…" : "选择 .tar.bz2 离线包导入" }}
         </button>
       </div>
-    </section>
+    </details>
   </article>
 </template>

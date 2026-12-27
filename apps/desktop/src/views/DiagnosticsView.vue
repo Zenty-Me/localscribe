@@ -9,7 +9,14 @@ const ai = useAiStore();
 const checking = ref(false);
 
 const runtime = computed(() => app.runtime);
-const ready = computed(() => app.runtimeReady);
+const ready = computed(() => app.runtimeReady && !app.runtimeError);
+const statusBadge = computed(() => {
+  if (app.runtimeError) return { cls: "badge-warn", label: "上次检查结果" };
+  return ready.value
+    ? { cls: "badge-ok", label: "运行时就绪" }
+    : { cls: "badge-danger", label: "运行时缺失" };
+});
+const hasRuntimeBanner = computed(() => !app.runtimeError && runtime.value !== null);
 const sherpaMismatch = computed(
   () =>
     runtime.value !== null &&
@@ -71,12 +78,20 @@ onMounted(() => {
 
     <div v-if="app.runtimeError" class="banner banner-danger" role="alert">
       <div>
-        <strong>运行时检查失败</strong>
+        <strong>检查失败，当前状态未知</strong>
         <p>{{ app.runtimeError.message }} [{{ app.runtimeError.code }}]</p>
       </div>
+      <button
+        class="btn btn-danger btn-small"
+        type="button"
+        :disabled="checking"
+        @click="checkRuntime"
+      >
+        {{ checking ? "正在检查…" : "重试检查" }}
+      </button>
     </div>
 
-    <div v-if="runtime && !ready" class="banner banner-warn" role="status">
+    <div v-if="hasRuntimeBanner && runtime && !ready" class="banner banner-warn" role="status">
       <div>
         <strong>运行时不完整</strong>
         <p>
@@ -89,7 +104,7 @@ onMounted(() => {
       </div>
     </div>
 
-    <div v-if="runtime && ready" class="banner banner-ok" role="status">
+    <div v-if="hasRuntimeBanner && runtime && ready" class="banner banner-ok" role="status">
       <div>
         <strong>运行时就绪</strong>
         <p>全部运行时文件存在且 SHA-256 校验通过，版本与预期一致。</p>
@@ -99,13 +114,19 @@ onMounted(() => {
     <section v-if="runtime" class="panel">
       <header class="panel-header">
         <div>
-          <h2 class="panel-title">运行时文件检查</h2>
+          <h2 class="panel-title">
+            {{ app.runtimeError ? "运行时文件检查（上次检查结果）" : "运行时文件检查" }}
+          </h2>
           <p class="panel-subtitle">
-            关键 DLL 与 VAD 模型文件的存在性、SHA-256 校验和版本信息。
+            {{
+              app.runtimeError
+                ? "以下为上次成功检查的结果，当前运行库状态尚未确认。"
+                : "关键 DLL 与 VAD 模型文件的存在性、SHA-256 校验和版本信息。"
+            }}
           </p>
         </div>
-        <span class="badge" :class="ready ? 'badge-ok' : 'badge-danger'">
-          {{ ready ? "运行时就绪" : "运行时缺失" }}
+        <span class="badge" :class="statusBadge.cls">
+          {{ statusBadge.label }}
         </span>
       </header>
       <div class="panel-body">
@@ -186,16 +207,13 @@ onMounted(() => {
       </button>
     </div>
 
-    <section v-if="runtime && !ready" class="panel repair-panel">
+    <section v-if="(runtime && !ready) || app.runtimeError" class="panel repair-panel">
       <header class="panel-header">
         <h2 class="panel-title">修复指引</h2>
       </header>
       <div class="panel-body">
         <ol class="repair-steps">
-          <li>
-            在项目根目录运行 <code class="code-inline">prepare-runtime</code> 脚本，准备运行时文件。
-          </li>
-          <li>或重新运行安装包并选择「修复」，以恢复缺失或损坏的文件。</li>
+          <li>重新运行安装包并选择「修复」，以恢复缺失或损坏的文件。</li>
           <li>
             确认运行时目录下存在
             <code class="code-inline">sherpa-onnx-c-api.dll</code>、
@@ -204,6 +222,9 @@ onMounted(() => {
             <code class="code-inline">silero_vad.onnx</code>，且版本与哈希均匹配预期。
           </li>
           <li>若仍失败，请查看上方错误信息，或重新检查运行时。</li>
+          <li>
+            开发环境可在项目根目录运行 <code class="code-inline">prepare-runtime</code> 脚本，准备运行时文件。
+          </li>
         </ol>
       </div>
     </section>
@@ -258,7 +279,7 @@ onMounted(() => {
             :value="app.preferences.asrThreads"
             @change="onThreadsChange"
           />
-          <p class="field-hint">默认 2，可调范围 1~8；数值超出范围会自动收敛到 1~8。</p>
+          <p class="field-hint">默认 4，可调范围 1~8；数值超出范围会自动收敛到 1~8。</p>
         </div>
       </div>
     </section>

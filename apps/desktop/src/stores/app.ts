@@ -97,6 +97,8 @@ export const useAppStore = defineStore("app", () => {
 
   const runtimeReady = computed(() => runtime.value?.ready ?? false);
 
+  const preferredPrecision = computed<Precision>(() => preferences.value.defaultPrecision);
+
   const activeModel = computed(() => {
     for (const model of models.value) {
       const variant = model.variants.find((v) => v.active);
@@ -260,6 +262,7 @@ export const useAppStore = defineStore("app", () => {
     firstRun,
     hasInstalledModel,
     runtimeReady,
+    preferredPrecision,
     activeModel,
     activeModelLabel,
     dismissToast,

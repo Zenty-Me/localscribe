@@ -15,6 +15,11 @@ const TABS: ReadonlyArray<{ id: SettingsTab; label: string }> = [
   { id: "diagnostics", label: "引擎与偏好" },
 ];
 
+async function retryLoad(): Promise<void> {
+  if (ai.loadingConfig) return;
+  await ai.loadConfig().catch(() => {});
+}
+
 onMounted(() => {
   if (!ai.configLoaded) {
     void ai.loadConfig().catch(() => {});
@@ -53,12 +58,35 @@ onMounted(() => {
             用于将录音转写稿一键整理为结构化 Markdown 笔记，支持全部主流云端与本地 Ollama 模型。
           </p>
         </div>
-        <button class="btn btn-primary btn-small" type="button" @click="ai.openConfigModal()">
+        <button
+          class="btn btn-primary btn-small"
+          type="button"
+          :disabled="ai.loadingConfig || (!ai.configLoaded && Boolean(ai.configError))"
+          @click="ai.openConfigModal()"
+        >
           管理模型配置
         </button>
       </header>
       <div class="panel-body">
-        <div v-if="ai.config.profiles.length > 0" class="settings-profile-list">
+        <div v-if="ai.loadingConfig && !ai.configLoaded" class="state-inline" role="status">
+          正在读取 AI 模型配置…
+        </div>
+        <div v-else-if="!ai.configLoaded && ai.configError" class="settings-config-error">
+          <div class="banner banner-danger" role="alert">
+            <span>
+              读取 AI 模型配置失败：{{ ai.configError.message }} [{{ ai.configError.code }}]
+            </span>
+          </div>
+          <button
+            class="btn btn-ghost btn-small"
+            type="button"
+            :disabled="ai.loadingConfig"
+            @click="retryLoad"
+          >
+            {{ ai.loadingConfig ? "正在重新读取…" : "重新读取" }}
+          </button>
+        </div>
+        <div v-else-if="ai.config.profiles.length > 0" class="settings-profile-list">
           <div
             v-for="profile in ai.config.profiles"
             :key="profile.id"
@@ -75,7 +103,8 @@ onMounted(() => {
             <button
               class="btn btn-ghost btn-small"
               type="button"
-              @click="ai.openConfigModal()"
+              :disabled="!ai.configLoaded || ai.loadingConfig"
+              @click="ai.openConfigModal({ profileId: profile.id })"
             >
               编辑
             </button>

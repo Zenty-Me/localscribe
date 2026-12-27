@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import type { AppError, RevisionRow, SegmentRow } from "@/types/protocol";
 import { registerOverlayEscape } from "@/services/overlayEscape";
+import { trapFocus } from "@/services/focusTrap";
 import { formatDateTime, formatTimestamp, revisionKindLabel } from "@/services/format";
 import AppIcon from "@/components/AppIcon.vue";
 
@@ -40,21 +41,37 @@ function adopt(): void {
   emit("select", previewRev.value);
 }
 
+const drawerEl = ref<HTMLElement | null>(null);
+const closeButtonEl = ref<HTMLButtonElement | null>(null);
+let previouslyFocused: HTMLElement | null = null;
 let unregisterOverlay: (() => void) | null = null;
 onMounted(() => {
+  previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   unregisterOverlay = registerOverlayEscape(() => {
     emit("close");
     return true;
   });
+  void nextTick(() => closeButtonEl.value?.focus());
 });
 onUnmounted(() => {
   unregisterOverlay?.();
+  if (previouslyFocused?.isConnected) previouslyFocused.focus();
 });
+function onTab(event: KeyboardEvent): void {
+  trapFocus(event, drawerEl.value);
+}
 </script>
 
 <template>
   <div class="drawer-backdrop" role="presentation" @click.self="emit('close')">
-    <aside class="drawer" role="dialog" aria-modal="true" aria-label="修订历史">
+    <aside
+      ref="drawerEl"
+      class="drawer"
+      role="dialog"
+      aria-modal="true"
+      aria-label="修订历史"
+      @keydown.tab="onTab"
+    >
       <header class="drawer-header">
         <div>
           <h3 class="drawer-title">修订历史</h3>
@@ -65,7 +82,13 @@ onUnmounted(() => {
             }}
           </p>
         </div>
-        <button class="icon-btn" type="button" aria-label="关闭修订历史" @click="emit('close')">
+        <button
+          ref="closeButtonEl"
+          class="icon-btn"
+          type="button"
+          aria-label="关闭修订历史"
+          @click="emit('close')"
+        >
           <AppIcon name="x" :size="16" />
         </button>
       </header>

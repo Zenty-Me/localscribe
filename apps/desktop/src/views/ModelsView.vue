@@ -1,33 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import { useAppStore } from "@/stores/app";
-import { isBusyModelPhase, useModelsStore } from "@/stores/models";
-import { toAppError } from "@/services/errors";
-import {
-  formatBytes,
-  formatProgressPercent,
-  modelPhaseLabel,
-  precisionLabel,
-} from "@/services/format";
+import { useModelsStore } from "@/stores/models";
+import { formatBytes } from "@/services/format";
 import ModelCard from "@/components/ModelCard.vue";
 
 const app = useAppStore();
 const models = useModelsStore();
 const refreshing = ref(false);
-
-const job = computed(() => models.latestJob);
-const jobIndeterminate = computed(
-  () =>
-    job.value !== null &&
-    isBusyModelPhase(job.value.phase) &&
-    (job.value.total === null || job.value.total <= 0),
-);
-const jobPercent = computed(() => {
-  const current = job.value;
-  if (!current) return 0;
-  if (current.phase === "completed") return 100;
-  return formatProgressPercent(current.bytes, current.total);
-});
 
 const int8Size = computed(() => {
   for (const model of models.models) {
@@ -46,14 +26,6 @@ async function refresh(): Promise<void> {
     // models.error 已记录并在页面顶部展示
   } finally {
     refreshing.value = false;
-  }
-}
-
-async function cancelJob(): Promise<void> {
-  try {
-    await models.cancel();
-  } catch (e) {
-    app.pushToast(`取消模型任务失败：${toAppError(e).message}`, "error");
   }
 }
 
@@ -107,63 +79,6 @@ onMounted(() => {
         关闭
       </button>
     </div>
-
-    <section v-if="job" class="panel job-panel" aria-label="模型任务进度">
-      <header class="job-header">
-        <div>
-          <h2 class="job-title">模型任务：{{ modelPhaseLabel(job.phase) }}</h2>
-          <p class="job-meta num">
-            {{ job.model_id }} · {{ precisionLabel(job.precision) }} · 任务 {{ job.job_id }}
-          </p>
-        </div>
-        <button
-          v-if="isBusyModelPhase(job.phase)"
-          class="btn btn-danger btn-small"
-          type="button"
-          :disabled="models.cancellingJobId !== null"
-          @click="cancelJob"
-        >
-          {{ models.cancellingJobId !== null ? "正在取消…" : "取消任务" }}
-        </button>
-      </header>
-      <div class="progress-block">
-        <div
-          class="progress-track"
-          role="progressbar"
-          aria-valuemin="0"
-          aria-valuemax="100"
-          :aria-valuenow="jobIndeterminate ? undefined : jobPercent"
-        >
-          <div
-            class="progress-fill"
-            :class="{ indeterminate: jobIndeterminate }"
-            :style="{ width: jobIndeterminate ? undefined : `${jobPercent}%` }"
-          ></div>
-        </div>
-        <div class="progress-meta">
-          <span v-if="job.file">
-            当前文件：<code class="code-inline">{{ job.file }}</code>
-          </span>
-          <span v-else-if="job.message">{{ job.message }}</span>
-          <span v-else>等待任务回报…</span>
-          <span class="num">
-            {{ formatBytes(job.bytes) }} /
-            {{ job.total !== null ? formatBytes(job.total) : "未知" }}（{{
-              jobIndeterminate ? "进行中" : `${jobPercent}%`
-            }}）
-          </span>
-        </div>
-        <p v-if="job.phase === 'failed' && job.error" class="banner banner-danger" role="alert">
-          任务失败：{{ job.error }}
-        </p>
-        <p v-else-if="job.phase === 'completed'" class="field-hint">
-          模型已安装并激活，可前往「实时转写」开始使用。
-        </p>
-        <p v-else-if="job.phase === 'cancelled'" class="field-hint">
-          任务已取消，未完成的临时文件不会被激活。
-        </p>
-      </div>
-    </section>
 
     <div v-if="models.models.length > 0" class="model-list">
       <ModelCard v-for="model in models.models" :key="model.id" :model="model" />

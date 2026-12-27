@@ -104,6 +104,7 @@ function openReadyNotification(): void {
 }
 
 const engineBrief = computed(() => {
+  if (app.runtimeError) return "运行库未确认";
   if (!app.runtimeReady) return "运行库需检查";
   if (!app.hasInstalledModel) return "未安装语音模型";
   if (!app.activeModel) return "语音模型未激活";
@@ -112,7 +113,7 @@ const engineBrief = computed(() => {
 });
 
 const settingsTarget = computed<"ai" | "models" | "diagnostics">(() => {
-  if (!app.runtimeReady) return "diagnostics";
+  if (app.runtimeError || !app.runtimeReady) return "diagnostics";
   if (!app.activeModel) return "models";
   return "ai";
 });
@@ -312,7 +313,13 @@ onUnmounted(() => {
             <span class="nav-hint settings-status-hint">
               <span
                 class="status-dot"
-                :class="app.runtimeReady && app.activeModel ? 'dot-ok' : 'dot-danger'"
+                :class="
+                  app.runtimeError
+                    ? 'dot-warn'
+                    : app.runtimeReady && app.activeModel
+                      ? 'dot-ok'
+                      : 'dot-danger'
+                "
                 aria-hidden="true"
               ></span>
               {{ engineBrief }}

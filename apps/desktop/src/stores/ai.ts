@@ -38,6 +38,11 @@ export interface AssetCaptureTask {
   kind: "frame" | "image";
 }
 
+export type ConfigModalOptions =
+  | "llm"
+  | "image"
+  | { tab?: "llm" | "image"; profileId?: string | null };
+
 export interface AiProviderPreset {
   key: string;
   name: string;
@@ -208,9 +213,15 @@ export const useAiStore = defineStore("ai", () => {
     profiles: [],
   });
   const configLoaded = ref(false);
+  const loadingConfig = ref(false);
+  const configError = ref<AppError | null>(null);
   const configSaving = ref(false);
   const testingConnection = ref(false);
   const lastTestResult = ref<AiConnectionTestResult | null>(null);
+  const testRequestSeq = ref(0);
+  const testTargetProfileId = ref<string | null>(null);
+  const testTargetSignature = ref<string | null>(null);
+  let testSeqCounter = 0;
   const configModalOpen = ref(false);
 
   const notesBySession = ref<Record<string, SessionNoteRow[]>>({});
@@ -235,6 +246,7 @@ export const useAiStore = defineStore("ai", () => {
   const importProgressMessage = ref<string | null>(null);
   const importProgressPercent = ref<number | null>(null);
   const importError = ref<AppError | null>(null);
+  const lastFailedImportUrl = ref<string | null>(null);
   const preferredCookiesBrowser = ref<string | null>(null);
   const visualOptions = ref<NoteVisualOptions>({
     include_keyframes: true,
@@ -247,6 +259,7 @@ export const useAiStore = defineStore("ai", () => {
   const capturingAssetTask = ref<AssetCaptureTask | null>(null);
   const capturingAsset = computed(() => capturingAssetTask.value !== null);
   const configModalInitialTab = ref<"llm" | "image">("llm");
+  const configModalInitialProfileId = ref<string | null>(null);
   const readyNotification = ref<ReadyNotification | null>(null);
   const backgroundOrganizingSessionId = ref<string | null>(null);
   const drafts = ref<Record<string, NoteDraft>>({});
@@ -304,10 +317,20 @@ export const useAiStore = defineStore("ai", () => {
   }
 
   async function loadConfig(): Promise<AiConfig> {
-    const loaded = await ipc().getAiConfig();
-    config.value = loaded;
-    configLoaded.value = true;
-    return loaded;
+    loadingConfig.value = true;
+    configError.value = null;
+    try {
+      const loaded = await ipc().getAiConfig();
+      config.value = loaded;
+      configLoaded.value = true;
+      return loaded;
+    } catch (e) {
+      configError.value = toAppError(e);
+      configLoaded.value = false;
+      throw e;
+    } finally {
+      loadingConfig.value = false;
+    }
   }
 
   async function saveConfig(next: AiConfig): Promise<AiConfig> {
@@ -326,12 +349,32 @@ export const useAiStore = defineStore("ai", () => {
     }
   }
 
+  function profileSignature(profile: Pick<AiProviderProfile, "id" | "protocol" | "base_url" | "api_key" | "model">): string {
+    return JSON.stringify([profile.id, profile.protocol, profile.base_url, profile.api_key, profile.model]);
+  }
+
+  function clearTestResult(): void {
+    testSeqCounter += 1;
+    testRequestSeq.value = testSeqCounter;
+    testingConnection.value = false;
+    lastTestResult.value = null;
+    testTargetProfileId.value = null;
+    testTargetSignature.value = null;
+  }
+
   async function testConnection(profile: AiProviderProfile): Promise<AiConnectionTestResult> {
+    const seq = ++testSeqCounter;
+    const signature = profileSignature(profile);
+    testRequestSeq.value = seq;
+    testTargetProfileId.value = profile.id;
+    testTargetSignature.value = signature;
     testingConnection.value = true;
     lastTestResult.value = null;
     try {
       const res = await ipc().testAiConnection(profile);
-      lastTestResult.value = res;
+      if (seq === testSeqCounter && configModalOpen.value && testTargetSignature.value === signature) {
+        lastTestResult.value = res;
+      }
       return res;
     } catch (e) {
       const err = toAppError(e);
@@ -341,10 +384,12 @@ export const useAiStore = defineStore("ai", () => {
         model: profile.model,
         message: err.message,
       };
-      lastTestResult.value = failed;
+      if (seq === testSeqCounter && configModalOpen.value && testTargetSignature.value === signature) {
+        lastTestResult.value = failed;
+      }
       return failed;
     } finally {
-      testingConnection.value = false;
+      if (seq === testSeqCounter) testingConnection.value = false;
     }
   }
 
@@ -604,15 +649,19 @@ export const useAiStore = defineStore("ai", () => {
     pendingNoteOverwrite.value = null;
   }
 
-  function openConfigModal(tab: "llm" | "image" = "llm"): void {
+  function openConfigModal(options: ConfigModalOptions = "llm"): void {
+    const tab = typeof options === "string" ? options : (options.tab ?? "llm");
     configModalInitialTab.value = tab;
-    lastTestResult.value = null;
+    configModalInitialProfileId.value = typeof options === "string" ? null : (options.profileId ?? null);
+    clearTestResult();
     configModalOpen.value = true;
   }
 
   function closeConfigModal(): void {
     configModalOpen.value = false;
     configModalInitialTab.value = "llm";
+    configModalInitialProfileId.value = null;
+    clearTestResult();
   }
 
   async function loadVideoTools(): Promise<VideoToolsStatus> {
@@ -672,6 +721,7 @@ export const useAiStore = defineStore("ai", () => {
               currentVideoJobId.value = null;
               importProgressMessage.value = null;
               importProgressPercent.value = null;
+              lastFailedImportUrl.value = null;
               params.onCompleted?.(ev.session, ev.used_subtitles);
               break;
             case "cancelled":
@@ -691,6 +741,7 @@ export const useAiStore = defineStore("ai", () => {
               importProgressMessage.value = null;
               importProgressPercent.value = null;
               importError.value = ev.error;
+              lastFailedImportUrl.value = params.url;
               useAppStore().pushToast(`视频导入失败：${ev.error.message}`, "error");
               break;
           }
@@ -711,6 +762,7 @@ export const useAiStore = defineStore("ai", () => {
       importProgressMessage.value = null;
       importProgressPercent.value = null;
       importError.value = toAppError(e);
+      lastFailedImportUrl.value = params.url;
       useAppStore().pushToast(`视频导入失败：${importError.value.message}`, "error");
     }
   }
@@ -736,6 +788,7 @@ export const useAiStore = defineStore("ai", () => {
     url: string;
     cookiesBrowser?: string | null;
     autoOrganize?: boolean;
+    visuals?: NoteVisualOptions;
   }): void {
     if (importingVideo.value) return;
     readyNotification.value = null;
@@ -797,6 +850,7 @@ export const useAiStore = defineStore("ai", () => {
         try {
           await generateNote({
             sessionId: session.id,
+            visuals: params.visuals,
             onCompleted: () => {
               completed = true;
               readyNotification.value = {
@@ -894,11 +948,17 @@ export const useAiStore = defineStore("ai", () => {
   return {
     config,
     configLoaded,
+    loadingConfig,
+    configError,
     configSaving,
     testingConnection,
     lastTestResult,
+    testRequestSeq,
+    testTargetProfileId,
+    testTargetSignature,
     configModalOpen,
     configModalInitialTab,
+    configModalInitialProfileId,
     notesBySession,
     loadingNotes,
     selectedNoteId,
@@ -917,6 +977,7 @@ export const useAiStore = defineStore("ai", () => {
     importProgressMessage,
     importProgressPercent,
     importError,
+    lastFailedImportUrl,
     preferredCookiesBrowser,
     visualOptions,
     visualOptionsTouched,
@@ -936,6 +997,8 @@ export const useAiStore = defineStore("ai", () => {
     loadConfig,
     saveConfig,
     testConnection,
+    clearTestResult,
+    profileSignature,
     loadNotes,
     generateNote,
     cancelGeneration,

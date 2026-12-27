@@ -86,10 +86,35 @@ const selectableBatchIds = computed(() =>
   history.sessions.filter((s) => !isSessionActive(s)).map((s) => s.id),
 );
 
+const effectiveSelectedBatchIds = computed(() =>
+  selectedBatchIds.value.filter((id) => selectableBatchIds.value.includes(id)),
+);
+
 const allVisibleSelected = computed(
   () =>
     selectableBatchIds.value.length > 0 &&
-    selectableBatchIds.value.every((id) => selectedBatchIds.value.includes(id)),
+    selectableBatchIds.value.every((id) => effectiveSelectedBatchIds.value.includes(id)),
+);
+
+watch(
+  () => history.sessions,
+  () => {
+    const valid = new Set(selectableBatchIds.value);
+    const next = selectedBatchIds.value.filter((id) => valid.has(id));
+    if (next.length !== selectedBatchIds.value.length) {
+      selectedBatchIds.value = next;
+      if (next.length === 0) batchMode.value = false;
+    }
+    const confirm = batchDeleteConfirm.value;
+    if (confirm) {
+      const remaining = confirm.ids.filter((id) => valid.has(id));
+      if (remaining.length !== confirm.ids.length && !deleteBusy.value) {
+        batchDeleteConfirm.value = null;
+        app.pushToast("历史记录列表已更新，请重新核对批量删除范围", "info");
+      }
+    }
+  },
+  { deep: true },
 );
 
 const sessionNotes = computed(() =>
@@ -306,10 +331,11 @@ function toggleSelectAllVisible(): void {
 }
 
 function askBatchDeleteSelected(): void {
-  if (selectedBatchIds.value.length === 0) return;
+  const ids = [...effectiveSelectedBatchIds.value];
+  if (ids.length === 0) return;
   batchDeleteConfirm.value = {
-    ids: [...selectedBatchIds.value],
-    label: `确定删除所选的 ${selectedBatchIds.value.length} 条记录及其笔记？此操作不可恢复。`,
+    ids,
+    label: `确定删除所选的 ${ids.length} 条记录及其笔记？此操作不可恢复。`,
   };
 }
 
@@ -330,9 +356,15 @@ function cancelBatchDelete(): void {
 async function confirmBatchDelete(): Promise<void> {
   const target = batchDeleteConfirm.value;
   if (!target) return;
+  const idsToDelete = target.ids.filter((id) => selectableBatchIds.value.includes(id));
+  if (idsToDelete.length === 0) {
+    batchDeleteConfirm.value = null;
+    app.pushToast("历史记录列表已更新，请重新核对批量删除范围", "info");
+    return;
+  }
   deleteBusy.value = true;
   try {
-    await history.deleteSessionsBatch(target.ids);
+    await history.deleteSessionsBatch(idsToDelete);
     const remainingIds = new Set(history.sessions.map((s) => s.id));
     selectedBatchIds.value = selectedBatchIds.value.filter((id) => remainingIds.has(id));
     batchDeleteConfirm.value = null;
@@ -496,10 +528,8 @@ async function jumpToTimestamp(ms: number): Promise<void> {
   if (!target) {
     let best: SegmentRow = list[0];
     let bestDiff = Math.abs(list[0].start_ms - ms);
-    let minStart = list[0].start_ms;
     let maxEnd = list[0].end_ms;
     for (const seg of list) {
-      if (seg.start_ms < minStart) minStart = seg.start_ms;
       if (seg.end_ms > maxEnd) maxEnd = seg.end_ms;
       const diff = Math.abs(seg.start_ms - ms);
       if (diff < bestDiff) {
@@ -507,15 +537,13 @@ async function jumpToTimestamp(ms: number): Promise<void> {
         bestDiff = diff;
       }
     }
-    target = best;
-    if (ms < minStart || ms > maxEnd) {
-      app.pushToast(
-        `该时间点超出当前记录范围（${formatTimestamp(minStart)} - ${formatTimestamp(maxEnd)}）`,
-        "info",
-      );
-    } else {
-      app.pushToast(`已定位到附近原文（${formatTimestamp(best.start_ms)}）`, "info");
+    const totalDuration = Math.max(maxEnd, history.snapshotSession?.last_committed_ms ?? 0);
+    if (ms < 0 || ms > totalDuration) {
+      app.pushToast("未匹配到原文时间点：超出当前记录时长范围", "info");
+      return;
     }
+    target = best;
+    app.pushToast(`已定位到附近原文（${formatTimestamp(best.start_ms)}）`, "info");
   }
 
   detailSearch.value = "";
@@ -625,8 +653,10 @@ async function selectRevision(rev: number): Promise<void> {
     const outcome = await history.selectRevision(segment.segment_id, rev);
     if (outcome && outcome.outcome === "updated") {
       app.pushToast(`已切换到修订 #${outcome.segment.selected_rev}`, "success");
-      const updated = history.segments.find((s) => s.segment_id === segment.segment_id);
-      if (updated) void history.openRevisions(updated);
+      if (history.revisionsSegmentId === segment.segment_id) {
+        const updated = history.segments.find((s) => s.segment_id === segment.segment_id);
+        if (updated) void history.openRevisions(updated);
+      }
     }
   } finally {
     switchingRev.value = null;
@@ -738,13 +768,13 @@ async function confirmDelete(): Promise<void> {
             :disabled="selectableBatchIds.length === 0"
             @change="toggleSelectAllVisible"
           />
-          <span>已选 {{ selectedBatchIds.length }}</span>
+          <span>已选 {{ effectiveSelectedBatchIds.length }}</span>
         </label>
         <div class="notes-batch-actions">
           <button
             class="btn btn-danger btn-small"
             type="button"
-            :disabled="selectedBatchIds.length === 0 || history.deleting"
+            :disabled="effectiveSelectedBatchIds.length === 0 || history.deleting"
             @click="askBatchDeleteSelected"
           >
             删除
@@ -786,7 +816,7 @@ async function confirmDelete(): Promise<void> {
               class="note-list-item"
               :class="{
                 selected: !batchMode && entry.id === history.selectedSessionId,
-                checked: batchMode && selectedBatchIds.includes(entry.id),
+                checked: batchMode && effectiveSelectedBatchIds.includes(entry.id),
               }"
               role="button"
               tabindex="0"
@@ -799,7 +829,7 @@ async function confirmDelete(): Promise<void> {
                   v-if="batchMode"
                   type="checkbox"
                   class="session-checkbox"
-                  :checked="selectedBatchIds.includes(entry.id)"
+                  :checked="effectiveSelectedBatchIds.includes(entry.id)"
                   :disabled="isSessionActive(entry)"
                   :aria-label="`选择 ${entry.title || '未命名录音'}`"
                   @click.stop

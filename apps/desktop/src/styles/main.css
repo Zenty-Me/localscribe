@@ -5243,3 +5243,143 @@ textarea {
     border-bottom: none;
   }
 }
+
+/* Round 7: config loading/validation, import running/focus, inline model jobs, diagnostics */
+.ai-config-body {
+  display: flex;
+  flex-direction: column;
+  min-height: 320px;
+}
+
+.ai-config-lock {
+  display: grid;
+  grid-template-columns: 256px minmax(0, 1fr);
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 430px;
+  max-height: calc(100vh - 180px);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+}
+
+.ai-config-lock > .ai-profile-sidebar,
+.ai-config-lock > .ai-profile-editor {
+  min-height: 0;
+}
+
+.ai-config-state {
+  flex: 1 1 auto;
+  min-height: 300px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 28px 24px;
+  text-align: center;
+}
+
+.ai-config-state .banner-danger {
+  max-width: 520px;
+}
+
+.delete-last-confirm {
+  margin: 0 0 12px;
+  align-items: center;
+}
+
+.delete-last-actions {
+  display: flex;
+  flex-shrink: 0;
+  gap: 6px;
+}
+
+.import-cookie-details {
+  margin-bottom: 14px;
+  padding: 10px 12px;
+  border: 0.5px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel-2);
+}
+
+.import-cookie-details summary {
+  cursor: pointer;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.import-cookie-details[open] summary {
+  margin-bottom: 8px;
+}
+
+.import-cookie-details .field {
+  margin-bottom: 0;
+}
+
+.import-running-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px;
+  border: 0.5px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel-2);
+}
+
+.import-running-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.import-auto-model-hint {
+  margin: 2px 0 0;
+}
+
+.model-job-inline {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border: 0.5px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel-2);
+}
+
+.model-offline-details > summary {
+  cursor: pointer;
+  list-style-position: inside;
+}
+
+.model-offline-details > summary::marker {
+  color: var(--muted);
+}
+
+.model-offline-details[open] > summary {
+  margin-bottom: 8px;
+}
+
+.settings-config-error {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.dot-warn {
+  background: var(--amber);
+}
+
+@media (max-width: 960px) {
+  .ai-config-lock {
+    grid-template-columns: 1fr;
+    overflow-y: auto;
+  }
+
+  .ai-config-lock .ai-profile-sidebar {
+    border-right: none;
+    border-bottom: 0.5px solid var(--line);
+  }
+}

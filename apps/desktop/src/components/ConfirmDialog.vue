@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted } from "vue";
+import { nextTick, onMounted, onUnmounted, ref } from "vue";
 import { registerOverlayEscape } from "@/services/overlayEscape";
+import { trapFocus } from "@/services/focusTrap";
 
 withDefaults(
   defineProps<{
@@ -24,25 +25,49 @@ const emit = defineEmits<{
   (e: "cancel"): void;
 }>();
 
+const dialogEl = ref<HTMLElement | null>(null);
+const cancelButtonEl = ref<HTMLButtonElement | null>(null);
+let previouslyFocused: HTMLElement | null = null;
 let unregisterOverlay: (() => void) | null = null;
+
 onMounted(() => {
+  previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   unregisterOverlay = registerOverlayEscape(() => {
     emit("cancel");
     return true;
   });
+  void nextTick(() => cancelButtonEl.value?.focus());
 });
 onUnmounted(() => {
   unregisterOverlay?.();
+  if (previouslyFocused?.isConnected) previouslyFocused.focus();
 });
+
+function onTab(event: KeyboardEvent): void {
+  trapFocus(event, dialogEl.value);
+}
 </script>
 
 <template>
   <div class="modal-backdrop" role="presentation" @click.self="$emit('cancel')">
-    <div class="modal dialog" role="alertdialog" aria-modal="true" :aria-label="title">
+    <div
+      ref="dialogEl"
+      class="modal dialog"
+      role="alertdialog"
+      aria-modal="true"
+      :aria-label="title"
+      @keydown.tab="onTab"
+    >
       <h3 class="modal-title">{{ title }}</h3>
       <p class="modal-message">{{ message }}</p>
       <div class="modal-actions">
-        <button class="btn btn-ghost" type="button" :disabled="busy" @click="$emit('cancel')">
+        <button
+          ref="cancelButtonEl"
+          class="btn btn-ghost"
+          type="button"
+          :disabled="busy"
+          @click="$emit('cancel')"
+        >
           {{ cancelLabel }}
         </button>
         <button

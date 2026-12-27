@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onUnmounted, watch } from "vue";
+import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import type { SegmentDraft } from "@/stores/segmentEditor";
 import { registerOverlayEscape } from "@/services/overlayEscape";
+import { trapFocus } from "@/services/focusTrap";
 import { formatTimestamp } from "@/services/format";
 
 const props = withDefaults(
@@ -28,30 +29,52 @@ const view = computed(() => {
   };
 });
 
+const dialogEl = ref<HTMLElement | null>(null);
+const dismissButtonEl = ref<HTMLButtonElement | null>(null);
+let previouslyFocused: HTMLElement | null = null;
 let unregisterOverlay: (() => void) | null = null;
 watch(
   () => view.value !== null,
   (open) => {
-    if (open && unregisterOverlay === null) {
-      unregisterOverlay = registerOverlayEscape(() => {
-        emit("dismiss");
-        return true;
-      });
-    } else if (!open && unregisterOverlay !== null) {
-      unregisterOverlay();
-      unregisterOverlay = null;
+    if (open) {
+      previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      if (unregisterOverlay === null) {
+        unregisterOverlay = registerOverlayEscape(() => {
+          emit("dismiss");
+          return true;
+        });
+      }
+      void nextTick(() => dismissButtonEl.value?.focus());
+    } else {
+      if (unregisterOverlay !== null) {
+        unregisterOverlay();
+        unregisterOverlay = null;
+      }
+      if (previouslyFocused?.isConnected) previouslyFocused.focus();
+      previouslyFocused = null;
     }
   },
   { immediate: true },
 );
 onUnmounted(() => {
   unregisterOverlay?.();
+  if (previouslyFocused?.isConnected) previouslyFocused.focus();
 });
+function onTab(event: KeyboardEvent): void {
+  trapFocus(event, dialogEl.value);
+}
 </script>
 
 <template>
   <div v-if="view" class="modal-backdrop" role="presentation">
-    <div class="modal dialog dialog-wide" role="alertdialog" aria-modal="true" aria-label="编辑冲突">
+    <div
+      ref="dialogEl"
+      class="modal dialog dialog-wide"
+      role="alertdialog"
+      aria-modal="true"
+      aria-label="编辑冲突"
+      @keydown.tab="onTab"
+    >
       <h3 class="modal-title">该段落已在别处更新</h3>
       <p class="modal-message">
         你的编辑基于旧版本。请对比「我的草稿」与「最新版本」后选择：基于最新版重新保存，或放弃草稿采用最新版。
@@ -77,6 +100,7 @@ onUnmounted(() => {
       </div>
       <div class="modal-actions">
         <button
+          ref="dismissButtonEl"
           class="btn btn-ghost"
           type="button"
           :disabled="props.saving"

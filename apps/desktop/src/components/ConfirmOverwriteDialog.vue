@@ -1,25 +1,43 @@
 <script setup lang="ts">
-import { onUnmounted, ref, watch } from "vue";
+import { nextTick, onUnmounted, ref, watch } from "vue";
 import { useSessionStore } from "@/stores/session";
 import { registerOverlayEscape } from "@/services/overlayEscape";
+import { trapFocus } from "@/services/focusTrap";
 import { useAppStore } from "@/stores/app";
 import { toAppError } from "@/services/errors";
 
 const session = useSessionStore();
 const app = useAppStore();
 const busy = ref(false);
+const dialogEl = ref<HTMLElement | null>(null);
+const cancelButtonEl = ref<HTMLButtonElement | null>(null);
+let previouslyFocused: HTMLElement | null = null;
 let unregisterOverlay: (() => void) | null = null;
+
+function requestCancel(): void {
+  if (busy.value) return;
+  session.cancelOverwrite();
+}
+
 watch(
   () => Boolean(session.pendingOverwrite),
   (open) => {
-    if (open && unregisterOverlay === null) {
-      unregisterOverlay = registerOverlayEscape(() => {
-        session.cancelOverwrite();
-        return true;
-      });
-    } else if (!open && unregisterOverlay !== null) {
-      unregisterOverlay();
-      unregisterOverlay = null;
+    if (open) {
+      previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      if (unregisterOverlay === null) {
+        unregisterOverlay = registerOverlayEscape(() => {
+          requestCancel();
+          return true;
+        });
+      }
+      void nextTick(() => cancelButtonEl.value?.focus());
+    } else {
+      if (unregisterOverlay !== null) {
+        unregisterOverlay();
+        unregisterOverlay = null;
+      }
+      if (previouslyFocused?.isConnected) previouslyFocused.focus();
+      previouslyFocused = null;
     }
   },
   { immediate: true },
@@ -27,6 +45,7 @@ watch(
 
 onUnmounted(() => {
   unregisterOverlay?.();
+  if (previouslyFocused?.isConnected) previouslyFocused.focus();
 });
 
 async function confirm(): Promise<void> {
@@ -40,6 +59,10 @@ async function confirm(): Promise<void> {
     busy.value = false;
   }
 }
+
+function onTab(event: KeyboardEvent): void {
+  trapFocus(event, dialogEl.value);
+}
 </script>
 
 <template>
@@ -47,9 +70,16 @@ async function confirm(): Promise<void> {
     v-if="session.pendingOverwrite"
     class="modal-backdrop"
     role="presentation"
-    @click.self="session.cancelOverwrite()"
+    @click.self="requestCancel"
   >
-    <div class="modal dialog" role="alertdialog" aria-modal="true" aria-label="确认覆盖导出文件">
+    <div
+      ref="dialogEl"
+      class="modal dialog"
+      role="alertdialog"
+      aria-modal="true"
+      aria-label="确认覆盖导出文件"
+      @keydown.tab="onTab"
+    >
       <h3 class="modal-title">文件已存在，是否确认覆盖？</h3>
       <p class="modal-message">
         目标文件
@@ -61,10 +91,11 @@ async function confirm(): Promise<void> {
       </p>
       <div class="modal-actions">
         <button
+          ref="cancelButtonEl"
           class="btn btn-ghost"
           type="button"
           :disabled="busy"
-          @click="session.cancelOverwrite()"
+          @click="requestCancel"
         >
           取消
         </button>

@@ -1017,7 +1017,6 @@ export const useSessionStore = defineStore("session", () => {
       throw makeAppError("invalid_state", "export", "没有待确认的导出目标");
     }
     exporting.value = true;
-    pendingOverwrite.value = null;
     try {
       let receipt: ExportReceipt;
       if (pending.kind === "session") {
@@ -1037,6 +1036,9 @@ export const useSessionStore = defineStore("session", () => {
           overwrite_confirmed: true,
         });
       }
+      if (pendingOverwrite.value?.grant.grant_id === pending.grant.grant_id) {
+        pendingOverwrite.value = null;
+      }
       useAppStore().pushToast(`已导出到 ${receipt.path}`, "success");
       return receipt;
     } catch (e) {
@@ -1049,6 +1051,7 @@ export const useSessionStore = defineStore("session", () => {
   }
 
   function cancelOverwrite(): void {
+    if (exporting.value) return;
     pendingOverwrite.value = null;
   }
 
