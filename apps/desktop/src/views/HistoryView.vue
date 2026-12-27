@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { registerOverlayEscape } from "@/services/overlayEscape";
 import { useAppStore } from "@/stores/app";
 import { useHistoryStore } from "@/stores/history";
 import { useSessionStore } from "@/stores/session";
@@ -33,7 +34,11 @@ const EXPORT_FORMATS: ReadonlyArray<{ format: ExportFormat; label: string }> = [
 type DetailMode = "ai" | "transcript" | "split";
 
 const searchInput = ref(history.searchQuery);
+const searchInputEl = ref<HTMLInputElement | null>(null);
 const detailMode = ref<DetailMode>("transcript");
+let pendingTargetMode: DetailMode | null = null;
+let pendingTargetSessionId: string | null = null;
+let unregisterMenuEscape: (() => void) | null = null;
 const autoStartCounter = ref(0);
 const highlightedSegmentId = ref<string | null>(null);
 
@@ -132,37 +137,66 @@ watch(searchInput, (value) => {
 
 watch(
   () => history.selectedSessionId,
-  async (id) => {
+  (id) => {
+    if (pendingTargetSessionId !== null && id !== pendingTargetSessionId) {
+      pendingTargetMode = null;
+      pendingTargetSessionId = null;
+    }
     renamingTitle.value = false;
     titleError.value = null;
     detailSearch.value = "";
     highlightedSegmentId.value = null;
     closeAllMenus();
     cancelEdit();
-    if (!id) return;
+  },
+  { immediate: true },
+);
+
+watch(
+  () => [history.selectedSessionId, history.snapshotSession?.id ?? null, history.loadingDetail] as const,
+  async ([id, snapshotId, loading]) => {
+    if (!id || loading || snapshotId !== id) return;
     const loaded = await ai.loadNotes(id);
-    if (history.selectedSessionId !== id) return;
+    if (history.selectedSessionId !== id || history.snapshotSession?.id !== id) return;
+    if (pendingTargetMode !== null && pendingTargetSessionId === id) {
+      detailMode.value = pendingTargetMode;
+      pendingTargetMode = null;
+      pendingTargetSessionId = null;
+      return;
+    }
     // Smart default: show AI Note straight away if this recording already has one!
     if (detailMode.value !== "split") {
       detailMode.value = loaded.length > 0 || isGeneratingSelected.value ? "ai" : "transcript";
     }
   },
-  { immediate: true },
+);
+
+watch(
+  () => showListMenu.value || showExportMenu.value || showMoreMenu.value,
+  (open) => {
+    if (open && unregisterMenuEscape === null) {
+      unregisterMenuEscape = registerOverlayEscape(() => {
+        if (document.querySelector('[aria-modal="true"]')) return false;
+        closeAllMenus();
+        return true;
+      });
+    } else if (!open && unregisterMenuEscape !== null) {
+      unregisterMenuEscape();
+      unregisterMenuEscape = null;
+    }
+  },
 );
 
 async function consumePendingOrganize(): Promise<boolean> {
   const pending = app.consumePendingOrganize();
   if (!pending) return false;
+  pendingTargetMode = pending.autoGenerate ? "ai" : (pending.targetMode ?? null);
+  pendingTargetSessionId = pendingTargetMode !== null ? pending.sessionId : null;
   await history.selectSession(pending.sessionId);
   if (pending.autoGenerate) {
     detailMode.value = "ai";
     await nextTick();
     autoStartCounter.value += 1;
-  } else if (pending.targetMode === "transcript") {
-    detailMode.value = "transcript";
-  } else {
-    const loaded = await ai.loadNotes(pending.sessionId);
-    detailMode.value = loaded.length > 0 ? "ai" : "transcript";
   }
   return true;
 }
@@ -174,8 +208,19 @@ watch(
   },
 );
 
+function handleWindowKeydown(event: KeyboardEvent): void {
+  if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return;
+  if (event.key.toLowerCase() !== "f") return;
+  if (event.defaultPrevented || event.isComposing) return;
+  if (document.querySelector('[aria-modal="true"]')) return;
+  event.preventDefault();
+  searchInputEl.value?.focus();
+  searchInputEl.value?.select();
+}
+
 onMounted(async () => {
   window.addEventListener("click", closeAllMenus);
+  window.addEventListener("keydown", handleWindowKeydown);
   if (!ai.configLoaded) {
     void ai.loadConfig().catch(() => {});
   }
@@ -188,6 +233,8 @@ onMounted(async () => {
 
 onUnmounted(() => {
   window.removeEventListener("click", closeAllMenus);
+  window.removeEventListener("keydown", handleWindowKeydown);
+  unregisterMenuEscape?.();
   if (searchTimer !== null) window.clearTimeout(searchTimer);
   if (highlightTimer !== null) window.clearTimeout(highlightTimer);
 });
@@ -290,6 +337,8 @@ function onCardClick(entry: SessionRow): void {
     if (!isSessionActive(entry)) toggleBatchItem(entry.id);
     return;
   }
+  pendingTargetMode = null;
+  pendingTargetSessionId = null;
   void history.selectSession(entry.id);
 }
 
@@ -361,13 +410,18 @@ function copySingleSegment(segment: SegmentRow): void {
 
 function handleTopPrimaryAction(): void {
   if (activeNote.value || detailMode.value !== "transcript") return;
+  if (isGeneratingSelected.value) {
+    detailMode.value = "ai";
+    return;
+  }
+  if (ai.generating) return;
   if (!ai.hasConfiguredProvider) {
     ai.openConfigModal();
     return;
   }
   detailMode.value = "ai";
   void nextTick(() => {
-    if (!isGeneratingSelected.value) autoStartCounter.value += 1;
+    if (!isGeneratingSelected.value && !ai.generating) autoStartCounter.value += 1;
   });
 }
 
@@ -591,6 +645,7 @@ async function confirmDelete(): Promise<void> {
       <div class="notes-list-head">
         <div class="search-box">
           <input
+            ref="searchInputEl"
             v-model="searchInput"
             class="input search-input"
             type="search"
@@ -869,10 +924,10 @@ async function confirmDelete(): Promise<void> {
               v-if="!activeNote && detailMode === 'transcript'"
               class="btn btn-primary btn-small"
               type="button"
-              :disabled="history.segments.length === 0 || isGeneratingSelected"
+              :disabled="history.segments.length === 0 || (ai.generating && !isGeneratingSelected)"
               @click="handleTopPrimaryAction"
             >
-              AI 整理
+              {{ isGeneratingSelected ? "查看整理进度" : ai.generating ? "另一份笔记正在整理中" : "AI 整理" }}
             </button>
 
             <div class="menu-anchor" @click.stop>

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 import type { Component } from "vue";
 import { useAppStore } from "@/stores/app";
 import type { ViewId } from "@/stores/app";
@@ -14,6 +14,7 @@ import AiConfigModal from "@/components/AiConfigModal.vue";
 import ImportVideoModal from "@/components/ImportVideoModal.vue";
 import AppIcon from "@/components/AppIcon.vue";
 import type { AppIconName } from "@/components/AppIcon.vue";
+import { closeTopOverlay } from "@/services/overlayEscape";
 
 const app = useAppStore();
 const session = useSessionStore();
@@ -22,6 +23,7 @@ const ai = useAiStore();
 
 const booting = ref(true);
 const sidebarCollapsed = ref(false);
+const sidebarToggle = ref<HTMLButtonElement | null>(null);
 
 const PRIMARY_NAV: ReadonlyArray<{
   id: "live" | "history";
@@ -54,17 +56,14 @@ const transcribingLabel = computed<string | null>(() => {
   return null;
 });
 
-const backgroundOrganizing = computed(
-  () => ai.generating && Boolean(ai.backgroundOrganizingSessionId),
-);
-
 const backgroundTaskPercent = computed<number | null>(() =>
   ai.importingVideo ? ai.importProgressPercent : null,
 );
 
-const backgroundTaskTitle = computed(() =>
-  ai.importingVideo ? "正在后台导入视频" : "正在后台整理 AI 笔记",
-);
+const backgroundTaskTitle = computed(() => {
+  if (ai.importingVideo) return "正在后台导入视频";
+  return ai.backgroundOrganizingSessionId ? "正在后台整理 AI 笔记" : "正在整理 AI 笔记";
+});
 
 const backgroundTaskMessage = computed(() =>
   ai.importingVideo
@@ -78,6 +77,13 @@ function cancelBackgroundTask(): void {
   } else if (ai.generating) {
     void ai.cancelGeneration();
   }
+}
+
+function expandSidebarFromTask(): void {
+  sidebarCollapsed.value = false;
+  void nextTick(() => {
+    sidebarToggle.value?.focus();
+  });
 }
 
 const hasAlertStrip = computed(
@@ -98,11 +104,22 @@ function openReadyNotification(): void {
 }
 
 const engineBrief = computed(() => {
-  if (!app.runtimeReady) return "引擎需检查";
-  if (!app.activeModel) return "未安装语音模型";
+  if (!app.runtimeReady) return "运行库需检查";
+  if (!app.hasInstalledModel) return "未安装语音模型";
+  if (!app.activeModel) return "语音模型未激活";
   const isGpu = (app.runtime?.backend ?? "").toLowerCase().includes("cuda");
   return isGpu ? "GPU 就绪" : "CPU 就绪";
 });
+
+const settingsTarget = computed<"ai" | "models" | "diagnostics">(() => {
+  if (!app.runtimeReady) return "diagnostics";
+  if (!app.activeModel) return "models";
+  return "ai";
+});
+
+function openSettingsFromSidebar(): void {
+  app.openSettings(settingsTarget.value);
+}
 
 async function boot(): Promise<void> {
   booting.value = true;
@@ -120,6 +137,7 @@ async function boot(): Promise<void> {
 
 function handleGlobalKeydown(event: KeyboardEvent): void {
   if (event.key === "Escape") {
+    if (closeTopOverlay()) return;
     if (ai.configModalOpen) {
       ai.closeConfigModal();
       return;
@@ -130,18 +148,26 @@ function handleGlobalKeydown(event: KeyboardEvent): void {
     }
   }
   if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey) {
+    if (event.defaultPrevented || event.isComposing) return;
+    const target = event.target instanceof HTMLElement ? event.target : null;
+    const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const editableSelector = "input, textarea, select, [contenteditable='true'], [contenteditable='']";
+    const editable = [target, active].some(
+      (el) => el !== null && typeof el.closest === "function" && el.closest(editableSelector) !== null,
+    );
+    const modalOpen =
+      document.querySelector('[aria-modal="true"]') !== null ||
+      ai.configModalOpen ||
+      ai.importModalOpen;
     if (event.key === "\\") {
       event.preventDefault();
       sidebarCollapsed.value = !sidebarCollapsed.value;
-    } else if (event.key === "1") {
+    } else if (event.key === "1" || event.key === "2" || event.key === ",") {
+      if (editable || modalOpen) return;
       event.preventDefault();
-      app.setView("live");
-    } else if (event.key === "2") {
-      event.preventDefault();
-      app.setView("history");
-    } else if (event.key === ",") {
-      event.preventDefault();
-      app.openSettings("ai");
+      if (event.key === "1") app.setView("live");
+      else if (event.key === "2") app.setView("history");
+      else app.openSettings("ai");
     }
   }
 }
@@ -186,6 +212,7 @@ onUnmounted(() => {
           </div>
         </div>
         <button
+          ref="sidebarToggle"
           class="sidebar-toggle"
           type="button"
           :title="sidebarCollapsed ? '展开侧边栏 (Ctrl+\\)' : '收起侧边栏 (Ctrl+\\)'"
@@ -204,8 +231,9 @@ onUnmounted(() => {
           class="nav-item"
           :class="{ active: app.view === item.id }"
           type="button"
-          :title="sidebarCollapsed ? item.label : undefined"
+          :title="`${item.label} (Ctrl+${PRIMARY_NAV.findIndex((nav) => nav.id === item.id) + 1})`"
           :aria-label="sidebarCollapsed ? item.label : undefined"
+          :aria-keyshortcuts="`Control+${PRIMARY_NAV.findIndex((nav) => nav.id === item.id) + 1}`"
           :aria-current="app.view === item.id ? 'page' : undefined"
           @click="app.setView(item.id)"
         >
@@ -223,7 +251,7 @@ onUnmounted(() => {
 
       <footer class="sidebar-footer">
         <div
-          v-if="ai.importingVideo || backgroundOrganizing"
+          v-if="ai.importingVideo || ai.generating"
           class="sidebar-task-card"
           role="status"
           aria-live="polite"
@@ -234,7 +262,7 @@ onUnmounted(() => {
             type="button"
             :aria-label="`${backgroundTaskTitle}：${backgroundTaskMessage}，点击展开侧边栏`"
             :title="`${backgroundTaskTitle}：${backgroundTaskMessage}`"
-            @click="sidebarCollapsed = false"
+            @click="expandSidebarFromTask"
           >
             <AppIcon name="waveform" :size="18" />
             <span class="sidebar-task-expand-dot" aria-hidden="true"></span>
@@ -276,7 +304,7 @@ onUnmounted(() => {
           type="button"
           :title="`设置 · ${engineBrief} (Ctrl+,)`"
           :aria-current="isSettingsActive ? 'page' : undefined"
-          @click="app.openSettings(app.runtimeReady && app.activeModel ? 'ai' : 'models')"
+          @click="openSettingsFromSidebar"
         >
           <AppIcon class="nav-icon" name="settings" :size="18" />
           <span class="nav-text">

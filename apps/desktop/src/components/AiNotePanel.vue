@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { registerOverlayEscape } from "@/services/overlayEscape";
 import mermaid from "mermaid";
 import AppIcon from "@/components/AppIcon.vue";
 import { AI_TEMPLATE_OPTIONS, useAiStore } from "@/stores/ai";
@@ -45,6 +46,34 @@ type IntelSection = "highlights" | "tasks" | "terms" | "outline";
 const openIntelSection = ref<IntelSection | null>(null);
 const articleEl = ref<HTMLElement | null>(null);
 const lightboxImage = ref<{ src: string; alt: string } | null>(null);
+
+let unregisterOverlay: (() => void) | null = null;
+watch(
+  () => Boolean(deleteNoteConfirm.value || lightboxImage.value),
+  (open) => {
+    if (open && unregisterOverlay === null) {
+      unregisterOverlay = registerOverlayEscape(() => {
+        if (lightboxImage.value) {
+          lightboxImage.value = null;
+          return true;
+        }
+        if (deleteNoteConfirm.value) {
+          deleteNoteConfirm.value = null;
+          return true;
+        }
+        return false;
+      });
+    } else if (!open && unregisterOverlay !== null) {
+      unregisterOverlay();
+      unregisterOverlay = null;
+    }
+  },
+  { immediate: true },
+);
+
+onUnmounted(() => {
+  unregisterOverlay?.();
+});
 
 let mermaidInitialized = false;
 
@@ -216,6 +245,12 @@ function templateLabel(t: AiNoteTemplate): string {
 async function startGenerate(): Promise<void> {
   if (props.segmentCount === 0) {
     app.pushToast("当前记录暂无转写文字，无法整理", "info");
+    return;
+  }
+  if (ai.generating) {
+    if (!isGeneratingHere.value) {
+      app.pushToast("另一份笔记正在整理中，请完成后再开始", "warning");
+    }
     return;
   }
   const isRegenerate = Boolean(currentNote.value);
@@ -510,8 +545,11 @@ defineExpose({ startGenerate, currentNote });
               @click="startGenerate"
             >
               <AppIcon name="sparkles" :size="16" />
-              开始 AI 整理
+              {{ ai.generating ? "另一份笔记正在整理中" : "开始 AI 整理" }}
             </button>
+            <p v-if="ai.generating" class="field-hint">
+              另一份笔记正在整理中，请在侧边栏查看进度或取消
+            </p>
           </div>
 
           <div class="ai-composer-model-line">
@@ -602,6 +640,9 @@ defineExpose({ startGenerate, currentNote });
             </button>
           </template>
           <template v-else>
+            <span v-if="ai.generating && !isGeneratingHere" class="field-hint">
+              另一份笔记正在整理中
+            </span>
             <button
               class="btn btn-ghost btn-small"
               type="button"
@@ -614,6 +655,7 @@ defineExpose({ startGenerate, currentNote });
             <button
               class="btn btn-ghost btn-small"
               type="button"
+              :disabled="ai.generating && !isGeneratingHere"
               :aria-expanded="showRegenerateDrawer"
               @click="showRegenerateDrawer = !showRegenerateDrawer; showInsertDrawer = false"
             >
@@ -857,7 +899,7 @@ defineExpose({ startGenerate, currentNote });
       <div v-else class="ai-source-editor">
         <textarea
           v-model="sourceDraft"
-          class="textarea ai-source-textarea"
+          class="textarea ai-source-textarea md-source-editor"
           rows="22"
           aria-label="编辑 Markdown 源码"
         ></textarea>

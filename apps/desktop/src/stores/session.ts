@@ -42,6 +42,13 @@ export interface StartSessionOptions {
   title?: string | null;
 }
 
+export interface LiveEditingDraft {
+  sessionId: string;
+  segmentId: string;
+  text: string;
+  baseRev: number;
+}
+
 export interface PendingOverwrite {
   kind: "session" | "unsaved";
   format: ExportFormat;
@@ -118,6 +125,8 @@ export const useSessionStore = defineStore("session", () => {
   const discarding = ref(false);
   const exporting = ref(false);
   const pendingOverwrite = ref<PendingOverwrite | null>(null);
+  const editingDraft = ref<LiveEditingDraft | null>(null);
+  const editError = ref<string | null>(null);
 
   let attachToken = 0;
   let buffering = false;
@@ -753,6 +762,23 @@ export const useSessionStore = defineStore("session", () => {
       }
       unsavedCount.value = status.unsaved_count;
       if (status.unsaved_count === 0) saveError.value = null;
+      if (stoppedSummary.value) {
+        const nextSaved = status.metrics?.saved_segments ?? stoppedSummary.value.saved_count;
+        const nextGap = status.metrics?.gap_count ?? stoppedSummary.value.gap_count;
+        stoppedSummary.value = {
+          ...stoppedSummary.value,
+          saved_count: nextSaved,
+          gap_count: nextGap,
+          unsaved_count: status.unsaved_count,
+        };
+        if (session.value) {
+          session.value = {
+            ...session.value,
+            segment_count: nextSaved,
+            gap_count: nextGap,
+          };
+        }
+      }
       return status;
     } catch (e) {
       lastError.value = toAppError(e);
@@ -870,6 +896,13 @@ export const useSessionStore = defineStore("session", () => {
       saveError.value = null;
       if (metrics.value) {
         metrics.value = { ...metrics.value, unsaved_segments: 0 };
+      }
+      if (stoppedSummary.value) {
+        stoppedSummary.value = {
+          ...stoppedSummary.value,
+          saved_count: savedCount.value,
+          unsaved_count: 0,
+        };
       }
       useAppStore().pushToast("已放弃未保存内容", "info");
     } catch (e) {
@@ -1026,6 +1059,29 @@ export const useSessionStore = defineStore("session", () => {
     return editor.editSegment(sessionId.value, segment, text);
   }
 
+  function startEditingSegment(segment: SegmentRow): void {
+    const id = sessionId.value;
+    if (!id) return;
+    editingDraft.value = {
+      sessionId: id,
+      segmentId: segment.segment_id,
+      text: segment.text,
+      baseRev: segment.selected_rev,
+    };
+    editError.value = null;
+  }
+
+  function updateEditingText(text: string): void {
+    const draft = editingDraft.value;
+    if (!draft) return;
+    editingDraft.value = { ...draft, text };
+  }
+
+  function cancelEditingSegment(): void {
+    editingDraft.value = null;
+    editError.value = null;
+  }
+
   function clearLastError(): void {
     lastError.value = null;
   }
@@ -1059,6 +1115,8 @@ export const useSessionStore = defineStore("session", () => {
     discarding,
     exporting,
     pendingOverwrite,
+    editingDraft,
+    editError,
     isLive,
     isPaused,
     editDraft: editor.draft,
@@ -1079,6 +1137,9 @@ export const useSessionStore = defineStore("session", () => {
     confirmOverwrite,
     cancelOverwrite,
     editSegment,
+    startEditingSegment,
+    updateEditingText,
+    cancelEditingSegment,
     saveEditFromLatest: editor.saveFromLatest,
     adoptLatestEdit: editor.adoptLatest,
     dismissEditConflict: editor.dismissConflict,

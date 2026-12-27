@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, onUnmounted, ref, watch } from "vue";
 import { useAiStore } from "@/stores/ai";
 import AppIcon from "@/components/AppIcon.vue";
+import { registerOverlayEscape } from "@/services/overlayEscape";
 
 const ai = useAiStore();
 
@@ -11,6 +12,9 @@ const autoOrganize = ref(true);
 const includeKeyframes = ref(true);
 const includeMermaid = ref(true);
 const includeAiImages = ref(false);
+const urlInputEl = ref<HTMLInputElement | null>(null);
+let previouslyFocused: HTMLElement | null = null;
+let unregisterOverlay: (() => void) | null = null;
 
 const hasTools = computed(() => Boolean(ai.videoTools?.yt_dlp_path));
 const canSubmit = computed(
@@ -19,19 +23,52 @@ const canSubmit = computed(
 
 watch(
   () => ai.importModalOpen,
-  async (open) => {
-    if (!open) return;
+  (open) => {
+    if (!open) {
+      unregisterOverlay?.();
+      unregisterOverlay = null;
+      const target = previouslyFocused;
+      previouslyFocused = null;
+      if (target && target.isConnected) target.focus();
+      return;
+    }
+    previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    unregisterOverlay?.();
+    unregisterOverlay = registerOverlayEscape(() => {
+      close();
+      return true;
+    });
     ai.importError = null;
-    if (!ai.videoTools) {
-      await ai.loadVideoTools().catch(() => {});
-    }
-    if (!ai.configLoaded) {
-      await ai.loadConfig().catch(() => {});
-    }
-    ai.syncImageGenDefault(Boolean(ai.config.image_gen?.enabled));
-    includeAiImages.value = ai.visualOptions.include_ai_images;
+    focusUrlInput();
+    void hydrateModal();
   },
+  { flush: "post" },
 );
+
+function focusUrlInput(): void {
+  const input = urlInputEl.value ?? document.querySelector<HTMLInputElement>("#video-url-input");
+  input?.focus();
+  input?.select();
+}
+
+async function hydrateModal(): Promise<void> {
+  if (!ai.videoTools) {
+    await ai.loadVideoTools().catch(() => {});
+  }
+  if (!ai.configLoaded) {
+    await ai.loadConfig().catch(() => {});
+  }
+  ai.syncImageGenDefault(Boolean(ai.config.image_gen?.enabled));
+  includeAiImages.value = ai.visualOptions.include_ai_images;
+  // Hydration can re-render the modal before the user interacts; restore focus if it fell back to body.
+  if (ai.importModalOpen && document.activeElement === document.body) {
+    focusUrlInput();
+  }
+}
+
+onUnmounted(() => {
+  unregisterOverlay?.();
+});
 
 function onAiImagesChange(event: Event): void {
   const checked = (event.target as HTMLInputElement).checked;
@@ -98,6 +135,7 @@ function close(): void {
         <div class="field">
           <label class="field-label" for="video-url-input">视频链接</label>
           <input
+            ref="urlInputEl"
             id="video-url-input"
             v-model="url"
             class="input"

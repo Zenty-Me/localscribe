@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, onUnmounted, watch } from "vue";
 import type { SegmentDraft } from "@/stores/segmentEditor";
+import { registerOverlayEscape } from "@/services/overlayEscape";
 import { formatTimestamp } from "@/services/format";
 
 const props = withDefaults(
@@ -11,7 +12,7 @@ const props = withDefaults(
   { saving: false },
 );
 
-defineEmits<{
+const emit = defineEmits<{
   (e: "save-from-latest"): void;
   (e: "adopt-latest"): void;
   (e: "dismiss"): void;
@@ -25,6 +26,26 @@ const view = computed(() => {
     text: current.text,
     conflict: current.conflict,
   };
+});
+
+let unregisterOverlay: (() => void) | null = null;
+watch(
+  () => view.value !== null,
+  (open) => {
+    if (open && unregisterOverlay === null) {
+      unregisterOverlay = registerOverlayEscape(() => {
+        emit("dismiss");
+        return true;
+      });
+    } else if (!open && unregisterOverlay !== null) {
+      unregisterOverlay();
+      unregisterOverlay = null;
+    }
+  },
+  { immediate: true },
+);
+onUnmounted(() => {
+  unregisterOverlay?.();
 });
 </script>
 

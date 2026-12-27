@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import type { AppError, RevisionRow, SegmentRow } from "@/types/protocol";
+import { registerOverlayEscape } from "@/services/overlayEscape";
 import { formatDateTime, formatTimestamp, revisionKindLabel } from "@/services/format";
 import AppIcon from "@/components/AppIcon.vue";
 
@@ -38,6 +39,17 @@ function adopt(): void {
   if (!canAdopt.value) return;
   emit("select", previewRev.value);
 }
+
+let unregisterOverlay: (() => void) | null = null;
+onMounted(() => {
+  unregisterOverlay = registerOverlayEscape(() => {
+    emit("close");
+    return true;
+  });
+});
+onUnmounted(() => {
+  unregisterOverlay?.();
+});
 </script>
 
 <template>

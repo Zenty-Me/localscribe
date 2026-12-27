@@ -1513,7 +1513,7 @@ textarea {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  min-height: 380px;
+  min-height: 0;
 }
 
 /* Functional layer: sticky frosted toolbar */
@@ -2219,11 +2219,14 @@ textarea {
   flex: 1 1 auto;
   min-height: 0;
   overflow: hidden;
+  padding: 10px 14px 12px;
+  gap: 6px;
 }
 
-.ai-note-panel.is-source-mode .ai-source-textarea {
+.ai-note-panel.is-source-mode .ai-source-textarea,
+.ai-note-panel.is-source-mode .md-source-editor {
   flex: 1 1 auto;
-  min-height: 120px;
+  min-height: 0;
   height: 100%;
   overflow-y: auto;
   resize: none;
@@ -4072,6 +4075,7 @@ textarea {
 .live-view-clean {
   max-width: 1040px;
   height: calc(100vh - 62px);
+  min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -4238,7 +4242,7 @@ textarea {
 .stream-scroll-tall {
   flex: 1 1 auto;
   max-height: none;
-  min-height: 260px;
+  min-height: 0;
   padding: 20px 26px 32px;
 }
 

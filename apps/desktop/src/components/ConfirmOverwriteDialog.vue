@@ -1,12 +1,33 @@
 <script setup lang="ts">
-import { ref } from "vue";
+import { onUnmounted, ref, watch } from "vue";
 import { useSessionStore } from "@/stores/session";
+import { registerOverlayEscape } from "@/services/overlayEscape";
 import { useAppStore } from "@/stores/app";
 import { toAppError } from "@/services/errors";
 
 const session = useSessionStore();
 const app = useAppStore();
 const busy = ref(false);
+let unregisterOverlay: (() => void) | null = null;
+watch(
+  () => Boolean(session.pendingOverwrite),
+  (open) => {
+    if (open && unregisterOverlay === null) {
+      unregisterOverlay = registerOverlayEscape(() => {
+        session.cancelOverwrite();
+        return true;
+      });
+    } else if (!open && unregisterOverlay !== null) {
+      unregisterOverlay();
+      unregisterOverlay = null;
+    }
+  },
+  { immediate: true },
+);
+
+onUnmounted(() => {
+  unregisterOverlay?.();
+});
 
 async function confirm(): Promise<void> {
   if (busy.value) return;

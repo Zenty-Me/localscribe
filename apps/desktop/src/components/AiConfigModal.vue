@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, onUnmounted, ref, watch } from "vue";
+import { registerOverlayEscape } from "@/services/overlayEscape";
 import { AI_PROVIDER_PRESETS, AI_TEMPLATE_OPTIONS, useAiStore } from "@/stores/ai";
 import type { AiProviderPreset } from "@/stores/ai";
 import AppIcon from "@/components/AppIcon.vue";
@@ -29,6 +30,25 @@ const draftImageGen = ref<ImageGenConfig>({
 });
 const showKey = ref(false);
 const pickingPreset = ref(false);
+let unregisterOverlay: (() => void) | null = null;
+watch(
+  () => ai.configModalOpen,
+  (open) => {
+    if (open && unregisterOverlay === null) {
+      unregisterOverlay = registerOverlayEscape(() => {
+        ai.closeConfigModal();
+        return true;
+      });
+    } else if (!open && unregisterOverlay !== null) {
+      unregisterOverlay();
+      unregisterOverlay = null;
+    }
+  },
+  { immediate: true },
+);
+onUnmounted(() => {
+  unregisterOverlay?.();
+});
 
 const OPENAI_IMAGE_SIZES = ["1536x1024", "1024x1024", "1024x1536", "auto"];
 const RATIO_IMAGE_SIZES = ["16:9", "4:3", "1:1", "9:16"];

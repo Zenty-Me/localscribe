@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { onMounted, onUnmounted } from "vue";
+import { registerOverlayEscape } from "@/services/overlayEscape";
+
 withDefaults(
   defineProps<{
     title: string;
@@ -16,10 +19,21 @@ withDefaults(
   },
 );
 
-defineEmits<{
+const emit = defineEmits<{
   (e: "confirm"): void;
   (e: "cancel"): void;
 }>();
+
+let unregisterOverlay: (() => void) | null = null;
+onMounted(() => {
+  unregisterOverlay = registerOverlayEscape(() => {
+    emit("cancel");
+    return true;
+  });
+});
+onUnmounted(() => {
+  unregisterOverlay?.();
+});
 </script>
 
 <template>

@@ -8,7 +8,6 @@ import {
   formatElapsed,
   formatTimestamp,
   isStreamMarker,
-  sessionStateLabel,
   shortModelName,
   timelineMarkerLabel,
 } from "@/services/format";
@@ -21,6 +20,7 @@ import type {
 import ConfirmOverwriteDialog from "@/components/ConfirmOverwriteDialog.vue";
 import EditConflictDialog from "@/components/EditConflictDialog.vue";
 import AppIcon from "@/components/AppIcon.vue";
+import { registerOverlayEscape } from "@/services/overlayEscape";
 
 type StreamItem =
   | { key: string; kind: "segment"; segment: SegmentRow; seqValue: bigint }
@@ -61,21 +61,34 @@ const earlierBusy = ref(false);
 const autoScroll = ref(true);
 const streamScroll = ref<HTMLElement | null>(null);
 
-const editingId = ref<string | null>(null);
-const editText = ref("");
-const editError = ref<string | null>(null);
+const editTextareaEl = ref<HTMLTextAreaElement | null>(null);
+const activeEditingDraft = computed(() =>
+  session.editingDraft && session.editingDraft.sessionId === session.sessionId
+    ? session.editingDraft
+    : null,
+);
+const editingId = computed(() => activeEditingDraft.value?.segmentId ?? null);
 
 const now = ref(Date.now());
-const startedAt = ref<number | null>(null);
+const accumulatedMs = ref(0);
+const liveStartedAt = ref<number | null>(null);
 let ticker: number | null = null;
+let unregisterOverlay: (() => void) | null = null;
 
 const defaultDevice = computed(() => app.devices.find((d) => d.is_default) ?? null);
 const defaultDeviceLabel = computed(() => defaultDevice.value?.name ?? "系统默认输出");
 const currentModel = computed(() => app.activeModel);
 
+const setupTarget = computed<"diagnostics" | "models">(() =>
+  app.runtimeReady ? "models" : "diagnostics",
+);
 const startBlockedReason = computed<string | null>(() => {
-  if (!app.activeModel) return "尚未安装语音模型，请先在「设置」中下载或导入";
-  if (!app.runtimeReady) return "识别引擎未就绪，请先在「设置」中检查";
+  if (session.unsavedCount > 0) {
+    return `请先处理未保存的 ${session.unsavedCount} 段文字后再开始新录音`;
+  }
+  if (!app.runtimeReady) return "识别运行库尚未就绪，请先在「设置」中检查";
+  if (!app.hasInstalledModel) return "尚未安装语音模型，请先在「设置」中下载或导入模型";
+  if (!app.activeModel) return "语音模型尚未激活，请先在「设置」中启用模型";
   return null;
 });
 
@@ -137,8 +150,25 @@ const meterPercent = computed(() => {
   return Math.min(100, Math.round(Math.pow(Math.max(0, Math.min(1, rms)), 0.55) * 140));
 });
 const speechActive = computed(() => session.level?.speech_active === true);
+const meterActive = computed(() => session.isLive && speechActive.value);
+const meterStatus = computed(() => {
+  if (!session.isLive) return "等待音频";
+  const level = session.level;
+  if (level?.no_signal === true) return "无输入信号";
+  if (level?.speech_active === true) return "检测到语音";
+  if ((level?.rms ?? 0) > 0) return "有声音，等待语音";
+  return "等待音频";
+});
 
-const visibleSegments = computed(() => session.segments.slice(-visibleCount.value));
+const visibleSegments = computed(() => {
+  const tail = session.segments.slice(-visibleCount.value);
+  const draft = activeEditingDraft.value;
+  if (!draft) return tail;
+  const editingSegment = session.segments.find((segment) => segment.segment_id === draft.segmentId);
+  if (!editingSegment) return tail;
+  if (tail.some((segment) => segment.segment_id === editingSegment.segment_id)) return tail;
+  return [editingSegment, ...tail];
+});
 const hiddenSegmentCount = computed(() =>
   Math.max(0, session.segments.length - visibleSegments.value.length),
 );
@@ -152,19 +182,23 @@ const hasExportContent = computed(
     session.stoppedSummary !== null,
 );
 const elapsedMs = computed(() => {
-  const metrics = session.metrics;
-  if (metrics && metrics.elapsed_ms > 0) return metrics.elapsed_ms;
-  if (
-    startedAt.value !== null &&
-    (session.isLive ||
-      session.isPaused ||
-      session.state === "pausing" ||
-      session.state === "stopping")
-  ) {
-    return Math.max(0, now.value - startedAt.value);
+  const backendElapsed = session.metrics?.elapsed_ms ?? 0;
+  if (backendElapsed > 0) return backendElapsed;
+  if (liveStartedAt.value !== null) {
+    return accumulatedMs.value + Math.max(0, now.value - liveStartedAt.value);
   }
-  return metrics?.elapsed_ms ?? 0;
+  return accumulatedMs.value;
 });
+const transcriptEmptyText = computed(() => {
+  if (session.isLive) return "正在聆听系统声音，等待第一句字幕…";
+  if (session.isPaused) return "录音已暂停";
+  if (session.state === "loading") return "正在加载转写内容…";
+  if (session.state === "pausing" || session.state === "stopping") return "正在保存当前内容…";
+  return "暂无转写文字";
+});
+const generatingThisSession = computed(
+  () => ai.generating && ai.generatingSessionId === session.sessionId,
+);
 
 const streamItems = computed<StreamItem[]>(() => {
   const items: StreamItem[] = [];
@@ -233,7 +267,12 @@ function closeMenusOnOutside(): void {
 watch(
   () => session.isLive,
   (live) => {
-    if (live && startedAt.value === null) startedAt.value = Date.now();
+    if (live) {
+      if (liveStartedAt.value === null) liveStartedAt.value = Date.now();
+    } else if (liveStartedAt.value !== null) {
+      accumulatedMs.value += Math.max(0, Date.now() - liveStartedAt.value);
+      liveStartedAt.value = null;
+    }
   },
   { immediate: true },
 );
@@ -259,17 +298,21 @@ watch(
 watch(
   () => session.sessionId,
   async () => {
-    editingId.value = null;
-    editText.value = "";
-    editError.value = null;
     visibleCount.value = PAGE_SIZE;
     autoScroll.value = true;
-    startedAt.value = null;
+    accumulatedMs.value = 0;
+    liveStartedAt.value = session.isLive ? Date.now() : null;
+    now.value = Date.now();
     resumeDeviceDirty.value = false;
     confirmingDiscard.value = false;
-    if (session.isLive) startedAt.value = Date.now();
     await nextTick();
-    scrollToBottom();
+    if (activeEditingDraft.value) {
+      autoScroll.value = false;
+      await nextTick();
+      focusEditor();
+    } else if (session.segments.length > 0) {
+      scrollToBottom();
+    }
   },
 );
 
@@ -289,16 +332,33 @@ watch(
   },
 );
 
-onMounted(() => {
+onMounted(async () => {
   ticker = window.setInterval(() => {
     now.value = Date.now();
   }, 250);
   window.addEventListener("click", closeMenusOnOutside);
+  unregisterOverlay = registerOverlayEscape(() => {
+    if (document.querySelector('[aria-modal="true"]')) return false;
+    if (showExportMenu.value) {
+      showExportMenu.value = false;
+      return true;
+    }
+    return false;
+  });
+  await nextTick();
+  if (activeEditingDraft.value) {
+    autoScroll.value = false;
+    await nextTick();
+    focusEditor();
+  } else if (session.segments.length > 0 && autoScroll.value) {
+    scrollToBottom();
+  }
 });
 
 onUnmounted(() => {
   if (ticker !== null) window.clearInterval(ticker);
   window.removeEventListener("click", closeMenusOnOutside);
+  unregisterOverlay?.();
 });
 
 async function refreshDevices(): Promise<void> {
@@ -390,7 +450,13 @@ function viewRecordedSession(): void {
     app.setView("history");
     return;
   }
-  app.openSessionForOrganize(id, false);
+  app.openSessionForOrganize(id, false, "transcript");
+}
+
+function openGeneratingProgress(): void {
+  const id = session.sessionId;
+  if (!id) return;
+  app.openSessionForOrganize(id, false, "ai");
 }
 
 async function loadEarlier(): Promise<void> {
@@ -439,26 +505,59 @@ async function confirmDiscardUnsaved(): Promise<void> {
   await session.discardUnsaved();
 }
 
-function startEdit(segment: SegmentRow): void {
-  editingId.value = segment.segment_id;
-  editText.value = segment.text;
-  editError.value = null;
+function setEditorEl(el: unknown): void {
+  editTextareaEl.value = el instanceof HTMLTextAreaElement ? el : null;
+}
+
+function focusEditor(): void {
+  const el = editTextareaEl.value;
+  if (!el) return;
+  el.focus();
+  const end = el.value.length;
+  el.setSelectionRange(end, end);
+}
+
+function activeEditIsDirty(): boolean {
+  const draft = activeEditingDraft.value;
+  if (!draft) return false;
+  const segment = session.segments.find((item) => item.segment_id === draft.segmentId);
+  return !segment || draft.text !== segment.text;
+}
+
+async function startEdit(segment: SegmentRow): Promise<void> {
+  const draft = activeEditingDraft.value;
+  if (draft && draft.segmentId === segment.segment_id) {
+    autoScroll.value = false;
+    await nextTick();
+    focusEditor();
+    return;
+  }
+  if (draft && activeEditIsDirty()) {
+    app.pushToast("当前段落有未保存修改，请先保存或取消后再编辑其他段落", "warning");
+    return;
+  }
+  session.startEditingSegment(segment);
   session.clearLastError();
+  autoScroll.value = false;
+  await nextTick();
+  focusEditor();
+}
+
+function onEditInput(event: Event): void {
+  session.updateEditingText((event.target as HTMLTextAreaElement).value);
 }
 
 function cancelEdit(): void {
-  editingId.value = null;
-  editText.value = "";
-  editError.value = null;
+  session.cancelEditingSegment();
 }
 
 async function saveEdit(segment: SegmentRow): Promise<void> {
-  const text = editText.value.trim();
+  const text = (activeEditingDraft.value?.text ?? "").trim();
   if (!text) {
-    editError.value = "内容不能为空";
+    session.editError = "内容不能为空";
     return;
   }
-  editError.value = null;
+  session.editError = null;
   try {
     const outcome = await session.editSegment(segment, text);
     if (outcome.outcome === "updated") {
@@ -466,8 +565,8 @@ async function saveEdit(segment: SegmentRow): Promise<void> {
       app.pushToast("段落已保存", "success");
     }
   } catch (e) {
-    editError.value = toAppError(e).message;
-    app.pushToast(`保存失败：${editError.value}`, "error");
+    session.editError = toAppError(e).message;
+    app.pushToast(`保存失败：${session.editError}`, "error");
   }
 }
 
@@ -558,14 +657,12 @@ function dismissConflict(): void {
 
           <div class="recorder-clock-group">
             <span class="timer num" aria-label="录音时长">{{ formatElapsed(elapsedMs) }}</span>
-            <div class="mini-meter" :class="{ active: speechActive }">
+            <div class="mini-meter" :class="{ active: meterActive }">
               <span class="mini-meter-dot" aria-hidden="true"></span>
               <div class="mini-meter-track" aria-hidden="true">
                 <div class="mini-meter-fill" :style="{ width: `${meterPercent}%` }"></div>
               </div>
-              <span class="mini-meter-status">
-                {{ session.isLive ? (speechActive ? "正在收音" : "等待声音") : sessionStateLabel(session.state) }}
-              </span>
+              <span class="mini-meter-status">{{ meterStatus }}</span>
             </div>
           </div>
         </div>
@@ -679,9 +776,10 @@ function dismissConflict(): void {
       <p v-if="startBlockedReason" class="field-hint field-hint-error recorder-blocked">
         {{ startBlockedReason }}
         <button
+          v-if="session.unsavedCount === 0"
           class="btn btn-tinted btn-small"
           type="button"
-          @click="app.openSettings(app.activeModel ? 'diagnostics' : 'models')"
+          @click="app.openSettings(setupTarget)"
         >
           前往设置
         </button>
@@ -704,7 +802,9 @@ function dismissConflict(): void {
 
     <div v-if="session.unsavedCount > 0" class="banner banner-danger unsaved-bar" role="alert">
       <div>
-        <strong>有 {{ session.unsavedCount }} 段文字尚未保存到数据库</strong>
+        <strong>
+          已保存 {{ session.savedCount }} 段，另有 {{ session.unsavedCount }} 段未入库
+        </strong>
         <p v-if="session.saveError">
           保存错误：{{ session.saveError.message }} [{{ session.saveError.code }}]
         </p>
@@ -758,7 +858,13 @@ function dismissConflict(): void {
 
     <!-- Direct Bridge: Stop -> One-click AI Organize -->
     <div
-      v-if="session.state === 'idle' && session.stoppedSummary && session.stoppedSummary.saved_count > 0"
+      v-if="
+        session.state === 'idle' &&
+        session.unsavedCount === 0 &&
+        session.stoppedSummary &&
+        session.stoppedSummary.saved_count > 0 &&
+        (session.stoppedSummary.unsaved_count ?? 0) === 0
+      "
       class="banner banner-ok complete-bridge"
       role="status"
     >
@@ -767,7 +873,18 @@ function dismissConflict(): void {
         <p>可立即用 AI 整理成结构化 Markdown 笔记。</p>
       </div>
       <div class="unsaved-actions">
-        <button class="btn btn-primary" type="button" @click="organizeRecordedSession">
+        <button
+          v-if="ai.generating && generatingThisSession"
+          class="btn btn-primary"
+          type="button"
+          @click="openGeneratingProgress"
+        >
+          查看整理进度
+        </button>
+        <button v-else-if="ai.generating" class="btn btn-primary" type="button" disabled>
+          另一份笔记正在整理中
+        </button>
+        <button v-else class="btn btn-primary" type="button" @click="organizeRecordedSession">
           <AppIcon name="sparkles" :size="16" />
           AI 整理为笔记
         </button>
@@ -850,9 +967,9 @@ function dismissConflict(): void {
             <div class="empty-wave-mark" aria-hidden="true">
               <span></span><span></span><span></span><span></span><span></span>
             </div>
-            <h3 class="empty-title">准备开始录音</h3>
+            <h3 class="empty-title">开始录音</h3>
             <p class="empty-text">
-              点击左上角「开始录音」，自动捕获系统播放声音并实时转为文字；录完一键 AI 整理为笔记。
+              播放系统声音即可实时转写，也可点击右上角「导入视频」直接解析 YouTube / B 站链接。
             </p>
           </div>
 
@@ -860,13 +977,7 @@ function dismissConflict(): void {
             v-else-if="streamItems.length === 0 && !session.partial"
             class="state-inline"
           >
-            {{
-              session.isLive
-                ? "正在聆听系统声音，等待第一句字幕…"
-                : session.isPaused
-                  ? "录音已暂停"
-                  : "暂无转写文字"
-            }}
+            {{ transcriptEmptyText }}
           </div>
 
           <ol v-else class="transcript-clean-list">
@@ -880,12 +991,16 @@ function dismissConflict(): void {
                 <div class="transcript-body">
                   <template v-if="editingId === item.segment.segment_id">
                     <textarea
-                      v-model="editText"
+                      :ref="setEditorEl"
+                      :value="session.editingDraft?.text ?? ''"
                       class="textarea segment-editor"
                       rows="3"
                       aria-label="编辑段落"
+                      @input="onEditInput"
                     ></textarea>
-                    <p v-if="editError" class="field-hint field-hint-error">{{ editError }}</p>
+                    <p v-if="session.editError" class="field-hint field-hint-error">
+                      {{ session.editError }}
+                    </p>
                     <div class="segment-actions">
                       <button
                         class="btn btn-ghost btn-small"
