@@ -354,4 +354,56 @@ describe("session store synchronization", () => {
     expect(acked).not.toContain("1:9");
     expect(acked).not.toContain("2:1");
   });
+
+  it("attaches cleanly to a newly started loading session before SQLite row exists and ingests live events from seq 1", async () => {
+    const { transport, session } = setupStores();
+    transport.subscriptionAck = makeSubscriptionAck({
+      state: "loading",
+      active: makeActive({ state: "loading", generation: 1, last_seq: "0" }),
+      last_seq: "0",
+    });
+    vi.spyOn(transport, "getSnapshot").mockRejectedValue({
+      code: "not_found",
+      stage: "storage",
+      message: `session not found: ${SESSION_ID}`,
+      retryable: false,
+      native_code: null,
+    });
+
+    await session.attach(SESSION_ID, { state: "loading", generation: 1 });
+    expect(session.lastError).toBeNull();
+    expect(session.state).toBe("loading");
+    expect(transport.getSnapshotRequests).toHaveLength(0);
+
+    const emit = transport.subscribeCallbacks[0];
+    emit({
+      type: "session_changed",
+      session_id: SESSION_ID,
+      seq: "1",
+      session: makeSession({ status: "live", last_seq: "1", segment_count: 0 }),
+    });
+    emit({
+      type: "state",
+      session_id: SESSION_ID,
+      epoch: 1,
+      generation: 1,
+      version: 2,
+      state: "live",
+      device_name: "扬声器 (Realtek(R) Audio)",
+      reason: null,
+    });
+    emit({
+      type: "committed",
+      session_id: SESSION_ID,
+      epoch: 1,
+      seq: "2",
+      segment: makeSegment({ segment_id: "e1-seg-1", created_seq: "2", text: "首句实测字幕" }),
+    });
+
+    await vi.waitFor(() => {
+      expect(session.lastAppliedSeq).toBe("2");
+    });
+    expect(session.state).toBe("live");
+    expect(session.segments.map((s) => s.text)).toEqual(["首句实测字幕"]);
+  });
 });

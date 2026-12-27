@@ -610,7 +610,7 @@ export const useSessionStore = defineStore("session", () => {
 
   async function attach(
     id: string,
-    initial?: { active?: ActiveSessionInfo | null; state?: SessionState },
+    initial?: { active?: ActiveSessionInfo | null; state?: SessionState; generation?: number | null },
   ): Promise<void> {
     const token = ++attachToken;
     await unsubscribeQuietly();
@@ -621,8 +621,11 @@ export const useSessionStore = defineStore("session", () => {
       active.value = initial.active;
       currentGeneration.value = initial.active.generation;
       state.value = initial.state ?? initial.active.state;
-    } else if (initial?.state) {
-      state.value = initial.state;
+    } else {
+      if (initial?.state) state.value = initial.state;
+      if (initial?.generation !== undefined && initial.generation !== null) {
+        currentGeneration.value = initial.generation;
+      }
     }
     buffering = true;
     buffer = [];
@@ -644,9 +647,25 @@ export const useSessionStore = defineStore("session", () => {
       } else if (ack.state === "idle") {
         active.value = null;
       }
-      const page = await ipc().getSnapshot({ session_id: id, limit: SNAPSHOT_LIMIT });
-      if (token !== attachToken) return;
-      applySnapshotReplace(page);
+      // A brand-new session in `loading` with `last_seq === "0"` has not yet
+      // written its SQLite `sessions` row (that happens after model warmup &
+      // device open). Skip or tolerate `not_found` so live events flow in from seq=1.
+      const needsSnapshot = ack.state !== "loading" || BigInt(ack.last_seq) > 0n;
+      if (needsSnapshot) {
+        try {
+          const page = await ipc().getSnapshot({ session_id: id, limit: SNAPSHOT_LIMIT });
+          if (token !== attachToken) return;
+          applySnapshotReplace(page);
+        } catch (snapshotErr) {
+          const parsed = toAppError(snapshotErr);
+          if (!(parsed.code === "not_found" && (ack.state === "loading" || state.value === "loading"))) {
+            throw snapshotErr;
+          }
+          lastSeq.value = 0n;
+        }
+      } else {
+        lastSeq.value = 0n;
+      }
       if (ack.current_partial) acceptPartial(ack.current_partial);
       buffering = false;
       const buffered = buffer;
@@ -740,9 +759,10 @@ export const useSessionStore = defineStore("session", () => {
       title: options.title ?? null,
     };
     const receipt = await ipc().startSession(req);
-    state.value = receipt.state;
-    currentGeneration.value = receipt.generation;
-    await attach(receipt.session_id);
+    await attach(receipt.session_id, {
+      state: receipt.state,
+      generation: receipt.generation,
+    });
     return receipt;
   }
 
