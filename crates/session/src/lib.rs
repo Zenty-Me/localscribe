@@ -946,6 +946,13 @@ impl SessionController {
     pub fn export_note(&self, req: &localscribe_protocol::ExportNoteRequest) -> AppResult<ExportReceipt> {
         self.inner.deps.storage.export_note(req)
     }
+
+    pub fn import_video_session(
+        &self,
+        req: localscribe_protocol::ImportVideoSessionRequest,
+    ) -> AppResult<SessionRow> {
+        self.inner.deps.storage.import_video_session(req)
+    }
 }
 
 fn validate_client(ctrl: &mut Control, client_id: &str) -> AppResult<()> {

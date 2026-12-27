@@ -2,7 +2,13 @@
 import { computed, ref, watch } from "vue";
 import { AI_PROVIDER_PRESETS, AI_TEMPLATE_OPTIONS, useAiStore } from "@/stores/ai";
 import type { AiProviderPreset } from "@/stores/ai";
-import type { AiConfig, AiNoteTemplate, AiProviderProfile, AiProviderProtocol } from "@/types/protocol";
+import type {
+  AiConfig,
+  AiNoteTemplate,
+  AiProviderProfile,
+  AiProviderProtocol,
+  ImageGenConfig,
+} from "@/types/protocol";
 
 const ai = useAiStore();
 
@@ -11,6 +17,15 @@ const activeProfileId = ref<string | null>(null);
 const defaultTemplate = ref<AiNoteTemplate>("auto");
 const autoRenameUnnamed = ref(true);
 const editingId = ref<string | null>(null);
+const editingImageGen = ref(false);
+const draftImageGen = ref<ImageGenConfig>({
+  enabled: true,
+  protocol: "magpie_cli",
+  base_url: "",
+  api_key: "",
+  model: "",
+  size: "16:9",
+});
 const showKey = ref(false);
 const pickingPreset = ref(false);
 
@@ -37,11 +52,25 @@ watch(
     if (!ai.configLoaded) {
       await ai.loadConfig().catch(() => {});
     }
+    if (!ai.videoTools) {
+      void ai.loadVideoTools().catch(() => {});
+    }
     draftProfiles.value = ai.config.profiles.map((p) => ({ ...p }));
     activeProfileId.value = ai.config.active_profile_id ?? draftProfiles.value[0]?.id ?? null;
     defaultTemplate.value = ai.config.default_template ?? "auto";
     autoRenameUnnamed.value = ai.config.auto_rename_unnamed ?? true;
+    draftImageGen.value = ai.config.image_gen
+      ? { ...ai.config.image_gen }
+      : {
+          enabled: Boolean(ai.videoTools?.magpie_path),
+          protocol: "magpie_cli",
+          base_url: ai.videoTools?.magpie_path ?? "",
+          api_key: "",
+          model: "",
+          size: "16:9",
+        };
     editingId.value = activeProfileId.value ?? draftProfiles.value[0]?.id ?? null;
+    editingImageGen.value = false;
     pickingPreset.value = draftProfiles.value.length === 0;
     showKey.value = false;
   },
@@ -79,9 +108,16 @@ function addFromPreset(preset: AiProviderPreset): void {
 
 function selectProfile(id: string): void {
   editingId.value = id;
+  editingImageGen.value = false;
   pickingPreset.value = false;
   showKey.value = false;
   ai.lastTestResult = null;
+}
+
+function selectImageGenPanel(): void {
+  editingImageGen.value = true;
+  pickingPreset.value = false;
+  showKey.value = false;
 }
 
 function setAsActive(id: string): void {
@@ -117,6 +153,13 @@ async function saveAll(): Promise<void> {
       api_key: p.api_key.trim(),
       model: p.model.trim(),
     })),
+    image_gen: {
+      ...draftImageGen.value,
+      base_url: draftImageGen.value.base_url.trim(),
+      api_key: draftImageGen.value.api_key.trim(),
+      model: draftImageGen.value.model.trim(),
+      size: draftImageGen.value.size.trim() || "16:9",
+    },
   };
   try {
     await ai.saveConfig(next);
@@ -161,13 +204,13 @@ async function saveAll(): Promise<void> {
         <div class="ai-modal-body">
           <aside class="ai-profile-sidebar">
             <div class="ai-profile-sidebar-head">
-              <span class="field-label">已保存模型（{{ draftProfiles.length }}）</span>
+              <span class="field-label">文字模型（{{ draftProfiles.length }}）</span>
               <button
                 class="btn btn-primary btn-small"
                 type="button"
-                @click="pickingPreset = true"
+                @click="editingImageGen = false; pickingPreset = true"
               >
-                + 添加模型
+                + 添加
               </button>
             </div>
 
@@ -177,7 +220,7 @@ async function saveAll(): Promise<void> {
                   type="button"
                   class="ai-profile-item"
                   :class="{
-                    selected: !pickingPreset && editingId === item.id,
+                    selected: !editingImageGen && !pickingPreset && editingId === item.id,
                     active: activeProfileId === item.id,
                   }"
                   @click="selectProfile(item.id)"
@@ -188,7 +231,34 @@ async function saveAll(): Promise<void> {
                 </button>
               </li>
             </ul>
-            <p v-else class="empty-inline">尚未添加模型，请从右侧选择任意主流厂商一键预设。</p>
+            <p v-else class="empty-inline">尚未添加模型，请从右侧选择厂商一键预设。</p>
+
+            <div class="ai-image-gen-nav">
+              <span class="field-label">配图模型（文生图）</span>
+              <button
+                type="button"
+                class="ai-profile-item"
+                :class="{ selected: editingImageGen }"
+                @click="selectImageGenPanel"
+              >
+                <span class="ai-profile-name">AI 概念配图</span>
+                <span class="ai-profile-sub">
+                  {{
+                    draftImageGen.enabled
+                      ? draftImageGen.protocol === "magpie_cli"
+                        ? "Magpie 本地客户端"
+                        : draftImageGen.model || draftImageGen.protocol
+                      : "未启用"
+                  }}
+                </span>
+                <span
+                  class="badge"
+                  :class="draftImageGen.enabled ? 'badge-ok' : 'badge-neutral'"
+                >
+                  {{ draftImageGen.enabled ? "已启用" : "已关闭" }}
+                </span>
+              </button>
+            </div>
 
             <div class="ai-global-prefs">
               <label class="field-label" for="ai-default-tpl">默认整理模板</label>
@@ -209,7 +279,91 @@ async function saveAll(): Promise<void> {
           </aside>
 
           <div class="ai-profile-editor">
-            <template v-if="pickingPreset || !editingProfile">
+            <template v-if="editingImageGen">
+              <div class="editor-head-row">
+                <h3 class="section-title">AI 概念配图模型（文生图）</h3>
+                <label class="ai-check-row">
+                  <input v-model="draftImageGen.enabled" type="checkbox" />
+                  <span><strong>启用 AI 配图</strong></span>
+                </label>
+              </div>
+              <p class="field-hint">
+                支持直接调用本机 Magpie 客户端（复用 Magpie 里配好的图像模型，无需重复填 Key），也支持 OpenAI 兼容或 Gemini 生图接口。
+              </p>
+
+              <div class="ai-form-grid">
+                <div class="field field-span-2">
+                  <label class="field-label" for="img-proto">生图方式</label>
+                  <select id="img-proto" v-model="draftImageGen.protocol" class="select">
+                    <option value="magpie_cli">Magpie 本地客户端（推荐 · 免填 Key）</option>
+                    <option value="openai_compatible">OpenAI 兼容接口（/images/generations）</option>
+                    <option value="gemini">Google Gemini 原生生图</option>
+                  </select>
+                </div>
+
+                <div class="field field-span-2">
+                  <label class="field-label" for="img-base">
+                    {{ draftImageGen.protocol === "magpie_cli" ? "Magpie 可执行文件路径（留空自动检测）" : "API Base URL" }}
+                  </label>
+                  <input
+                    id="img-base"
+                    v-model="draftImageGen.base_url"
+                    class="input"
+                    type="text"
+                    :placeholder="
+                      draftImageGen.protocol === 'magpie_cli'
+                        ? ai.videoTools?.magpie_path || 'D:\\magpie\\magpie.exe'
+                        : draftImageGen.protocol === 'gemini'
+                          ? 'https://generativelanguage.googleapis.com'
+                          : 'https://api.openai.com/v1'
+                    "
+                  />
+                </div>
+
+                <div class="field">
+                  <label class="field-label" for="img-model">
+                    {{ draftImageGen.protocol === "magpie_cli" ? "指定模型（留空用 Magpie 默认）" : "生图模型 ID" }}
+                  </label>
+                  <input
+                    id="img-model"
+                    v-model="draftImageGen.model"
+                    class="input"
+                    type="text"
+                    :placeholder="
+                      draftImageGen.protocol === 'magpie_cli'
+                        ? '留空使用 Magpie 默认生图模型'
+                        : draftImageGen.protocol === 'gemini'
+                          ? 'gemini-2.5-flash-image-preview'
+                          : 'gpt-image-1 / black-forest-labs/FLUX.1-schnell'
+                    "
+                  />
+                </div>
+
+                <div class="field">
+                  <label class="field-label" for="img-size">画面比例 / 尺寸</label>
+                  <input
+                    id="img-size"
+                    v-model="draftImageGen.size"
+                    class="input"
+                    type="text"
+                    placeholder="16:9 或 1536x1024"
+                  />
+                </div>
+
+                <div v-if="draftImageGen.protocol !== 'magpie_cli'" class="field field-span-2">
+                  <label class="field-label" for="img-key">API Key</label>
+                  <input
+                    id="img-key"
+                    v-model="draftImageGen.api_key"
+                    class="input"
+                    :type="showKey ? 'text' : 'password'"
+                    placeholder="sk-..."
+                  />
+                </div>
+              </div>
+            </template>
+
+            <template v-else-if="pickingPreset || !editingProfile">
               <h3 class="section-title">选择主流模型一键预设</h3>
               <p class="field-hint">
                 覆盖全球全部主流 LLM 协议，选择后自动填好接口地址与协议，只需填入 API Key（本地 Ollama 无需 Key）。

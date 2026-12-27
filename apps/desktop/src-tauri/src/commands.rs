@@ -3,13 +3,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use localscribe_protocol::{
     AiConfig, AiConnectionTestResult, AiNoteStreamEvent, AiNoteTemplate, AiProviderProfile,
-    AppError, AppResult, BootstrapPayload, CommittedEvent, DeviceChoice, DeviceInfo,
-    EditSegmentOutcome, EditSegmentRequest, ErrorCode, ExportFormat, ExportNoteRequest,
+    AppError, AppResult, AssetCaptureResult, BootstrapPayload, CommittedEvent, DeviceChoice,
+    DeviceInfo, EditSegmentOutcome, EditSegmentRequest, ErrorCode, ExportFormat, ExportNoteRequest,
     ExportReceipt, ExportRequest, InstallModelRequest, ModelInfo, ModelInstallSource,
     ModelJobPhase, ModelJobState, ModelManager, ModelProgress, ModelSet, NoteStructuredMeta,
-    OpReceipt, Precision, RevisionRow, RuntimeStatus, SelectRevisionRequest, SessionListPage,
-    SessionNoteRow, SnapshotPage, SnapshotQuery, Stage, StartSessionConfig, StatusPayload,
-    SubscriptionAck, UpdateNoteRequest, WireEvent,
+    NoteVisualOptions, OpReceipt, Precision, RevisionRow, RuntimeStatus, SelectRevisionRequest,
+    SessionListPage, SessionNoteRow, SnapshotPage, SnapshotQuery, Stage, StartSessionConfig,
+    StatusPayload, SubscriptionAck, UpdateNoteRequest, VideoImportEvent, VideoToolsStatus,
+    WireEvent,
 };
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
@@ -237,6 +238,44 @@ pub struct GenerateAiNoteReq {
     pub template: AiNoteTemplate,
     #[serde(default)]
     pub custom_instruction: Option<String>,
+    #[serde(default)]
+    pub visuals: NoteVisualOptions,
+    #[serde(default)]
+    pub cookies_browser: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ImportVideoReq {
+    pub url: String,
+    #[serde(default)]
+    pub cookies_browser: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct CancelVideoImportReq {
+    pub job_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct CaptureVideoFrameReq {
+    pub session_id: String,
+    pub timestamp_ms: u64,
+    #[serde(default)]
+    pub caption: Option<String>,
+    #[serde(default)]
+    pub cookies_browser: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct GenerateNoteImageReq {
+    pub session_id: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub caption: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -772,6 +811,8 @@ pub fn generate_ai_note(
                 req.profile_id.as_deref(),
                 req.template,
                 req.custom_instruction.as_deref(),
+                &req.visuals,
+                req.cookies_browser.as_deref(),
                 &cancel,
                 &mut emit,
             );
@@ -847,6 +888,170 @@ pub fn export_note(
             Err(err)
         }
     }
+}
+
+#[tauri::command(async)]
+pub fn detect_video_tools(state: State<'_, Arc<AppState>>) -> AppResult<VideoToolsStatus> {
+    Ok(crate::video::detect_tools(&state.paths.data_dir))
+}
+
+#[tauri::command]
+pub fn import_video(
+    state: State<'_, Arc<AppState>>,
+    req: ImportVideoReq,
+    on_event: Channel<VideoImportEvent>,
+) -> AppResult<AiJobReceipt> {
+    let url = crate::video::validate_video_url(&req.url)?;
+    let job_id = format!("vidjob-{}", uuid::Uuid::new_v4());
+    let cancel = Arc::new(AtomicBool::new(false));
+    state
+        .active_video_jobs
+        .lock()
+        .insert(job_id.clone(), cancel.clone());
+
+    let data_dir = state.paths.data_dir.clone();
+    let runtime_dir = state.paths.runtime_dir.clone();
+    let models = state.models.clone();
+    let controller = state.controller.clone();
+    let jobs = state.active_video_jobs.clone();
+    let jid = job_id.clone();
+
+    std::thread::Builder::new()
+        .name(format!("video-import-{jid}"))
+        .spawn(move || {
+            let _ = on_event.send(VideoImportEvent::Started {
+                job_id: jid.clone(),
+                url: url.clone(),
+            });
+            let result = crate::video::run_video_import(
+                &data_dir,
+                &runtime_dir,
+                &models,
+                &controller,
+                &url,
+                req.cookies_browser.as_deref(),
+                cancel.clone(),
+                |stage, message, percent| {
+                    let _ = on_event.send(VideoImportEvent::Progress {
+                        job_id: jid.clone(),
+                        stage: stage.to_string(),
+                        message: message.to_string(),
+                        percent,
+                    });
+                },
+            );
+            jobs.lock().remove(&jid);
+            match result {
+                Ok((session, used_subtitles)) => {
+                    let _ = on_event.send(VideoImportEvent::Completed {
+                        job_id: jid,
+                        session,
+                        used_subtitles,
+                    });
+                }
+                Err(err) if err.code == ErrorCode::Cancelled => {
+                    let _ = on_event.send(VideoImportEvent::Cancelled { job_id: jid });
+                }
+                Err(error) => {
+                    let _ = on_event.send(VideoImportEvent::Error {
+                        job_id: jid,
+                        error,
+                    });
+                }
+            }
+        })
+        .map_err(|e| {
+            state.active_video_jobs.lock().remove(&job_id);
+            AppError::new(
+                ErrorCode::Internal,
+                Stage::Ipc,
+                format!("启动视频导入线程失败：{e}"),
+            )
+        })?;
+
+    Ok(AiJobReceipt { job_id })
+}
+
+#[tauri::command(async)]
+pub fn cancel_video_import(
+    state: State<'_, Arc<AppState>>,
+    req: CancelVideoImportReq,
+) -> AppResult<()> {
+    if let Some(flag) = state.active_video_jobs.lock().get(&req.job_id) {
+        flag.store(true, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub fn capture_video_frame(
+    state: State<'_, Arc<AppState>>,
+    req: CaptureVideoFrameReq,
+) -> AppResult<AssetCaptureResult> {
+    let session = state.storage.get_session(&req.session_id)?;
+    let source_url = session
+        .source_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::new(
+                ErrorCode::InvalidState,
+                Stage::Ipc,
+                "该记录没有关联的在线视频来源，无法截取视频原画",
+            )
+        })?;
+    let caption = req
+        .caption
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("视频关键帧")
+        .to_string();
+    let cancel = AtomicBool::new(false);
+    let mut frames = crate::video::extract_keyframes_batch(
+        &state.paths.data_dir,
+        &req.session_id,
+        source_url,
+        req.cookies_browser.as_deref(),
+        &[(req.timestamp_ms, caption)],
+        &cancel,
+    )?;
+    frames.pop().map(|(_, asset)| asset).ok_or_else(|| {
+        AppError::new(
+            ErrorCode::Internal,
+            Stage::Ipc,
+            "未能从该时间点截取到视频画面，请尝试更换时间点或启用浏览器 Cookie",
+        )
+    })
+}
+
+#[tauri::command(async)]
+pub fn generate_note_image(
+    state: State<'_, Arc<AppState>>,
+    req: GenerateNoteImageReq,
+) -> AppResult<AssetCaptureResult> {
+    let cfg = crate::ai::load_config(&state.paths.data_dir)?;
+    let img_cfg = cfg
+        .image_gen
+        .as_ref()
+        .filter(|g| g.enabled)
+        .ok_or_else(|| {
+            AppError::new(
+                ErrorCode::InvalidState,
+                Stage::Ipc,
+                "尚未启用 AI 配图模型，请先在「设置 → AI 整理模型」中开启 Magpie 或其他生图模型",
+            )
+        })?;
+    let cancel = AtomicBool::new(false);
+    crate::media::generate_image_asset(
+        img_cfg,
+        &state.paths.data_dir,
+        &req.session_id,
+        &req.prompt,
+        req.caption.as_deref().unwrap_or("AI 概念配图"),
+        &cancel,
+    )
 }
 
 fn is_terminal_phase(phase: ModelJobPhase) -> bool {

@@ -7,8 +7,11 @@ import type {
   AiJobReceipt,
   AiNoteStreamEvent,
   AiProviderProfile,
+  AssetCaptureResult,
   BootstrapPayload,
   CancelAiNoteReq,
+  CancelVideoImportReq,
+  CaptureVideoFrameReq,
   DeleteNoteReq,
   DeleteSessionReq,
   DeviceInfo,
@@ -19,8 +22,10 @@ import type {
   ExportSessionReq,
   ExportUnsavedReq,
   GenerateAiNoteReq,
+  GenerateNoteImageReq,
   GetChangesReq,
   GetSnapshotReq,
+  ImportVideoReq,
   InstallModelReq,
   ListNotesReq,
   ListRevisionsReq,
@@ -49,6 +54,8 @@ import type {
   SubscriptionAck,
   UnsubscribeReq,
   UpdateNoteReq,
+  VideoImportEvent,
+  VideoToolsStatus,
   WireEvent,
 } from "@/types/protocol";
 
@@ -95,6 +102,14 @@ export interface IpcTransport {
   updateNote(req: UpdateNoteReq): Promise<SessionNoteRow>;
   deleteNote(req: DeleteNoteReq): Promise<void>;
   exportNote(req: ExportNoteReq): Promise<ExportReceipt>;
+  detectVideoTools(): Promise<VideoToolsStatus>;
+  importVideo(
+    req: ImportVideoReq,
+    onEvent: (ev: VideoImportEvent) => void,
+  ): Promise<AiJobReceipt>;
+  cancelVideoImport(req: CancelVideoImportReq): Promise<void>;
+  captureVideoFrame(req: CaptureVideoFrameReq): Promise<AssetCaptureResult>;
+  generateNoteImage(req: GenerateNoteImageReq): Promise<AssetCaptureResult>;
 }
 
 interface RawEpochRow {
@@ -332,6 +347,30 @@ class TauriIpcTransport implements IpcTransport {
 
   exportNote(req: ExportNoteReq): Promise<ExportReceipt> {
     return invoke<ExportReceipt>("export_note", { req });
+  }
+
+  detectVideoTools(): Promise<VideoToolsStatus> {
+    return invoke<VideoToolsStatus>("detect_video_tools");
+  }
+
+  importVideo(
+    req: ImportVideoReq,
+    onEvent: (ev: VideoImportEvent) => void,
+  ): Promise<AiJobReceipt> {
+    const channel = new Channel<VideoImportEvent>(onEvent);
+    return invoke<AiJobReceipt>("import_video", { req, onEvent: channel });
+  }
+
+  cancelVideoImport(req: CancelVideoImportReq): Promise<void> {
+    return invoke<void>("cancel_video_import", { req });
+  }
+
+  captureVideoFrame(req: CaptureVideoFrameReq): Promise<AssetCaptureResult> {
+    return invoke<AssetCaptureResult>("capture_video_frame", { req });
+  }
+
+  generateNoteImage(req: GenerateNoteImageReq): Promise<AssetCaptureResult> {
+    return invoke<AssetCaptureResult>("generate_note_image", { req });
   }
 }
 

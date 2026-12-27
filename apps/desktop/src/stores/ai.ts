@@ -11,8 +11,12 @@ import type {
   AiProviderProfile,
   AiProviderProtocol,
   AppError,
+  AssetCaptureResult,
   ExportReceipt,
+  NoteVisualOptions,
   SessionNoteRow,
+  SessionRow,
+  VideoToolsStatus,
 } from "@/types/protocol";
 
 export interface AiProviderPreset {
@@ -204,6 +208,24 @@ export const useAiStore = defineStore("ai", () => {
   const exportingNote = ref(false);
   const pendingNoteOverwrite = ref<PendingNoteOverwrite | null>(null);
 
+  // Video import & visual asset state
+  const videoTools = ref<VideoToolsStatus | null>(null);
+  const importModalOpen = ref(false);
+  const importingVideo = ref(false);
+  const currentVideoJobId = ref<string | null>(null);
+  const importProgressMessage = ref<string | null>(null);
+  const importProgressPercent = ref<number | null>(null);
+  const importError = ref<AppError | null>(null);
+  const preferredCookiesBrowser = ref<string | null>(null);
+  const visualOptions = ref<NoteVisualOptions>({
+    include_keyframes: true,
+    include_mermaid: true,
+    include_ai_images: false,
+    max_keyframes: 4,
+    max_ai_images: 2,
+  });
+  const capturingAsset = ref(false);
+
   const activeProfile = computed<AiProviderProfile | null>(() => {
     const id = config.value.active_profile_id;
     if (id) {
@@ -284,6 +306,8 @@ export const useAiStore = defineStore("ai", () => {
     profileId?: string | null;
     template?: AiNoteTemplate;
     customInstruction?: string | null;
+    visuals?: NoteVisualOptions;
+    cookiesBrowser?: string | null;
     onCompleted?: (note: SessionNoteRow) => void;
   }): Promise<void> {
     if (generating.value) return;
@@ -302,6 +326,9 @@ export const useAiStore = defineStore("ai", () => {
     progressMessage.value = "正在连接 AI 模型并分析转写内容…";
     generateError.value = null;
 
+    const effectiveVisuals: NoteVisualOptions = params.visuals ?? { ...visualOptions.value };
+    const effectiveCookies = params.cookiesBrowser ?? preferredCookiesBrowser.value;
+
     try {
       const receipt = await ipc().generateAiNote(
         {
@@ -309,6 +336,8 @@ export const useAiStore = defineStore("ai", () => {
           profile_id: params.profileId ?? activeProfile.value?.id ?? null,
           template: params.template ?? config.value.default_template,
           custom_instruction: params.customInstruction?.trim() || null,
+          visuals: effectiveVisuals,
+          cookies_browser: effectiveCookies,
         },
         (ev) => {
           if (currentJobId.value && ev.job_id !== currentJobId.value) return;
@@ -496,6 +525,136 @@ export const useAiStore = defineStore("ai", () => {
     configModalOpen.value = false;
   }
 
+  async function loadVideoTools(): Promise<VideoToolsStatus> {
+    const status = await ipc().detectVideoTools();
+    videoTools.value = status;
+    return status;
+  }
+
+  function openImportModal(): void {
+    importError.value = null;
+    importModalOpen.value = true;
+  }
+
+  function closeImportModal(): void {
+    importModalOpen.value = false;
+  }
+
+  async function importVideo(params: {
+    url: string;
+    cookiesBrowser?: string | null;
+    onCompleted?: (session: SessionRow, usedSubtitles: boolean) => void;
+  }): Promise<void> {
+    if (importingVideo.value) return;
+    importingVideo.value = true;
+    importError.value = null;
+    importProgressMessage.value = "正在解析视频链接…";
+    importProgressPercent.value = 5;
+
+    try {
+      const receipt = await ipc().importVideo(
+        { url: params.url, cookies_browser: params.cookiesBrowser ?? null },
+        (ev) => {
+          if (currentVideoJobId.value && ev.job_id !== currentVideoJobId.value) return;
+          switch (ev.type) {
+            case "started":
+              importProgressMessage.value = "已开始解析视频…";
+              break;
+            case "progress":
+              importProgressMessage.value = ev.message;
+              importProgressPercent.value = ev.percent;
+              break;
+            case "completed":
+              importingVideo.value = false;
+              currentVideoJobId.value = null;
+              importProgressMessage.value = null;
+              importProgressPercent.value = null;
+              params.onCompleted?.(ev.session, ev.used_subtitles);
+              break;
+            case "cancelled":
+              importingVideo.value = false;
+              currentVideoJobId.value = null;
+              importProgressMessage.value = null;
+              importProgressPercent.value = null;
+              useAppStore().pushToast("已取消视频导入", "info");
+              break;
+            case "error":
+              importingVideo.value = false;
+              currentVideoJobId.value = null;
+              importProgressMessage.value = null;
+              importProgressPercent.value = null;
+              importError.value = ev.error;
+              useAppStore().pushToast(`视频导入失败：${ev.error.message}`, "error");
+              break;
+          }
+        },
+      );
+      currentVideoJobId.value = receipt.job_id;
+    } catch (e) {
+      importingVideo.value = false;
+      currentVideoJobId.value = null;
+      importProgressMessage.value = null;
+      importProgressPercent.value = null;
+      importError.value = toAppError(e);
+      useAppStore().pushToast(`视频导入失败：${importError.value.message}`, "error");
+    }
+  }
+
+  async function cancelVideoImport(): Promise<void> {
+    const jobId = currentVideoJobId.value;
+    if (!jobId) return;
+    await ipc().cancelVideoImport({ job_id: jobId });
+  }
+
+  async function captureFrameAndAppend(
+    note: SessionNoteRow,
+    timestampMs: number,
+    caption?: string,
+  ): Promise<AssetCaptureResult> {
+    capturingAsset.value = true;
+    try {
+      const asset = await ipc().captureVideoFrame({
+        session_id: note.session_id,
+        timestamp_ms: timestampMs,
+        caption: caption || "视频关键帧",
+        cookies_browser: preferredCookiesBrowser.value,
+      });
+      const nextMd = `${note.markdown.trimEnd()}\n\n![${asset.caption}](${asset.asset_url})\n`;
+      await updateNote(note, { markdown: nextMd });
+      useAppStore().pushToast("已截取视频原画并插入笔记", "success");
+      return asset;
+    } catch (e) {
+      useAppStore().pushToast(`截取视频画面失败：${toAppError(e).message}`, "error");
+      throw e;
+    } finally {
+      capturingAsset.value = false;
+    }
+  }
+
+  async function generateImageAndAppend(
+    note: SessionNoteRow,
+    prompt: string,
+    caption?: string,
+  ): Promise<AssetCaptureResult> {
+    capturingAsset.value = true;
+    try {
+      const asset = await ipc().generateNoteImage({
+        session_id: note.session_id,
+        prompt,
+        caption: caption || "AI 概念配图",
+      });
+      const nextMd = `${note.markdown.trimEnd()}\n\n![${asset.caption}](${asset.asset_url})\n`;
+      await updateNote(note, { markdown: nextMd });
+      useAppStore().pushToast("AI 配图已生成并插入笔记", "success");
+      return asset;
+    } catch (e) {
+      useAppStore().pushToast(`AI 生图失败：${toAppError(e).message}`, "error");
+      throw e;
+    } finally {
+      capturingAsset.value = false;
+    }
+  }
+
   return {
     config,
     configLoaded,
@@ -515,6 +674,15 @@ export const useAiStore = defineStore("ai", () => {
     savingNote,
     exportingNote,
     pendingNoteOverwrite,
+    videoTools,
+    importModalOpen,
+    importingVideo,
+    importProgressMessage,
+    importProgressPercent,
+    importError,
+    preferredCookiesBrowser,
+    visualOptions,
+    capturingAsset,
     activeProfile,
     hasConfiguredProvider,
     notesForSession,
@@ -532,5 +700,12 @@ export const useAiStore = defineStore("ai", () => {
     cancelNoteOverwrite,
     openConfigModal,
     closeConfigModal,
+    loadVideoTools,
+    openImportModal,
+    closeImportModal,
+    importVideo,
+    cancelVideoImport,
+    captureFrameAndAppend,
+    generateImageAndAppend,
   };
 });

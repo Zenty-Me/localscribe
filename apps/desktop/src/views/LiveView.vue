@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { useAppStore } from "@/stores/app";
 import { useSessionStore } from "@/stores/session";
+import { useAiStore } from "@/stores/ai";
 import { toAppError } from "@/services/errors";
 import {
   formatElapsed,
@@ -41,6 +42,7 @@ const SPEED_OPTIONS = [
 
 const app = useAppStore();
 const session = useSessionStore();
+const ai = useAiStore();
 
 const selectedDeviceValue = ref<string>("default");
 const sessionTitleInput = ref("");
@@ -519,6 +521,14 @@ function dismissConflict(): void {
               </button>
             </div>
           </div>
+
+          <button
+            class="btn btn-tinted btn-small"
+            type="button"
+            @click="ai.openImportModal()"
+          >
+            导入视频
+          </button>
 
           <button
             class="btn btn-ghost btn-small"

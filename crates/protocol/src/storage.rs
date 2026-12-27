@@ -88,6 +88,10 @@ pub struct SessionRow {
     pub end_reason: Option<String>,
     #[serde(default)]
     pub preview_text: Option<String>,
+    #[serde(default)]
+    pub source_url: Option<String>,
+    #[serde(default)]
+    pub source_platform: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -437,6 +441,16 @@ pub trait StorageHandle: Send + Sync {
             crate::ErrorCode::Internal,
             crate::Stage::Export,
             "note export not implemented",
+        ))
+    }
+    fn import_video_session(
+        &self,
+        _req: crate::ImportVideoSessionRequest,
+    ) -> AppResult<SessionRow> {
+        Err(crate::AppError::new(
+            crate::ErrorCode::Internal,
+            crate::Stage::Storage,
+            "video session import not implemented",
         ))
     }
 }

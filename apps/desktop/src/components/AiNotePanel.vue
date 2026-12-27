@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, nextTick, onMounted, ref, watch } from "vue";
+import mermaid from "mermaid";
 import { AI_TEMPLATE_OPTIONS, useAiStore } from "@/stores/ai";
 import { useAppStore } from "@/stores/app";
 import { renderMarkdown } from "@/services/markdown";
@@ -12,6 +13,7 @@ const props = defineProps<{
   sessionId: string;
   sessionTitle: string;
   segmentCount: number;
+  hasVideoSource?: boolean;
   autoStartTrigger?: number;
 }>();
 
@@ -27,12 +29,63 @@ const selectedTemplate = ref<AiNoteTemplate>(ai.config.default_template ?? "auto
 const selectedProfileId = ref<string>(ai.activeProfile?.id ?? "");
 const customInstruction = ref("");
 const showRegenerateDrawer = ref(false);
+const showInsertDrawer = ref(false);
+const extraPrompt = ref("");
+const extraFrameTs = ref("");
+
+const includeKeyframes = ref(ai.visualOptions.include_keyframes);
+const includeMermaid = ref(ai.visualOptions.include_mermaid);
+const includeAiImages = ref(ai.visualOptions.include_ai_images);
 
 const noteViewMode = ref<"smart" | "source">("smart");
 const sourceDraft = ref("");
 const sourceDirty = ref(false);
 const deleteNoteConfirm = ref<SessionNoteRow | null>(null);
 const termsExpanded = ref(false);
+const articleEl = ref<HTMLElement | null>(null);
+const lightboxImage = ref<{ src: string; alt: string } | null>(null);
+
+let mermaidInitialized = false;
+
+function initMermaid(): void {
+  if (mermaidInitialized || typeof window === "undefined") return;
+  const dark =
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-color-scheme: dark)").matches;
+  mermaid.initialize({
+    startOnLoad: false,
+    theme: dark ? "dark" : "default",
+    securityLevel: "strict",
+    fontFamily:
+      '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif',
+  });
+  mermaidInitialized = true;
+}
+
+async function renderMermaidDiagrams(): Promise<void> {
+  if (noteViewMode.value !== "smart" || isGeneratingHere.value) return;
+  await nextTick();
+  const root = articleEl.value;
+  if (!root) return;
+  const canvases = root.querySelectorAll<HTMLElement>(".md-mermaid-canvas[data-mermaid-code]");
+  if (canvases.length === 0) return;
+  initMermaid();
+  for (let idx = 0; idx < canvases.length; idx += 1) {
+    const el = canvases[idx];
+    if (el.dataset.rendered === "1") continue;
+    const rawCode = decodeURIComponent(el.dataset.mermaidCode ?? "").trim();
+    if (!rawCode) continue;
+    try {
+      const renderId = `mmd-${Date.now()}-${idx}`;
+      const { svg } = await mermaid.render(renderId, rawCode);
+      el.innerHTML = svg;
+      el.dataset.rendered = "1";
+    } catch {
+      // Keep clean code fallback if LLM produced slightly malformed syntax.
+      el.dataset.rendered = "err";
+    }
+  }
+}
 
 const notes = computed(() => ai.notesForSession(props.sessionId));
 const currentNote = computed<SessionNoteRow | null>(() => {
@@ -99,6 +152,27 @@ watch(
   },
 );
 
+watch(
+  () => [rendered.value.html, noteViewMode.value, isGeneratingHere.value],
+  () => {
+    void renderMermaidDiagrams();
+  },
+);
+
+watch(
+  () => ai.config.image_gen?.enabled,
+  (enabled) => {
+    if (enabled !== undefined && !ai.visualOptions.include_ai_images) {
+      includeAiImages.value = Boolean(enabled);
+    }
+  },
+  { immediate: true },
+);
+
+onMounted(() => {
+  void renderMermaidDiagrams();
+});
+
 function templateLabel(t: AiNoteTemplate): string {
   return AI_TEMPLATE_OPTIONS.find((o) => o.value === t)?.label ?? t;
 }
@@ -114,12 +188,48 @@ async function startGenerate(): Promise<void> {
     profileId: selectedProfileId.value || ai.activeProfile?.id || null,
     template: selectedTemplate.value,
     customInstruction: customInstruction.value,
+    visuals: {
+      include_keyframes: includeKeyframes.value && Boolean(props.hasVideoSource),
+      include_mermaid: includeMermaid.value,
+      include_ai_images: includeAiImages.value,
+      max_keyframes: 4,
+      max_ai_images: 2,
+    },
     onCompleted: (note) => {
       if (props.sessionTitle === "未命名会话" && note.title) {
         emit("sync-title", note.title);
       }
     },
   });
+}
+
+function parseMmSsToMs(input: string): number | null {
+  const parts = input.trim().split(":").map((p) => Number.parseInt(p, 10));
+  if (parts.some((n) => Number.isNaN(n) || n < 0)) return null;
+  if (parts.length === 2) return (parts[0] * 60 + parts[1]) * 1000;
+  if (parts.length === 3) return (parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1000;
+  return null;
+}
+
+async function insertExtraFrame(): Promise<void> {
+  const note = currentNote.value;
+  if (!note) return;
+  const ms = parseMmSsToMs(extraFrameTs.value);
+  if (ms === null) {
+    app.pushToast("请输入有效时间戳，例如 01:25", "error");
+    return;
+  }
+  await ai.captureFrameAndAppend(note, ms, `视频画面 [${extraFrameTs.value.trim()}]`);
+  extraFrameTs.value = "";
+  showInsertDrawer.value = false;
+}
+
+async function insertExtraAiImage(): Promise<void> {
+  const note = currentNote.value;
+  if (!note || !extraPrompt.value.trim()) return;
+  await ai.generateImageAndAppend(note, extraPrompt.value.trim(), "AI 概念配图");
+  extraPrompt.value = "";
+  showInsertDrawer.value = false;
 }
 
 async function saveSourceEdits(): Promise<void> {
@@ -149,6 +259,43 @@ function discardSourceEdits(): void {
 function onMarkdownClick(event: MouseEvent): void {
   const target = event.target as HTMLElement | null;
   if (!target) return;
+
+  const zoomImg = target.closest<HTMLElement>("[data-zoom-src]");
+  if (zoomImg) {
+    lightboxImage.value = {
+      src: zoomImg.dataset.zoomSrc ?? "",
+      alt: zoomImg.dataset.zoomAlt ?? "笔记配图",
+    };
+    return;
+  }
+
+  const copyBtn = target.closest<HTMLElement>("[data-mermaid-copy]");
+  if (copyBtn) {
+    const code = decodeURIComponent(copyBtn.dataset.mermaidCopy ?? "");
+    void navigator.clipboard
+      .writeText(code)
+      .then(() => app.pushToast("已复制 Mermaid 源码", "success"));
+    return;
+  }
+
+  const exportBtn = target.closest<HTMLElement>("[data-mermaid-export]");
+  if (exportBtn) {
+    const id = exportBtn.dataset.mermaidExport ?? "";
+    const card = articleEl.value?.querySelector<HTMLElement>(`[data-mermaid-id="${CSS.escape(id)}"]`);
+    const svg = card?.querySelector("svg");
+    if (svg) {
+      const blob = new Blob([svg.outerHTML], { type: "image/svg+xml;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${id}.svg`;
+      a.click();
+      URL.revokeObjectURL(url);
+      app.pushToast("已导出 SVG 矢量图", "success");
+    }
+    return;
+  }
+
   const tsBtn = target.closest<HTMLElement>("[data-ts-ms]");
   if (tsBtn) {
     const ms = Number.parseInt(tsBtn.dataset.tsMs ?? "", 10);
@@ -259,6 +406,25 @@ defineExpose({ startGenerate, currentNote });
           placeholder="可选补充要求（如：提炼关键命令、对比优缺点、保留英文术语）"
         />
 
+        <div class="visual-chips-row">
+          <label
+            v-if="props.hasVideoSource"
+            class="visual-chip"
+            :class="{ active: includeKeyframes }"
+          >
+            <input v-model="includeKeyframes" type="checkbox" />
+            <span>视频原画关键帧</span>
+          </label>
+          <label class="visual-chip" :class="{ active: includeMermaid }">
+            <input v-model="includeMermaid" type="checkbox" />
+            <span>矢量流程图</span>
+          </label>
+          <label class="visual-chip" :class="{ active: includeAiImages }">
+            <input v-model="includeAiImages" type="checkbox" />
+            <span>AI 文生配图{{ ai.config.image_gen?.enabled ? "（Magpie）" : "" }}</span>
+          </label>
+        </div>
+
         <div class="ai-composer-actions">
           <button
             v-if="!ai.hasConfiguredProvider"
@@ -349,7 +515,14 @@ defineExpose({ startGenerate, currentNote });
           <button
             class="btn btn-ghost btn-small"
             type="button"
-            @click="showRegenerateDrawer = !showRegenerateDrawer"
+            @click="showInsertDrawer = !showInsertDrawer; showRegenerateDrawer = false"
+          >
+            + 补图
+          </button>
+          <button
+            class="btn btn-ghost btn-small"
+            type="button"
+            @click="showRegenerateDrawer = !showRegenerateDrawer; showInsertDrawer = false"
           >
             {{ showRegenerateDrawer ? "收起" : "重新整理" }}
           </button>
@@ -361,6 +534,42 @@ defineExpose({ startGenerate, currentNote });
             删除
           </button>
         </div>
+      </div>
+
+      <!-- Optional Insert Image / Video Frame Shelf -->
+      <div v-if="showInsertDrawer" class="ai-regen-shelf">
+        <template v-if="props.hasVideoSource">
+          <input
+            v-model="extraFrameTs"
+            class="input input-narrow num"
+            type="text"
+            placeholder="01:25"
+            aria-label="截取视频时间戳"
+          />
+          <button
+            class="btn btn-tinted btn-small"
+            type="button"
+            :disabled="ai.capturingAsset || !extraFrameTs.trim()"
+            @click="insertExtraFrame"
+          >
+            {{ ai.capturingAsset ? "截取中…" : "截取该帧" }}
+          </button>
+        </template>
+        <input
+          v-model="extraPrompt"
+          class="input ai-regen-input"
+          type="text"
+          placeholder="输入配图描述（调用 Magpie / 文生图模型生成概念图插入笔记）"
+          @keydown.enter.prevent="insertExtraAiImage"
+        />
+        <button
+          class="btn btn-primary btn-small"
+          type="button"
+          :disabled="ai.capturingAsset || !extraPrompt.trim()"
+          @click="insertExtraAiImage"
+        >
+          {{ ai.capturingAsset ? "生成中…" : "生成配图" }}
+        </button>
       </div>
 
       <!-- Optional Regenerate Shelf (hidden unless clicked) -->
@@ -380,6 +589,18 @@ defineExpose({ startGenerate, currentNote });
             {{ p.name }}（{{ p.model }}）
           </option>
         </select>
+        <label v-if="props.hasVideoSource" class="visual-chip" :class="{ active: includeKeyframes }">
+          <input v-model="includeKeyframes" type="checkbox" />
+          <span>关键帧</span>
+        </label>
+        <label class="visual-chip" :class="{ active: includeMermaid }">
+          <input v-model="includeMermaid" type="checkbox" />
+          <span>流程图</span>
+        </label>
+        <label class="visual-chip" :class="{ active: includeAiImages }">
+          <input v-model="includeAiImages" type="checkbox" />
+          <span>AI 配图</span>
+        </label>
         <input
           v-model="customInstruction"
           class="input ai-regen-input"
@@ -494,6 +715,7 @@ defineExpose({ startGenerate, currentNote });
         </div>
 
         <article
+          ref="articleEl"
           class="md-body"
           @click="onMarkdownClick"
           @change="onMarkdownChange"
@@ -566,5 +788,25 @@ defineExpose({ startGenerate, currentNote });
       @confirm="ai.confirmNoteOverwrite()"
       @cancel="ai.cancelNoteOverwrite()"
     />
+
+    <Teleport to="body">
+      <div
+        v-if="lightboxImage"
+        class="modal-backdrop image-lightbox"
+        role="dialog"
+        aria-modal="true"
+        @click="lightboxImage = null"
+      >
+        <figure class="lightbox-figure" @click.stop>
+          <img :src="lightboxImage.src" :alt="lightboxImage.alt" class="lightbox-img" />
+          <figcaption class="lightbox-caption">
+            <span>{{ lightboxImage.alt }}</span>
+            <button class="btn btn-ghost btn-small" type="button" @click="lightboxImage = null">
+              关闭
+            </button>
+          </figcaption>
+        </figure>
+      </div>
+    </Teleport>
   </section>
 </template>

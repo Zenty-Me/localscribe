@@ -25,7 +25,8 @@ const WRITE_QUEUE_CAPACITY: usize = 256;
 const BUSY_TIMEOUT_MS: u64 = 5000;
 
 const SESSION_SELECT: &str = "SELECT id, title, started_utc, ended_utc, status, model_id, \
-    model_version, precision, backend, last_seq, last_committed_ms, end_reason FROM sessions";
+    model_version, precision, backend, last_seq, last_committed_ms, end_reason, \
+    source_url, source_platform FROM sessions";
 
 type RawSession = (
     String,
@@ -39,6 +40,8 @@ type RawSession = (
     String,
     i64,
     i64,
+    Option<String>,
+    Option<String>,
     Option<String>,
 );
 
@@ -85,10 +88,15 @@ enum WriteMsg {
         note_id: String,
         reply: Sender<AppResult<()>>,
     },
+    ImportVideoSession {
+        req: localscribe_protocol::ImportVideoSessionRequest,
+        reply: Sender<AppResult<SessionRow>>,
+    },
 }
 
 /// Single-writer SQLite storage handle with independent read connection and process writer lock.
 pub struct SqliteStorage {
+    data_dir: PathBuf,
     writer_tx: Option<Sender<WriteMsg>>,
     writer_handle: Option<JoinHandle<()>>,
     reader: Mutex<Connection>,
@@ -149,6 +157,7 @@ impl SqliteStorage {
             })?;
 
         Ok(Self {
+            data_dir: data_dir.to_path_buf(),
             writer_tx: Some(tx),
             writer_handle: Some(handle),
             reader: Mutex::new(reader_conn),
@@ -220,6 +229,10 @@ fn writer_loop(mut conn: Connection, data_dir: PathBuf, rx: Receiver<WriteMsg>) 
                 let result = apply_delete_note(&mut conn, &note_id);
                 let _ = reply.send(result);
             }
+            WriteMsg::ImportVideoSession { req, reply } => {
+                let result = apply_import_video_session(&mut conn, &req);
+                let _ = reply.send(result);
+            }
         }
     }
 }
@@ -241,10 +254,21 @@ fn open_writer_connection(db_path: &Path) -> AppResult<Connection> {
     }
     conn.pragma_update(None, "synchronous", "FULL")
         .map_err(sql_err)?;
-    conn.execute_batch(include_str!("../migrations/0001_init.sql"))
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(sql_err)?;
-    conn.execute_batch(include_str!("../migrations/0002_ai_notes.sql"))
-        .map_err(sql_err)?;
+    if version < 1 {
+        conn.execute_batch(include_str!("../migrations/0001_init.sql"))
+            .map_err(sql_err)?;
+    }
+    if version < 2 {
+        conn.execute_batch(include_str!("../migrations/0002_ai_notes.sql"))
+            .map_err(sql_err)?;
+    }
+    if version < 3 {
+        conn.execute_batch(include_str!("../migrations/0003_video_and_assets.sql"))
+            .map_err(sql_err)?;
+    }
     Ok(conn)
 }
 
@@ -436,6 +460,8 @@ fn raw_session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawSession>
         row.get(9)?,
         row.get(10)?,
         row.get(11)?,
+        row.get(12)?,
+        row.get(13)?,
     ))
 }
 
@@ -485,6 +511,8 @@ fn session_from_raw(
         last_seq,
         last_committed_ms,
         end_reason,
+        source_url,
+        source_platform,
     ) = raw;
     Ok(SessionRow {
         id,
@@ -502,6 +530,8 @@ fn session_from_raw(
         gap_count,
         end_reason,
         preview_text,
+        source_url,
+        source_platform,
     })
 }
 
@@ -1325,6 +1355,8 @@ fn apply_write_op(
                 gap_count: 0,
                 end_reason: None,
                 preview_text: None,
+                source_url: None,
+                source_platform: None,
             };
             tx.execute(
                 "INSERT INTO sessions (id, title, started_utc, ended_utc, status, model_id, \
@@ -2906,7 +2938,11 @@ impl StorageHandle for SqliteStorage {
             ));
         }
         let note = self.with_reader(|conn| load_single_note(conn, &req.note_id))?;
-        let mut content = note.markdown.clone();
+        let mut content = copy_and_rewrite_note_assets(
+            &self.data_dir,
+            &req.target_path,
+            &note.markdown,
+        )?;
         if !content.ends_with('\n') {
             content.push('\n');
         }
@@ -2918,6 +2954,69 @@ impl StorageHandle for SqliteStorage {
             segment_count: 1,
         })
     }
+
+    fn import_video_session(
+        &self,
+        req: localscribe_protocol::ImportVideoSessionRequest,
+    ) -> AppResult<SessionRow> {
+        self.send_write_msg(|reply| WriteMsg::ImportVideoSession { req, reply })
+    }
+}
+
+/// Copies any `localscribe-asset://<session_id>/<file>` images referenced in `markdown`
+/// into `<target_dir>/<note_stem>_assets/` and rewrites links to relative Markdown paths.
+fn copy_and_rewrite_note_assets(
+    data_dir: &Path,
+    target_md: &Path,
+    markdown: &str,
+) -> AppResult<String> {
+    const PREFIX: &str = "localscribe-asset://";
+    if !markdown.contains(PREFIX) {
+        return Ok(markdown.to_string());
+    }
+    let parent = target_md.parent().unwrap_or_else(|| Path::new("."));
+    let stem = target_md
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("note");
+    let asset_folder_name = format!("{stem}_assets");
+    let asset_dest_dir = parent.join(&asset_folder_name);
+
+    let mut out = String::with_capacity(markdown.len());
+    let mut rest = markdown;
+    while let Some(pos) = rest.find(PREFIX) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + PREFIX.len()..];
+        let end = after
+            .find(|c: char| c == ')' || c.is_whitespace() || c == '"' || c == '\'')
+            .unwrap_or(after.len());
+        let rel = &after[..end];
+        rest = &after[end..];
+
+        let safe_src = resolve_managed_path(&data_dir.join("assets"), rel);
+        if let Some(src_path) = safe_src.filter(|p| p.is_file()) {
+            let file_name = src_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("image.png");
+            std::fs::create_dir_all(&asset_dest_dir).map_err(|e| {
+                AppError::new(
+                    ErrorCode::StorageIoFailed,
+                    Stage::Export,
+                    format!("create asset export dir {}: {e}", asset_dest_dir.display()),
+                )
+            })?;
+            let dest_path = asset_dest_dir.join(file_name);
+            let _ = std::fs::copy(&src_path, &dest_path);
+            out.push_str(&format!("./{asset_folder_name}/{file_name}"));
+        } else {
+            out.push_str(PREFIX);
+            out.push_str(rel);
+        }
+    }
+    out.push_str(rest);
+    Ok(out)
 }
 
 fn note_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(
@@ -3133,4 +3232,119 @@ fn apply_delete_note(conn: &mut Connection, note_id: &str) -> AppResult<()> {
     }
     tx.commit().map_err(sql_err)?;
     Ok(())
+}
+
+fn apply_import_video_session(
+    conn: &mut Connection,
+    req: &localscribe_protocol::ImportVideoSessionRequest,
+) -> AppResult<SessionRow> {
+    if req.session_id.trim().is_empty() {
+        return Err(invalid_argument("session_id cannot be empty"));
+    }
+    if req.source_url.trim().is_empty() {
+        return Err(invalid_argument("source_url cannot be empty"));
+    }
+    let tx = begin_immediate(conn)?;
+    if session_exists(&tx, &req.session_id)? {
+        return Err(storage_error(
+            ErrorCode::AlreadyExists,
+            format!("session already exists: {}", req.session_id),
+        ));
+    }
+    let now = now_utc();
+    let title = if req.title.trim().is_empty() {
+        "视频导入记录"
+    } else {
+        req.title.trim()
+    };
+    let last_committed_ms = req
+        .segments
+        .iter()
+        .map(|s| s.end_ms.max(s.start_ms))
+        .max()
+        .unwrap_or(0);
+    let total_seq = 2u64 + req.segments.len() as u64 + 1;
+
+    tx.execute(
+        "INSERT INTO sessions (id, title, started_utc, ended_utc, status, model_id, \
+         model_version, precision, backend, last_seq, last_committed_ms, end_reason, \
+         source_url, source_platform) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'video_imported', ?12, ?13)",
+        params![
+            req.session_id,
+            title,
+            now,
+            now,
+            enum_to_str(&SessionStatus::Completed)?,
+            req.model_id,
+            req.model_version,
+            enum_to_str(&req.precision)?,
+            enum_to_str(&req.backend)?,
+            u64_sql(total_seq)?,
+            u64_sql(last_committed_ms)?,
+            req.source_url.trim(),
+            req.source_platform.trim()
+        ],
+    )
+    .map_err(sql_err)?;
+
+    tx.execute(
+        "INSERT INTO epochs (session_id, epoch, device_id, device_name, source_sample_rate, \
+         source_channels, start_ms, end_ms, end_reason) \
+         VALUES (?1, 1, 'video', ?2, 16000, 1, 0, ?3, 'video_imported')",
+        params![req.session_id, req.source_platform.trim(), u64_sql(last_committed_ms)?],
+    )
+    .map_err(sql_err)?;
+
+    let mut seq = 2u64;
+    for (idx, seg) in req.segments.iter().enumerate() {
+        let text = seg.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        seq += 1;
+        let segment_id = format!("vseg-{:04}", idx + 1);
+        let end_ms = seg.end_ms.max(seg.start_ms);
+        tx.execute(
+            "INSERT INTO segments (session_id, segment_id, epoch, start_ms, end_ms, \
+             created_seq, selected_rev, selection_seq, cut_reason, estimated) \
+             VALUES (?1, ?2, 1, ?3, ?4, ?5, 1, ?5, 'silence', 0)",
+            params![
+                req.session_id,
+                segment_id,
+                u64_sql(seg.start_ms)?,
+                u64_sql(end_ms)?,
+                u64_sql(seq)?
+            ],
+        )
+        .map_err(sql_err)?;
+        tx.execute(
+            "INSERT INTO revisions (session_id, segment_id, rev, kind, text, base_rev, \
+             created_seq, created_utc) VALUES (?1, ?2, 1, 'live', ?3, NULL, ?4, ?5)",
+            params![req.session_id, segment_id, text, u64_sql(seq)?, now],
+        )
+        .map_err(sql_err)?;
+    }
+
+    let final_seq = seq + 1;
+    tx.execute(
+        "UPDATE sessions SET last_seq = ?1 WHERE id = ?2",
+        params![u64_sql(final_seq)?, req.session_id],
+    )
+    .map_err(sql_err)?;
+    tx.execute(
+        "INSERT INTO timeline_events (session_id, seq, kind, epoch, segment_id, rev, \
+         start_ms, end_ms, reason, op_id, event_index) VALUES (?1, ?2, 'session_completed', 1, NULL, NULL, 0, ?3, 'video_imported', ?4, 0)",
+        params![
+            req.session_id,
+            u64_sql(final_seq)?,
+            u64_sql(last_committed_ms)?,
+            format!("import:{}", req.session_id)
+        ],
+    )
+    .map_err(sql_err)?;
+
+    let row = load_session_row(&tx, &req.session_id)?;
+    tx.commit().map_err(sql_err)?;
+    Ok(row)
 }

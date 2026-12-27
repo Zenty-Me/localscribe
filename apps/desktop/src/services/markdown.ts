@@ -32,6 +32,26 @@ function parseTimestampMs(raw: string): number | null {
   return null;
 }
 
+export function resolveAssetUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (trimmed.startsWith("localscribe-asset://")) {
+    const rest = trimmed.slice("localscribe-asset://".length).replace(/^\/+/, "");
+    return `http://localscribe-asset.localhost/${rest}`;
+  }
+  return trimmed;
+}
+
+function isSafeImageUrl(url: string): boolean {
+  const trimmed = url.trim().toLowerCase();
+  return (
+    trimmed.startsWith("localscribe-asset://") ||
+    trimmed.startsWith("http://localscribe-asset.localhost/") ||
+    trimmed.startsWith("https://") ||
+    trimmed.startsWith("http://") ||
+    trimmed.startsWith("data:image/")
+  );
+}
+
 function formatInline(raw: string): string {
   const codeSlots: string[] = [];
   let text = escapeHtml(raw);
@@ -99,6 +119,7 @@ export function renderMarkdown(source: string): RenderedMarkdown {
   let i = 0;
   let headingCounter = 0;
   let taskIndex = 0;
+  let mermaidCounter = 0;
 
   while (i < lines.length) {
     const line = lines[i];
@@ -109,10 +130,30 @@ export function renderMarkdown(source: string): RenderedMarkdown {
       continue;
     }
 
-    // Fenced code block
+    // Ignore internal HTML comments (e.g. unmaterialized FRAME/IMAGE placeholders during streaming)
+    if (trimmed.startsWith("<!--") && trimmed.endsWith("-->")) {
+      i += 1;
+      continue;
+    }
+
+    // Standalone image figure: ![caption](url) — allow nested brackets like [01:23] in caption
+    const imgMatch = trimmed.match(/^!\[(.*)\]\(([^)\s]+)\)$/);
+    if (imgMatch && isSafeImageUrl(imgMatch[2])) {
+      const altRaw = imgMatch[1].trim();
+      const resolvedSrc = escapeHtml(resolveAssetUrl(imgMatch[2]));
+      const altSafe = escapeHtml(altRaw || "笔记配图");
+      const captionHtml = altRaw ? `<figcaption class="md-figcaption">${formatInline(altRaw)}</figcaption>` : "";
+      html.push(
+        `<figure class="md-figure"><img class="md-img" src="${resolvedSrc}" alt="${altSafe}" data-zoom-src="${resolvedSrc}" data-zoom-alt="${altSafe}" loading="lazy" />${captionHtml}</figure>`,
+      );
+      i += 1;
+      continue;
+    }
+
+    // Fenced code block (with dedicated Mermaid diagram block)
     const fenceMatch = trimmed.match(/^```([\w+-]*)/);
     if (fenceMatch) {
-      const lang = fenceMatch[1] ?? "";
+      const lang = (fenceMatch[1] ?? "").toLowerCase();
       const codeLines: string[] = [];
       i += 1;
       while (i < lines.length && !lines[i].trim().startsWith("```")) {
@@ -120,10 +161,19 @@ export function renderMarkdown(source: string): RenderedMarkdown {
         i += 1;
       }
       if (i < lines.length) i += 1;
-      const langTag = lang ? `<span class="md-code-lang">${escapeHtml(lang)}</span>` : "";
-      html.push(
-        `<div class="md-code-wrap">${langTag}<pre class="md-pre"><code>${escapeHtml(codeLines.join("\n"))}</code></pre></div>`,
-      );
+      const joined = codeLines.join("\n");
+      if (lang === "mermaid") {
+        const mId = `md-mermaid-${++mermaidCounter}`;
+        const encoded = encodeURIComponent(joined);
+        html.push(
+          `<div class="md-mermaid-card" data-mermaid-id="${mId}"><div class="md-mermaid-head"><span class="md-mermaid-title">结构化矢量图</span><div class="md-mermaid-tools"><button type="button" class="md-mermaid-btn" data-mermaid-export="${mId}">保存 SVG</button><button type="button" class="md-mermaid-btn" data-mermaid-copy="${encoded}">复制源码</button></div></div><div class="md-mermaid-canvas" data-mermaid-code="${encoded}"><pre class="md-pre"><code>${escapeHtml(joined)}</code></pre></div></div>`,
+        );
+      } else {
+        const langTag = lang ? `<span class="md-code-lang">${escapeHtml(lang)}</span>` : "";
+        html.push(
+          `<div class="md-code-wrap">${langTag}<pre class="md-pre"><code>${escapeHtml(joined)}</code></pre></div>`,
+        );
+      }
       continue;
     }
 
@@ -232,6 +282,8 @@ export function renderMarkdown(source: string): RenderedMarkdown {
         (/^(#{1,6})\s+/.test(cur) ||
           cur.startsWith("```") ||
           cur.startsWith(">") ||
+          cur.startsWith("<!--") ||
+          /^!\[.*\]\([^)\s]+\)$/.test(cur) ||
           /^[-*+]\s+/.test(cur) ||
           /^\d+\.\s+/.test(cur) ||
           /^(-{3,}|\*{3,}|_{3,})$/.test(cur) ||

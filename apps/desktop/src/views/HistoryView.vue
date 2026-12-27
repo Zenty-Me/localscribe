@@ -574,6 +574,16 @@ async function confirmDelete(): Promise<void> {
           </button>
         </div>
 
+        <button
+          class="icon-btn"
+          type="button"
+          title="导入 YouTube / B 站视频"
+          aria-label="导入视频"
+          @click="ai.openImportModal()"
+        >
+          +
+        </button>
+
         <div class="menu-anchor" @click.stop>
           <button
             class="icon-btn"
@@ -769,6 +779,12 @@ async function confirmDelete(): Promise<void> {
                 {{ history.snapshotSession.title || "未命名录音" }}
               </h1>
               <span class="detail-topbar-sub num">
+                <template v-if="history.snapshotSession.source_platform === 'youtube'">
+                  YouTube ·
+                </template>
+                <template v-else-if="history.snapshotSession.source_platform === 'bilibili'">
+                  B 站 ·
+                </template>
                 {{ formatDateTime(history.snapshotSession.started_utc) }}
                 · {{ formatDurationShort(history.snapshotSession.last_committed_ms) }}
                 · {{ history.snapshotSession.segment_count }} 段
@@ -1021,6 +1037,7 @@ async function confirmDelete(): Promise<void> {
               :session-id="history.snapshotSession.id"
               :session-title="history.snapshotSession.title || '未命名录音'"
               :segment-count="history.snapshotSession.segment_count"
+              :has-video-source="Boolean(history.snapshotSession.source_url)"
               :auto-start-trigger="autoStartCounter"
               @jump-timestamp="jumpToTimestamp"
               @sync-title="syncTitleFromAi"

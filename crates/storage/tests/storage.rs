@@ -150,7 +150,7 @@ fn open_creates_schema_lock_wal_and_foreign_keys() {
     let user_version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(user_version, 2);
+    assert_eq!(user_version, 3);
     let tables: Vec<String> = {
         let mut stmt = conn
             .prepare(
@@ -2131,4 +2131,79 @@ fn session_notes_crud_export_and_cascade() {
         })
         .unwrap();
     expect_err_code(storage.delete_note("note-1"), ErrorCode::NotFound);
+}
+
+#[test]
+fn import_video_session_and_asset_note_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let storage = SqliteStorage::open(dir.path()).unwrap();
+
+    let imported = storage
+        .import_video_session(localscribe_protocol::ImportVideoSessionRequest {
+            session_id: "vid-1".into(),
+            title: "Rust Async 讲解".into(),
+            source_url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+            source_platform: "youtube".into(),
+            model_id: "video_subtitles".into(),
+            model_version: "yt-dlp".into(),
+            precision: Precision::Int8,
+            backend: InferenceBackend::Cpu,
+            segments: vec![
+                localscribe_protocol::ImportedSegmentInput {
+                    start_ms: 0,
+                    end_ms: 5000,
+                    text: "第一段字幕".into(),
+                },
+                localscribe_protocol::ImportedSegmentInput {
+                    start_ms: 5000,
+                    end_ms: 12000,
+                    text: "第二段字幕".into(),
+                },
+            ],
+        })
+        .unwrap();
+    assert_eq!(imported.segment_count, 2);
+    assert_eq!(imported.source_platform.as_deref(), Some("youtube"));
+    assert_eq!(
+        imported.source_url.as_deref(),
+        Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    );
+
+    // Place a fake local image asset and export a note referencing it.
+    let asset_dir = dir.path().join("assets").join("vid-1");
+    fs::create_dir_all(&asset_dir).unwrap();
+    fs::write(asset_dir.join("frame_5000.jpg"), b"fake-jpeg-bytes").unwrap();
+
+    storage
+        .save_note(localscribe_protocol::SaveNoteRequest {
+            note_id: "note-vid-1".into(),
+            session_id: "vid-1".into(),
+            template: localscribe_protocol::AiNoteTemplate::TechVideo,
+            provider_id: "deepseek".into(),
+            model: "deepseek-chat".into(),
+            title: "Rust Async 笔记".into(),
+            summary: "摘要".into(),
+            markdown: "# Rust Async\n\n![关键画面](localscribe-asset://vid-1/frame_5000.jpg)\n".into(),
+            structured: None,
+            custom_instruction: None,
+            source_last_seq: imported.last_seq,
+        })
+        .unwrap();
+
+    let md_path = out.path().join("rust-async.md");
+    storage
+        .export_note(&localscribe_protocol::ExportNoteRequest {
+            note_id: "note-vid-1".into(),
+            target_path: md_path.clone(),
+            overwrite_confirmed: false,
+        })
+        .unwrap();
+    let exported = fs::read_to_string(&md_path).unwrap();
+    assert!(exported.contains("./rust-async_assets/frame_5000.jpg"));
+    assert!(out
+        .path()
+        .join("rust-async_assets")
+        .join("frame_5000.jpg")
+        .is_file());
 }

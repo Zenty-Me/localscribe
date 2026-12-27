@@ -243,6 +243,8 @@ export interface SessionRow {
   gap_count: number;
   end_reason: string | null;
   preview_text?: string | null;
+  source_url?: string | null;
+  source_platform?: string | null;
 }
 
 export interface SegmentRow {
@@ -649,6 +651,43 @@ export interface ActivateModelReq {
 
 export type AiProviderProtocol = "openai_compatible" | "anthropic" | "gemini";
 export type AiNoteTemplate = "auto" | "general" | "tech_video" | "meeting" | "interview";
+export type ImageProviderProtocol = "magpie_cli" | "openai_compatible" | "gemini";
+
+export interface ImageGenConfig {
+  enabled: boolean;
+  protocol: ImageProviderProtocol;
+  base_url: string;
+  api_key: string;
+  model: string;
+  size: string;
+}
+
+export interface NoteVisualOptions {
+  include_keyframes: boolean;
+  include_mermaid: boolean;
+  include_ai_images: boolean;
+  max_keyframes?: number;
+  max_ai_images?: number;
+}
+
+export interface VideoToolsStatus {
+  yt_dlp_path: string | null;
+  ffmpeg_path: string | null;
+  magpie_path: string | null;
+}
+
+export type VideoImportEvent =
+  | { type: "started"; job_id: string; url: string }
+  | { type: "progress"; job_id: string; stage: string; message: string; percent: number | null }
+  | { type: "completed"; job_id: string; session: SessionRow; used_subtitles: boolean }
+  | { type: "cancelled"; job_id: string }
+  | { type: "error"; job_id: string; error: AppError };
+
+export interface AssetCaptureResult {
+  asset_url: string;
+  local_path: string;
+  caption: string;
+}
 
 export interface AiProviderProfile {
   id: string;
@@ -665,6 +704,7 @@ export interface AiConfig {
   default_template: AiNoteTemplate;
   auto_rename_unnamed: boolean;
   profiles: AiProviderProfile[];
+  image_gen?: ImageGenConfig | null;
 }
 
 export interface AiConnectionTestResult {
@@ -727,6 +767,30 @@ export interface GenerateAiNoteReq {
   profile_id?: string | null;
   template?: AiNoteTemplate;
   custom_instruction?: string | null;
+  visuals?: NoteVisualOptions;
+  cookies_browser?: string | null;
+}
+
+export interface ImportVideoReq {
+  url: string;
+  cookies_browser?: string | null;
+}
+
+export interface CancelVideoImportReq {
+  job_id: string;
+}
+
+export interface CaptureVideoFrameReq {
+  session_id: string;
+  timestamp_ms: number;
+  caption?: string | null;
+  cookies_browser?: string | null;
+}
+
+export interface GenerateNoteImageReq {
+  session_id: string;
+  prompt: string;
+  caption?: string | null;
 }
 
 export interface CancelAiNoteReq {

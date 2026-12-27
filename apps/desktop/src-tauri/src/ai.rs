@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use localscribe_protocol::{
     AiConfig, AiConnectionTestResult, AiNoteStreamEvent, AiNoteTemplate, AiProviderProfile,
     AiProviderProtocol, AppError, AppResult, ErrorCode, NoteActionItem, NoteStructuredMeta,
-    NoteTermItem, SaveNoteRequest, SegmentRow, SessionNoteRow, SessionRow, SnapshotQuery, Stage,
+    NoteTermItem, NoteVisualOptions, SaveNoteRequest, SegmentRow, SessionNoteRow, SessionRow,
+    SnapshotQuery, Stage,
 };
 use localscribe_session::SessionController;
 use serde::Deserialize;
@@ -202,6 +203,7 @@ pub fn test_connection(profile: &AiProviderProfile) -> AppResult<AiConnectionTes
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn generate_session_note(
     controller: &Arc<SessionController>,
     data_dir: &Path,
@@ -210,6 +212,8 @@ pub fn generate_session_note(
     profile_id: Option<&str>,
     template: AiNoteTemplate,
     custom_instruction: Option<&str>,
+    visuals: &NoteVisualOptions,
+    cookies_browser: Option<&str>,
     cancel: &Arc<AtomicBool>,
     emit: &mut dyn FnMut(AiNoteStreamEvent),
 ) -> AppResult<SessionNoteRow> {
@@ -225,6 +229,18 @@ pub fn generate_session_note(
         ));
     }
 
+    let has_video_source = session
+        .source_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some();
+    let has_image_gen = config
+        .image_gen
+        .as_ref()
+        .map(|g| g.enabled)
+        .unwrap_or(false);
+
     emit(AiNoteStreamEvent::Started {
         job_id: job_id.to_string(),
         session_id: session_id.to_string(),
@@ -233,7 +249,7 @@ pub fn generate_session_note(
     });
 
     let transcript = format_transcript(&segments);
-    let system_prompt = build_system_prompt(template);
+    let system_prompt = build_system_prompt(template, visuals, has_video_source, has_image_gen);
     let user_prompt = if transcript.chars().count() > MAX_SINGLE_PASS_CHARS {
         let chunks = split_transcript_chunks(&segments, CHUNK_TARGET_CHARS);
         let total = chunks.len();
@@ -320,10 +336,22 @@ pub fn generate_session_note(
     }
     call_res?;
 
-    let parsed = parse_ai_note_output(&raw_output, &session.title);
+    let mut parsed = parse_ai_note_output(&raw_output, &session.title);
     if parsed.markdown.trim().is_empty() {
         return Err(ai_err(ErrorCode::Internal, "模型返回内容为空，请重试或更换模型"));
     }
+
+    parsed.markdown = materialize_visual_markers(
+        &parsed.markdown,
+        data_dir,
+        &session,
+        &config,
+        visuals,
+        cookies_browser,
+        job_id,
+        cancel,
+        emit,
+    );
 
     let note = controller.save_note(SaveNoteRequest {
         note_id: format!("note-{}", uuid::Uuid::new_v4()),
@@ -450,7 +478,12 @@ fn split_transcript_chunks(segments: &[SegmentRow], max_chars: usize) -> Vec<Str
     chunks
 }
 
-fn build_system_prompt(template: AiNoteTemplate) -> String {
+fn build_system_prompt(
+    template: AiNoteTemplate,
+    visuals: &NoteVisualOptions,
+    has_video_source: bool,
+    has_image_gen: bool,
+) -> String {
     let scene_guide = match template {
         AiNoteTemplate::Auto => {
             "请先自动判断内容属于「技术视频/教程」「会议讨论」「访谈播客」还是「通用分享」，再选择最贴切的结构组织章节。"
@@ -469,6 +502,30 @@ fn build_system_prompt(template: AiNoteTemplate) -> String {
         }
     };
 
+    let mut visual_rules = String::new();
+    if visuals.include_mermaid {
+        visual_rules.push_str(
+            "- **结构化矢量图（Mermaid）**：当内容涉及架构、工作流、决策分支或知识层级时，在对应章节内插入 1~2 个精炼且语法严格正确的 ```mermaid 代码块（优先使用 `flowchart TD`、`sequenceDiagram` 或 `mindmap`，节点文字含括号/冒号等特殊符号时务必用双引号包裹，例如 `A[\"步骤（说明）\"]`）。\n",
+        );
+    }
+    if visuals.include_keyframes && has_video_source && visuals.max_keyframes > 0 {
+        visual_rules.push_str(&format!(
+            "- **视频原画关键帧截图**：本内容来自在线视频，请在最需要配图的关键处（如演示画面、PPT、架构板书、命令操作，最多 {} 处）独占一行插入占位标记：`<!-- FRAME: mm:ss | 简短中文画面说明 -->`（时间必须来自原文中真实出现的时间戳，后端会自动截取对应高清画面替换）。\n",
+            visuals.max_keyframes
+        ));
+    }
+    if visuals.include_ai_images && has_image_gen && visuals.max_ai_images > 0 {
+        visual_rules.push_str(&format!(
+            "- **AI 概念配图**：请在最核心的概念/原理章节（最多 {} 处）独占一行插入占位标记：`<!-- IMAGE: clean modern minimalist technical diagram or editorial illustration depicting ... (English visual prompt, clean vector aesthetic, high clarity, minimal text) | 中文图注 -->`（后端会自动调用文生图模型生成配图替换）。\n",
+            visuals.max_ai_images
+        ));
+    }
+    let visual_block = if visual_rules.is_empty() {
+        String::new()
+    } else {
+        format!("\n配图与可视化增强：\n{visual_rules}")
+    };
+
     format!(
         "你是 LocalScribe 的专业知识整理助手，擅长把口语语音转写稿整理为一篇高密度、结构化、可直接收入 Obsidian / Notion / 飞书知识库的简体中文 Markdown 笔记。\n\n\
 写作规范：\n\
@@ -477,6 +534,7 @@ fn build_system_prompt(template: AiNoteTemplate) -> String {
 3. 去除口水词、重复与卡顿，把零散口语重组为逻辑连贯的标题层级（`#` 标题、`##` 分节、`###` 小节）、无序/有序列表、必要时使用 GFM 表格或引用块（`>`）。\n\
 4. 在关键分节或要点末尾保留对应原话的时间戳（格式必须严格为 `[mm:ss]`，例如 `[00:18]`、`[03:42]`），方便用户在软件内点击直跳原话。\n\
 5. 若存在明确的行动项/待办，使用 `- [ ] 待办内容 [mm:ss]`。\n\
+{visual_block}\
 6. 在整篇 Markdown 笔记的**最末尾**，追加一个紧凑的元数据围栏块用于驱动软件的智能 UI 卡片（字段务必简明准确，不要重复长文）：\n\
 ```localscribe-meta\n\
 {{\n\
@@ -491,6 +549,140 @@ fn build_system_prompt(template: AiNoteTemplate) -> String {
 ```\n\
 注意：正文直接从 `# 标题` 开始输出，不要在正文前加寒暄语，也不要用外层 ```markdown 包裹整篇文章。"
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn materialize_visual_markers(
+    markdown: &str,
+    data_dir: &Path,
+    session: &SessionRow,
+    config: &AiConfig,
+    visuals: &NoteVisualOptions,
+    cookies_browser: Option<&str>,
+    job_id: &str,
+    cancel: &AtomicBool,
+    emit: &mut dyn FnMut(AiNoteStreamEvent),
+) -> String {
+    let mut lines: Vec<String> = markdown.lines().map(str::to_string).collect();
+
+    // 1. Collect & extract video keyframes if enabled
+    let mut frame_lines: Vec<(usize, u64, String)> = Vec::new();
+    let mut image_lines: Vec<(usize, String, String)> = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if let Some(inner) = trimmed
+            .strip_prefix("<!-- FRAME:")
+            .and_then(|s| s.strip_suffix("-->"))
+        {
+            let mut parts = inner.splitn(2, '|');
+            let ts_str = parts.next().unwrap_or("").trim();
+            let caption = parts
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("视频关键帧")
+                .to_string();
+            if let Some(ms) = crate::video::parse_timestamp_token(ts_str) {
+                frame_lines.push((idx, ms, caption));
+            }
+        } else if let Some(inner) = trimmed
+            .strip_prefix("<!-- IMAGE:")
+            .and_then(|s| s.strip_suffix("-->"))
+        {
+            let mut parts = inner.splitn(2, '|');
+            let prompt = parts.next().unwrap_or("").trim().to_string();
+            let caption = parts
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("AI 概念配图")
+                .to_string();
+            if !prompt.is_empty() {
+                image_lines.push((idx, prompt, caption));
+            }
+        }
+    }
+
+    if !frame_lines.is_empty() {
+        let max_f = visuals.max_keyframes as usize;
+        if visuals.include_keyframes
+            && let Some(source_url) = session.source_url.as_deref().filter(|s| !s.trim().is_empty())
+        {
+            let selected: Vec<(usize, u64, String)> = frame_lines.iter().take(max_f).cloned().collect();
+            emit(AiNoteStreamEvent::Progress {
+                job_id: job_id.to_string(),
+                message: format!("正在截取 {} 张视频原画关键帧…", selected.len()),
+            });
+            let batch_req: Vec<(u64, String)> =
+                selected.iter().map(|(_, ms, cap)| (*ms, cap.clone())).collect();
+            let extracted = crate::video::extract_keyframes_batch(
+                data_dir,
+                &session.id,
+                source_url,
+                cookies_browser,
+                &batch_req,
+                cancel,
+            )
+            .unwrap_or_default();
+
+            for (idx, ms, caption) in &frame_lines {
+                if let Some((_, asset)) = extracted.iter().find(|(ems, _)| *ems == *ms) {
+                    lines[*idx] = format!(
+                        "![{} [{}]]({})",
+                        caption,
+                        format_mmss(*ms),
+                        asset.asset_url
+                    );
+                } else {
+                    lines[*idx].clear();
+                }
+            }
+        } else {
+            for (idx, _, _) in &frame_lines {
+                lines[*idx].clear();
+            }
+        }
+    }
+
+    if !image_lines.is_empty() {
+        let max_i = visuals.max_ai_images as usize;
+        if visuals.include_ai_images
+            && let Some(img_cfg) = config.image_gen.as_ref().filter(|g| g.enabled)
+        {
+            let total = image_lines.len().min(max_i);
+            for (rank, (idx, prompt, caption)) in image_lines.iter().enumerate() {
+                if rank >= max_i || cancel.load(Ordering::Acquire) {
+                    lines[*idx].clear();
+                    continue;
+                }
+                emit(AiNoteStreamEvent::Progress {
+                    job_id: job_id.to_string(),
+                    message: format!("正在生成 AI 概念配图（{}/{total}）…", rank + 1),
+                });
+                match crate::media::generate_image_asset(
+                    img_cfg,
+                    data_dir,
+                    &session.id,
+                    prompt,
+                    caption,
+                    cancel,
+                ) {
+                    Ok(asset) => {
+                        lines[*idx] = format!("![{}]({})", asset.caption, asset.asset_url);
+                    }
+                    Err(_) => {
+                        lines[*idx].clear();
+                    }
+                }
+            }
+        } else {
+            for (idx, _, _) in &image_lines {
+                lines[*idx].clear();
+            }
+        }
+    }
+
+    lines.join("\n")
 }
 
 fn build_user_prompt(

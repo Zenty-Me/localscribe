@@ -2023,6 +2023,7 @@ name = "localscribe-desktop"
 version = "0.1.0"
 dependencies = [
  "directories",
+ "hound",
  "localscribe-asr",
  "localscribe-audio",
  "localscribe-capture",

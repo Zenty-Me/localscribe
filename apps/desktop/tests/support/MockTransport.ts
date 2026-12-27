@@ -7,8 +7,11 @@ import type {
   AiJobReceipt,
   AiNoteStreamEvent,
   AiProviderProfile,
+  AssetCaptureResult,
   BootstrapPayload,
   CancelAiNoteReq,
+  CancelVideoImportReq,
+  CaptureVideoFrameReq,
   DeleteNoteReq,
   DeleteSessionReq,
   DeviceInfo,
@@ -19,8 +22,10 @@ import type {
   ExportSessionReq,
   ExportUnsavedReq,
   GenerateAiNoteReq,
+  GenerateNoteImageReq,
   GetChangesReq,
   GetSnapshotReq,
+  ImportVideoReq,
   InstallModelReq,
   ListNotesReq,
   ListRevisionsReq,
@@ -49,6 +54,8 @@ import type {
   SubscriptionAck,
   UnsubscribeReq,
   UpdateNoteReq,
+  VideoImportEvent,
+  VideoToolsStatus,
   WireEvent,
 } from "@/types/protocol";
 import {
@@ -412,6 +419,66 @@ export class MockTransport implements IpcTransport {
       format: "markdown",
       last_seq: "1",
       segment_count: 1,
+    };
+  }
+
+  async detectVideoTools(): Promise<VideoToolsStatus> {
+    return { yt_dlp_path: "yt-dlp", ffmpeg_path: "ffmpeg", magpie_path: "magpie" };
+  }
+
+  async importVideo(
+    _req: ImportVideoReq,
+    onEvent: (ev: VideoImportEvent) => void,
+  ): Promise<AiJobReceipt> {
+    onEvent({
+      type: "progress",
+      job_id: "vidjob-mock-1",
+      stage: "extracting",
+      message: "正在解析字幕",
+      percent: 50,
+    });
+    onEvent({
+      type: "completed",
+      job_id: "vidjob-mock-1",
+      session: {
+        id: "sess-video-mock",
+        title: "Mock 视频",
+        started_utc: "2026-12-27T12:00:00Z",
+        ended_utc: "2026-12-27T12:05:00Z",
+        status: "completed",
+        model_id: "video-subtitle-import",
+        model_version: "yt-dlp",
+        precision: "int8",
+        backend: "cpu",
+        last_seq: "12",
+        last_committed_ms: 180_000,
+        segment_count: 12,
+        gap_count: 0,
+        end_reason: "video_subtitle",
+        preview_text: "Mock 视频字幕预览",
+        source_url: _req.url,
+        source_platform: "youtube",
+      },
+      used_subtitles: true,
+    });
+    return { job_id: "vidjob-mock-1" };
+  }
+
+  async cancelVideoImport(_req: CancelVideoImportReq): Promise<void> {}
+
+  async captureVideoFrame(req: CaptureVideoFrameReq): Promise<AssetCaptureResult> {
+    return {
+      asset_url: `localscribe-asset://${req.session_id}/frame_${req.timestamp_ms}.jpg`,
+      local_path: `frame_${req.timestamp_ms}.jpg`,
+      caption: req.caption ?? "视频关键帧",
+    };
+  }
+
+  async generateNoteImage(req: GenerateNoteImageReq): Promise<AssetCaptureResult> {
+    return {
+      asset_url: `localscribe-asset://${req.session_id}/ai_mock.png`,
+      local_path: "ai_mock.png",
+      caption: req.caption ?? "AI 配图",
     };
   }
 }

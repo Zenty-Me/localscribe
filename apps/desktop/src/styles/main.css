@@ -4421,3 +4421,227 @@ textarea {
     background: var(--panel);
   }
 }
+
+/* ==========================================================================
+ * Video Import Modal, Mermaid Vector Cards, Media Figures & Lightbox
+ * ========================================================================== */
+
+.import-video-modal {
+  width: min(560px, calc(100vw - 32px));
+}
+
+.import-modal-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.import-modal-head .modal-title {
+  margin: 0 0 4px;
+}
+
+.import-options-row {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.import-visual-box {
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 0.5px solid var(--line);
+  background: var(--panel-2);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.visual-chips-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  justify-content: center;
+}
+
+.import-visual-box .visual-chips-row {
+  justify-content: flex-start;
+}
+
+.visual-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: var(--radius-pill);
+  border: 0.5px solid var(--line);
+  background: var(--panel);
+  color: var(--ink-2);
+  font-size: 0.78125rem;
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+  transition: border-color var(--dur-fast) ease, background-color var(--dur-fast) ease, color var(--dur-fast) ease;
+}
+
+.visual-chip input {
+  accent-color: var(--teal);
+  margin: 0;
+}
+
+.visual-chip.active {
+  background: var(--teal-soft);
+  border-color: var(--teal-line);
+  color: var(--teal-strong);
+  font-weight: 600;
+}
+
+.import-progress-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--teal-soft);
+  border: 0.5px solid var(--teal-line);
+}
+
+.import-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--teal-strong);
+}
+
+.ai-image-gen-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 0.5px solid var(--line);
+}
+
+/* Rendered Note Images & Keyframes */
+.md-figure {
+  margin: 16px 0 18px;
+  padding: 0;
+  border: 0.5px solid var(--line);
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--panel-2);
+}
+
+.md-img {
+  display: block;
+  width: 100%;
+  max-height: 460px;
+  object-fit: contain;
+  background: var(--bg-2);
+  cursor: zoom-in;
+}
+
+.md-figcaption {
+  padding: 8px 14px;
+  font-size: 0.78125rem;
+  color: var(--muted);
+  border-top: 0.5px solid var(--line);
+}
+
+/* Rendered Mermaid Vector Diagrams */
+.md-mermaid-card {
+  margin: 16px 0 18px;
+  border: 0.5px solid var(--line);
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--panel-2);
+}
+
+.md-mermaid-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 12px;
+  border-bottom: 0.5px solid var(--line);
+  background: var(--panel);
+}
+
+.md-mermaid-title {
+  font-size: 0.75rem;
+  font-weight: 650;
+  color: var(--teal-strong);
+}
+
+.md-mermaid-tools {
+  display: flex;
+  gap: 6px;
+}
+
+.md-mermaid-btn {
+  border: 0.5px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel-2);
+  color: var(--ink-2);
+  font-size: 0.75rem;
+  padding: 2px 8px;
+  cursor: pointer;
+}
+
+.md-mermaid-btn:hover {
+  background: var(--teal-soft);
+  border-color: var(--teal-line);
+  color: var(--teal-strong);
+}
+
+.md-mermaid-canvas {
+  padding: 16px;
+  overflow-x: auto;
+  display: flex;
+  justify-content: center;
+}
+
+.md-mermaid-canvas svg {
+  max-width: 100%;
+  height: auto;
+}
+
+/* Image Zoom Lightbox */
+.image-lightbox {
+  cursor: zoom-out;
+}
+
+.lightbox-figure {
+  margin: 0;
+  max-width: min(92vw, 1280px);
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
+  border-radius: 14px;
+  overflow: hidden;
+  background: var(--panel-elevated);
+  border: 0.5px solid var(--line-strong);
+  box-shadow: var(--shadow-modal);
+  cursor: default;
+}
+
+.lightbox-img {
+  max-width: 100%;
+  max-height: calc(90vh - 52px);
+  object-fit: contain;
+  background: #0d0e10;
+}
+
+.lightbox-caption {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  font-size: 0.8125rem;
+  color: var(--ink-2);
+  border-top: 0.5px solid var(--line);
+}

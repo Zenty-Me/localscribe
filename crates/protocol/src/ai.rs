@@ -50,6 +50,137 @@ fn default_temperature() -> f32 {
     0.3
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageProviderProtocol {
+    MagpieCli,
+    OpenaiCompatible,
+    Gemini,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ImageGenConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub protocol: ImageProviderProtocol,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default = "default_image_size")]
+    pub size: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_image_size() -> String {
+    "16:9".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct NoteVisualOptions {
+    #[serde(default = "default_true")]
+    pub include_keyframes: bool,
+    #[serde(default = "default_true")]
+    pub include_mermaid: bool,
+    #[serde(default)]
+    pub include_ai_images: bool,
+    #[serde(default = "default_max_keyframes")]
+    pub max_keyframes: u32,
+    #[serde(default = "default_max_ai_images")]
+    pub max_ai_images: u32,
+}
+
+fn default_max_keyframes() -> u32 {
+    4
+}
+
+fn default_max_ai_images() -> u32 {
+    2
+}
+
+impl Default for NoteVisualOptions {
+    fn default() -> Self {
+        Self {
+            include_keyframes: true,
+            include_mermaid: true,
+            include_ai_images: false,
+            max_keyframes: default_max_keyframes(),
+            max_ai_images: default_max_ai_images(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ImportedSegmentInput {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportVideoSessionRequest {
+    pub session_id: String,
+    pub title: String,
+    pub source_url: String,
+    pub source_platform: String,
+    pub model_id: String,
+    pub model_version: String,
+    pub precision: crate::Precision,
+    pub backend: crate::InferenceBackend,
+    pub segments: Vec<ImportedSegmentInput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct VideoToolsStatus {
+    pub yt_dlp_path: Option<String>,
+    pub ffmpeg_path: Option<String>,
+    pub magpie_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum VideoImportEvent {
+    Started {
+        job_id: String,
+        url: String,
+    },
+    Progress {
+        job_id: String,
+        stage: String,
+        message: String,
+        percent: Option<u8>,
+    },
+    Completed {
+        job_id: String,
+        session: crate::SessionRow,
+        used_subtitles: bool,
+    },
+    Cancelled {
+        job_id: String,
+    },
+    Error {
+        job_id: String,
+        error: crate::AppError,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct AssetCaptureResult {
+    pub asset_url: String,
+    pub local_path: String,
+    pub caption: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct AiConfig {
@@ -59,6 +190,8 @@ pub struct AiConfig {
     #[serde(default = "default_auto_rename_unnamed")]
     pub auto_rename_unnamed: bool,
     pub profiles: Vec<AiProviderProfile>,
+    #[serde(default)]
+    pub image_gen: Option<ImageGenConfig>,
 }
 
 fn default_auto_rename_unnamed() -> bool {
@@ -72,6 +205,7 @@ impl Default for AiConfig {
             default_template: AiNoteTemplate::Auto,
             auto_rename_unnamed: true,
             profiles: Vec::new(),
+            image_gen: None,
         }
     }
 }

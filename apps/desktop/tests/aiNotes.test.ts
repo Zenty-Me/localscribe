@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
 import { setIpcTransport } from "@/services/ipc";
-import { renderMarkdown, toggleMarkdownTask } from "@/services/markdown";
+import { renderMarkdown, resolveAssetUrl, toggleMarkdownTask } from "@/services/markdown";
 import { useAiStore } from "@/stores/ai";
 import { MockTransport } from "./support/MockTransport";
 import type { SessionNoteRow } from "@/types/protocol";
@@ -100,6 +100,33 @@ describe("markdown renderer & task toggler", () => {
       const res = renderMarkdown(sample.slice(0, k));
       expect(typeof res.html).toBe("string");
     }
+  });
+
+  it("renders localscribe-asset figures, mermaid diagram cards, and hides visual marker comments", () => {
+    expect(resolveAssetUrl("localscribe-asset://sess-1/frame_1000.jpg")).toBe(
+      "http://localscribe-asset.localhost/sess-1/frame_1000.jpg",
+    );
+    expect(resolveAssetUrl("https://example.com/a.png")).toBe("https://example.com/a.png");
+
+    const src = [
+      "<!-- FRAME: 01:23 | 核心架构页 -->",
+      "![核心架构页 [01:23]](localscribe-asset://sess-1/frame_83000.jpg)",
+      "",
+      "```mermaid",
+      "flowchart LR",
+      "  A[视频链接] --> B[提取字幕]",
+      "```",
+    ].join("\n");
+
+    const { html } = renderMarkdown(src);
+    expect(html).not.toContain("<!-- FRAME:");
+    expect(html).toContain('class="md-figure"');
+    expect(html).toContain('src="http://localscribe-asset.localhost/sess-1/frame_83000.jpg"');
+    expect(html).toContain('data-zoom-src="http://localscribe-asset.localhost/sess-1/frame_83000.jpg"');
+    expect(html).toContain('data-ts-ms="83000"');
+    expect(html).toContain('class="md-mermaid-card"');
+    expect(html).toContain('data-mermaid-export="md-mermaid-1"');
+    expect(html).toContain('data-mermaid-copy="');
   });
 });
 
@@ -234,5 +261,38 @@ describe("useAiStore", () => {
     // Delete note
     await ai.deleteNote(updated);
     expect(ai.notesForSession("sess-1")).toHaveLength(0);
+  });
+
+  it("imports video sessions and appends on-demand captured frames and generated images", async () => {
+    const ai = useAiStore();
+    const baseNote = makeNote({ session_id: "sess-vid-1" });
+    transport.notesBySession["sess-vid-1"] = [baseNote];
+    await ai.loadNotes("sess-vid-1");
+
+    let importedId: string | null = null;
+    await ai.importVideo({
+      url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      cookiesBrowser: "edge",
+      onCompleted: (session, usedSubtitles) => {
+        importedId = usedSubtitles ? session.id : null;
+      },
+    });
+    expect(importedId).toBe("sess-video-mock");
+    expect(ai.importingVideo).toBe(false);
+    expect(ai.importError).toBeNull();
+
+    const frameAsset = await ai.captureFrameAndAppend(baseNote, 83_000, "关键架构图 [01:23]");
+    expect(frameAsset.asset_url).toBe("localscribe-asset://sess-vid-1/frame_83000.jpg");
+    expect(ai.notesForSession("sess-vid-1")[0].markdown).toContain(
+      "![关键架构图 [01:23]](localscribe-asset://sess-vid-1/frame_83000.jpg)",
+    );
+
+    const imgAsset = await ai.generateImageAndAppend(
+      ai.notesForSession("sess-vid-1")[0],
+      "flat vector architecture diagram",
+      "流程示意",
+    );
+    expect(imgAsset.asset_url).toBe("localscribe-asset://sess-vid-1/ai_mock.png");
+    expect(ai.notesForSession("sess-vid-1")[0].markdown).toContain("![流程示意](localscribe-asset://sess-vid-1/ai_mock.png)");
   });
 });

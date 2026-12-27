@@ -11,6 +11,7 @@ import HistoryView from "@/views/HistoryView.vue";
 import SettingsView from "@/views/SettingsView.vue";
 import AppToastStack from "@/components/AppToastStack.vue";
 import AiConfigModal from "@/components/AiConfigModal.vue";
+import ImportVideoModal from "@/components/ImportVideoModal.vue";
 
 const app = useAppStore();
 const session = useSessionStore();
@@ -81,9 +82,15 @@ async function boot(): Promise<void> {
 }
 
 function handleGlobalKeydown(event: KeyboardEvent): void {
-  if (event.key === "Escape" && ai.configModalOpen) {
-    ai.closeConfigModal();
-    return;
+  if (event.key === "Escape") {
+    if (ai.configModalOpen) {
+      ai.closeConfigModal();
+      return;
+    }
+    if (ai.importModalOpen && !ai.importingVideo) {
+      ai.closeImportModal();
+      return;
+    }
   }
   if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey) {
     if (event.key === "\\") {
@@ -286,4 +293,5 @@ onUnmounted(() => {
 
   <AppToastStack />
   <AiConfigModal />
+  <ImportVideoModal />
 </template>
