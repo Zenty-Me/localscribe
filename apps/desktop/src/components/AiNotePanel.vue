@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from "vue";
 import mermaid from "mermaid";
+import AppIcon from "@/components/AppIcon.vue";
 import { AI_TEMPLATE_OPTIONS, useAiStore } from "@/stores/ai";
 import { useAppStore } from "@/stores/app";
 import { renderMarkdown } from "@/services/markdown";
@@ -39,8 +40,6 @@ const includeMermaid = ref(ai.visualOptions.include_mermaid);
 const includeAiImages = ref(ai.visualOptions.include_ai_images);
 
 const noteViewMode = ref<"smart" | "source">("smart");
-const sourceDraft = ref("");
-const sourceDirty = ref(false);
 const deleteNoteConfirm = ref<SessionNoteRow | null>(null);
 type IntelSection = "highlights" | "tasks" | "terms" | "outline";
 const openIntelSection = ref<IntelSection | null>(null);
@@ -96,6 +95,25 @@ const currentNote = computed<SessionNoteRow | null>(() => {
   return list.find((n) => n.note_id === ai.selectedNoteId) ?? list[0];
 });
 
+const sourceDraft = computed<string>({
+  get: () => {
+    const note = currentNote.value;
+    if (!note) return "";
+    return ai.draftForNote(note.note_id)?.markdown ?? note.markdown;
+  },
+  set: (markdown: string) => {
+    const note = currentNote.value;
+    if (note) ai.setNoteDraft(note.note_id, markdown);
+  },
+});
+const sourceDirty = computed(
+  () => Boolean(currentNote.value && ai.hasUnsavedDraft(currentNote.value.note_id)),
+);
+
+function cleanWarning(message: string): string {
+  return message.replace(/^⚠️\s*/u, "");
+}
+
 const isGeneratingHere = computed(
   () => ai.generating && ai.generatingSessionId === props.sessionId,
 );
@@ -148,22 +166,12 @@ watch(
 watch(
   () => currentNote.value?.note_id,
   () => {
-    sourceDraft.value = currentNote.value?.markdown ?? "";
-    sourceDirty.value = false;
-    noteViewMode.value = "smart";
+    const noteId = currentNote.value?.note_id ?? null;
+    noteViewMode.value = ai.hasUnsavedDraft(noteId) ? "source" : "smart";
     showRegenerateDrawer.value = false;
     openIntelSection.value = null;
   },
   { immediate: true },
-);
-
-watch(
-  () => currentNote.value?.markdown,
-  (md) => {
-    if (!sourceDirty.value) {
-      sourceDraft.value = md ?? "";
-    }
-  },
 );
 
 watch(
@@ -243,12 +251,6 @@ function parseMmSsToMs(input: string): number | null {
   return null;
 }
 
-function syncSourceDraftAfterInsert(noteId: string): void {
-  if (!sourceDirty.value && currentNote.value?.note_id === noteId) {
-    sourceDraft.value = currentNote.value.markdown;
-  }
-}
-
 async function insertExtraFrame(): Promise<void> {
   const note = currentNote.value;
   if (!note) return;
@@ -262,7 +264,6 @@ async function insertExtraFrame(): Promise<void> {
     return;
   }
   await ai.captureFrameAndAppend(note, ms, `视频画面 [${extraFrameTs.value.trim()}]`);
-  syncSourceDraftAfterInsert(note.note_id);
   extraFrameTs.value = "";
   showInsertDrawer.value = false;
 }
@@ -275,7 +276,6 @@ async function insertExtraAiImage(): Promise<void> {
     return;
   }
   await ai.generateImageAndAppend(note, extraPrompt.value.trim(), "AI 概念配图");
-  syncSourceDraftAfterInsert(note.note_id);
   extraPrompt.value = "";
   showInsertDrawer.value = false;
 }
@@ -290,7 +290,7 @@ async function saveSourceEdits(): Promise<void> {
   }
   try {
     await ai.updateNote(note, { markdown: sourceDraft.value });
-    sourceDirty.value = false;
+    ai.clearNoteDraft(note.note_id);
     noteViewMode.value = "smart";
     app.pushToast("笔记修改已保存", "success");
   } catch (e) {
@@ -299,8 +299,7 @@ async function saveSourceEdits(): Promise<void> {
 }
 
 function discardSourceEdits(): void {
-  sourceDraft.value = currentNote.value?.markdown ?? "";
-  sourceDirty.value = false;
+  if (currentNote.value) ai.clearNoteDraft(currentNote.value.note_id);
   noteViewMode.value = "smart";
 }
 
@@ -396,7 +395,10 @@ defineExpose({ startGenerate, currentNote });
 <template>
   <section class="ai-note-surface" aria-label="AI 结构化笔记">
     <div v-if="ai.generateError && !isGeneratingHere" class="banner banner-danger ai-banner" role="alert">
-      <span>{{ ai.generateError.message }}</span>
+      <span class="banner-message">
+        <AppIcon name="triangle-alert" :size="16" />
+        {{ cleanWarning(ai.generateError.message) }}
+      </span>
       <button class="btn btn-ghost btn-small" type="button" @click="ai.openConfigModal()">
         检查模型配置
       </button>
@@ -407,7 +409,15 @@ defineExpose({ startGenerate, currentNote });
       <div class="ai-streaming-head">
         <div class="ai-streaming-status">
           <span class="status-dot dot-live" aria-hidden="true"></span>
-          <span>{{ ai.progressMessage || "AI 正在整理结构化笔记…" }}</span>
+          <span>
+            <AppIcon
+              v-if="ai.progressMessage?.startsWith('⚠️')"
+              name="triangle-alert"
+              :size="15"
+              class="inline-alert-icon"
+            />
+            {{ ai.progressMessage ? cleanWarning(ai.progressMessage) : "AI 正在整理结构化笔记…" }}
+          </span>
         </div>
         <button class="btn btn-danger btn-small" type="button" @click="ai.cancelGeneration()">
           停止生成
@@ -434,19 +444,18 @@ defineExpose({ startGenerate, currentNote });
         </p>
 
         <template v-if="ai.hasConfiguredProvider">
-          <div class="segmented" role="group" aria-label="整理风格">
-            <button
-              v-for="opt in AI_TEMPLATE_OPTIONS"
-              :key="opt.value"
-              type="button"
-              class="segmented-item"
-              :class="{ active: selectedTemplate === opt.value }"
-              :aria-pressed="selectedTemplate === opt.value"
-              @click="selectedTemplate = opt.value"
+          <label class="composer-template-field">
+            <span class="field-hint">整理模板</span>
+            <select
+              v-model="selectedTemplate"
+              class="select select-compact composer-template-select"
+              aria-label="整理模板"
             >
-              {{ opt.label }}
-            </button>
-          </div>
+              <option v-for="opt in AI_TEMPLATE_OPTIONS" :key="opt.value" :value="opt.value">
+                {{ opt.label }}
+              </option>
+            </select>
+          </label>
 
           <div class="ai-composer-options">
             <button
@@ -456,7 +465,7 @@ defineExpose({ startGenerate, currentNote });
               @click="showComposerOptions = !showComposerOptions"
             >
               {{ showComposerOptions ? "收起整理选项" : "整理选项" }}
-              <span aria-hidden="true">{{ showComposerOptions ? "▴" : "▾" }}</span>
+              <AppIcon :name="showComposerOptions ? 'chevron-up' : 'chevron-down'" :size="14" />
             </button>
             <p v-if="!showComposerOptions" class="field-hint composer-options-summary">
               {{ composerVisualSummary }}
@@ -496,18 +505,7 @@ defineExpose({ startGenerate, currentNote });
               :disabled="props.segmentCount === 0 || ai.generating"
               @click="startGenerate"
             >
-              <svg
-                class="icon-svg"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.8"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                aria-hidden="true"
-              >
-                <path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2L12 3z" />
-              </svg>
+              <AppIcon name="sparkles" :size="16" />
               开始 AI 整理
             </button>
           </div>
@@ -603,13 +601,16 @@ defineExpose({ startGenerate, currentNote });
             <button
               class="btn btn-ghost btn-small"
               type="button"
+              :aria-expanded="showInsertDrawer"
               @click="showInsertDrawer = !showInsertDrawer; showRegenerateDrawer = false"
             >
-              + 补图
+              <AppIcon name="image-plus" :size="14" />
+              补图
             </button>
             <button
               class="btn btn-ghost btn-small"
               type="button"
+              :aria-expanded="showRegenerateDrawer"
               @click="showRegenerateDrawer = !showRegenerateDrawer; showInsertDrawer = false"
             >
               {{ showRegenerateDrawer ? "收起" : "重新整理" }}
@@ -855,7 +856,6 @@ defineExpose({ startGenerate, currentNote });
           class="textarea ai-source-textarea"
           rows="22"
           aria-label="编辑 Markdown 源码"
-          @input="sourceDirty = true"
         ></textarea>
       </div>
     </div>

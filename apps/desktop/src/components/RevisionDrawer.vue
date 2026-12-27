@@ -2,6 +2,7 @@
 import { computed, ref, watch } from "vue";
 import type { AppError, RevisionRow, SegmentRow } from "@/types/protocol";
 import { formatDateTime, formatTimestamp, revisionKindLabel } from "@/services/format";
+import AppIcon from "@/components/AppIcon.vue";
 
 const props = defineProps<{
   segment: SegmentRow;
@@ -53,7 +54,7 @@ function adopt(): void {
           </p>
         </div>
         <button class="icon-btn" type="button" aria-label="关闭修订历史" @click="emit('close')">
-          ×
+          <AppIcon name="x" :size="16" />
         </button>
       </header>
 

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { useAiStore } from "@/stores/ai";
+import AppIcon from "@/components/AppIcon.vue";
 
 const ai = useAiStore();
 
@@ -85,7 +86,9 @@ function close(): void {
               支持 YouTube、B 站等链接：优先秒提字幕；无字幕时自动走本机 GPU 离线转写。
             </p>
           </div>
-          <button class="icon-btn" type="button" aria-label="关闭" @click="close">×</button>
+          <button class="icon-btn" type="button" aria-label="关闭" @click="close">
+            <AppIcon name="x" :size="16" />
+          </button>
         </header>
 
         <div v-if="ai.videoTools && !ai.videoTools.yt_dlp_path" class="banner banner-warn">

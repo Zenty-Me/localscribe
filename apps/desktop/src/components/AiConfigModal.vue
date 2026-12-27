@@ -2,6 +2,7 @@
 import { computed, ref, watch } from "vue";
 import { AI_PROVIDER_PRESETS, AI_TEMPLATE_OPTIONS, useAiStore } from "@/stores/ai";
 import type { AiProviderPreset } from "@/stores/ai";
+import AppIcon from "@/components/AppIcon.vue";
 import type {
   AiConfig,
   AiNoteTemplate,
@@ -255,7 +256,8 @@ async function saveAll(): Promise<void> {
                 type="button"
                 @click="editingImageGen = false; pickingPreset = true"
               >
-                + 添加
+                <AppIcon name="plus" :size="14" />
+                添加
               </button>
             </div>
 

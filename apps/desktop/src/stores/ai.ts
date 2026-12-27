@@ -24,6 +24,13 @@ export interface ReadyNotification {
   sessionId: string;
   title: string;
   message: string;
+  tone: "success" | "warning";
+  targetMode: "ai" | "transcript";
+}
+
+export interface NoteDraft {
+  markdown: string;
+  dirty: boolean;
 }
 
 export interface AiProviderPreset {
@@ -235,7 +242,28 @@ export const useAiStore = defineStore("ai", () => {
   const capturingAsset = ref(false);
   const readyNotification = ref<ReadyNotification | null>(null);
   const backgroundOrganizingSessionId = ref<string | null>(null);
+  const drafts = ref<Record<string, NoteDraft>>({});
   let cancelActiveImport: (() => void) | null = null;
+
+  function draftForNote(noteId: string | null): NoteDraft | null {
+    if (!noteId) return null;
+    return drafts.value[noteId] ?? null;
+  }
+
+  function setNoteDraft(noteId: string, markdown: string): void {
+    drafts.value = { ...drafts.value, [noteId]: { markdown, dirty: true } };
+  }
+
+  function clearNoteDraft(noteId: string): void {
+    if (!(noteId in drafts.value)) return;
+    const next = { ...drafts.value };
+    delete next[noteId];
+    drafts.value = next;
+  }
+
+  function hasUnsavedDraft(noteId: string | null): boolean {
+    return Boolean(noteId && drafts.value[noteId]?.dirty);
+  }
 
   function setVisualOptions(patch: Partial<NoteVisualOptions>): void {
     visualOptions.value = { ...visualOptions.value, ...patch };
@@ -401,9 +429,15 @@ export const useAiStore = defineStore("ai", () => {
                   ...existing.filter((n) => n.note_id !== ev.note.note_id),
                 ],
               };
-              selectedNoteId.value = ev.note.note_id;
+              const history = useHistoryStore();
+              const viewingOtherSession =
+                history.selectedSessionId !== null &&
+                history.selectedSessionId !== ev.note.session_id;
+              if (!viewingOtherSession && !hasUnsavedDraft(selectedNoteId.value)) {
+                selectedNoteId.value = ev.note.note_id;
+              }
               if (lastWarning) {
-                useAppStore().pushToast(lastWarning, "info");
+                useAppStore().pushToast(lastWarning, "warning");
               } else {
                 useAppStore().pushToast("AI 结构化笔记已生成并保存", "success");
               }
@@ -716,19 +750,37 @@ export const useAiStore = defineStore("ai", () => {
           readyNotification.value = {
             sessionId: session.id,
             title: session.title,
-            message: `《${session.title}》已导入完成`,
+            message: autoOrganize
+              ? `《${session.title}》已导入，未配置 AI 模型，可稍后手动整理`
+              : `《${session.title}》已导入完成`,
+            tone: autoOrganize ? "warning" : "success",
+            targetMode: "transcript",
+          };
+          return;
+        }
+        if (generating.value) {
+          readyNotification.value = {
+            sessionId: session.id,
+            title: session.title,
+            message: `《${session.title}》已导入，当前正忙于其他整理，可稍后手动整理`,
+            tone: "warning",
+            targetMode: "transcript",
           };
           return;
         }
         backgroundOrganizingSessionId.value = session.id;
         let completed = false;
         const finishUnfinished = (): void => {
-          backgroundOrganizingSessionId.value = null;
+          if (backgroundOrganizingSessionId.value === session.id) {
+            backgroundOrganizingSessionId.value = null;
+          }
           if (!completed) {
             readyNotification.value = {
               sessionId: session.id,
               title: session.title,
               message: `《${session.title}》已导入，AI 整理未完成`,
+              tone: "warning",
+              targetMode: "transcript",
             };
           }
         };
@@ -741,6 +793,8 @@ export const useAiStore = defineStore("ai", () => {
                 sessionId: session.id,
                 title: session.title,
                 message: `《${session.title}》图文笔记已整理完成`,
+                tone: "success",
+                targetMode: "ai",
               };
             },
             onFinished: finishUnfinished,
@@ -850,6 +904,11 @@ export const useAiStore = defineStore("ai", () => {
     capturingAsset,
     readyNotification,
     backgroundOrganizingSessionId,
+    drafts,
+    draftForNote,
+    setNoteDraft,
+    clearNoteDraft,
+    hasUnsavedDraft,
     activeProfile,
     hasConfiguredProvider,
     notesForSession,

@@ -12,6 +12,8 @@ import SettingsView from "@/views/SettingsView.vue";
 import AppToastStack from "@/components/AppToastStack.vue";
 import AiConfigModal from "@/components/AiConfigModal.vue";
 import ImportVideoModal from "@/components/ImportVideoModal.vue";
+import AppIcon from "@/components/AppIcon.vue";
+import type { AppIconName } from "@/components/AppIcon.vue";
 
 const app = useAppStore();
 const session = useSessionStore();
@@ -24,18 +26,10 @@ const sidebarCollapsed = ref(false);
 const PRIMARY_NAV: ReadonlyArray<{
   id: "live" | "history";
   label: string;
-  icon: string;
+  icon: AppIconName;
 }> = [
-  {
-    id: "live",
-    label: "录音转写",
-    icon: "M12 15a3 3 0 0 0 3-3V6a3 3 0 1 0-6 0v6a3 3 0 0 0 3 3ZM5 11a7 7 0 0 0 14 0M12 18v3M8 21h8",
-  },
-  {
-    id: "history",
-    label: "笔记与记录",
-    icon: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8ZM14 2v6h6M8 13h8M8 17h5",
-  },
+  { id: "live", label: "录音转写", icon: "mic" },
+  { id: "history", label: "笔记与记录", icon: "notes" },
 ];
 
 const views: Record<ViewId, Component> = {
@@ -86,11 +80,21 @@ function cancelBackgroundTask(): void {
   }
 }
 
+const hasAlertStrip = computed(
+  () =>
+    Boolean(ai.readyNotification) ||
+    (app.view !== "live" && (session.unsavedCount > 0 || Boolean(transcribingLabel.value))),
+);
+
+const readyActionLabel = computed(() =>
+  ai.readyNotification?.targetMode === "transcript" ? "查看原文" : "立即查看",
+);
+
 function openReadyNotification(): void {
   const ready = ai.readyNotification;
   if (!ready) return;
   ai.dismissReadyNotification();
-  app.openSessionForOrganize(ready.sessionId, false);
+  app.openSessionForOrganize(ready.sessionId, false, ready.targetMode);
 }
 
 const engineBrief = computed(() => {
@@ -189,20 +193,7 @@ onUnmounted(() => {
           :aria-expanded="!sidebarCollapsed"
           @click="sidebarCollapsed = !sidebarCollapsed"
         >
-          <svg
-            width="16"
-            height="16"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.8"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"
-          >
-            <rect x="3" y="4" width="18" height="16" rx="3" />
-            <line x1="9" y1="4" x2="9" y2="20" />
-          </svg>
+          <AppIcon name="sidebar" :size="18" />
         </button>
       </div>
 
@@ -218,18 +209,7 @@ onUnmounted(() => {
           :aria-current="app.view === item.id ? 'page' : undefined"
           @click="app.setView(item.id)"
         >
-          <svg
-            class="nav-icon"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.8"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"
-          >
-            <path :d="item.icon" />
-          </svg>
+          <AppIcon class="nav-icon" :name="item.icon" :size="18" />
           <span class="nav-text">
             <span class="nav-label">{{ item.label }}</span>
           </span>
@@ -248,29 +228,47 @@ onUnmounted(() => {
           role="status"
           aria-live="polite"
         >
-          <div class="sidebar-task-head">
-            <span class="sidebar-task-title">{{ backgroundTaskTitle }}</span>
-            <span
-              v-if="backgroundTaskPercent !== null"
-              class="sidebar-task-percent num"
-            >{{ backgroundTaskPercent }}%</span>
-          </div>
-          <div class="progress-track sidebar-task-progress">
-            <div
-              class="progress-fill"
-              :class="{ indeterminate: backgroundTaskPercent === null }"
-              :style="{
-                width:
-                  backgroundTaskPercent !== null ? `${backgroundTaskPercent}%` : undefined,
-              }"
-            ></div>
-          </div>
-          <div class="sidebar-task-foot">
-            <span class="sidebar-task-message">{{ backgroundTaskMessage }}</span>
-            <button class="btn-link-inline" type="button" @click="cancelBackgroundTask">
-              取消
-            </button>
-          </div>
+          <button
+            v-if="sidebarCollapsed"
+            class="sidebar-task-expand"
+            type="button"
+            :aria-label="`${backgroundTaskTitle}：${backgroundTaskMessage}，点击展开侧边栏`"
+            :title="`${backgroundTaskTitle}：${backgroundTaskMessage}`"
+            @click="sidebarCollapsed = false"
+          >
+            <AppIcon name="waveform" :size="18" />
+            <span class="sidebar-task-expand-dot" aria-hidden="true"></span>
+          </button>
+          <template v-else>
+            <div class="sidebar-task-head">
+              <span class="sidebar-task-title">{{ backgroundTaskTitle }}</span>
+              <span
+                v-if="backgroundTaskPercent !== null"
+                class="sidebar-task-percent num"
+              >{{ backgroundTaskPercent }}%</span>
+            </div>
+            <div class="progress-track sidebar-task-progress">
+              <div
+                class="progress-fill"
+                :class="{ indeterminate: backgroundTaskPercent === null }"
+                :style="{
+                  width:
+                    backgroundTaskPercent !== null ? `${backgroundTaskPercent}%` : undefined,
+                }"
+              ></div>
+            </div>
+            <div class="sidebar-task-foot">
+              <span class="sidebar-task-message">{{ backgroundTaskMessage }}</span>
+              <button
+                class="btn-link-inline"
+                type="button"
+                :aria-label="`取消${backgroundTaskTitle}`"
+                @click="cancelBackgroundTask"
+              >
+                取消
+              </button>
+            </div>
+          </template>
         </div>
         <button
           class="nav-item sidebar-settings-btn"
@@ -280,21 +278,7 @@ onUnmounted(() => {
           :aria-current="isSettingsActive ? 'page' : undefined"
           @click="app.openSettings(app.runtimeReady && app.activeModel ? 'ai' : 'models')"
         >
-          <svg
-            class="nav-icon"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.8"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"
-          >
-            <circle cx="12" cy="12" r="3" />
-            <path
-              d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"
-            />
-          </svg>
+          <AppIcon class="nav-icon" name="settings" :size="18" />
           <span class="nav-text">
             <span class="nav-label">设置</span>
             <span class="nav-hint settings-status-hint">
@@ -311,12 +295,23 @@ onUnmounted(() => {
     </aside>
 
     <main class="workspace" :class="{ 'workspace-flush': app.view === 'history' }">
-      <div class="workspace-alert-strip">
-        <div v-if="ai.readyNotification" class="banner banner-ok ready-notification" role="status">
-          <span>{{ ai.readyNotification.message }}</span>
+      <div v-if="hasAlertStrip" class="workspace-alert-strip">
+        <div
+          v-if="ai.readyNotification"
+          class="banner ready-notification"
+          :class="ai.readyNotification.tone === 'warning' ? 'banner-warn' : 'banner-ok'"
+          role="status"
+        >
+          <span class="banner-message">
+            <AppIcon
+              :name="ai.readyNotification.tone === 'warning' ? 'triangle-alert' : 'circle-check'"
+              :size="16"
+            />
+            <span>{{ ai.readyNotification.message }}</span>
+          </span>
           <div class="ready-notification-actions">
             <button class="btn btn-tinted btn-small" type="button" @click="openReadyNotification">
-              立即查看
+              {{ readyActionLabel }}
             </button>
             <button
               class="icon-btn icon-btn-small"
@@ -324,29 +319,32 @@ onUnmounted(() => {
               aria-label="关闭通知"
               @click="ai.dismissReadyNotification()"
             >
-              ×
+              <AppIcon name="x" :size="14" />
             </button>
           </div>
         </div>
-        <div
-          v-if="app.view !== 'live' && (session.unsavedCount > 0 || transcribingLabel)"
-          class="banner banner-danger"
-          role="alert"
-        >
-          <span v-if="session.unsavedCount > 0 && transcribingLabel">
-            {{ transcribingLabel }}，且有 {{ session.unsavedCount }} 段文字尚未保存
-          </span>
-          <span v-else-if="session.unsavedCount > 0">
-            <strong>有 {{ session.unsavedCount }} 段文字尚未保存</strong>，请返回「录音转写」处理。
-          </span>
-          <span v-else class="engine-row">
-            <span class="status-dot dot-live" aria-hidden="true"></span>
-            <span>{{ transcribingLabel }}</span>
-          </span>
-          <button class="btn btn-danger btn-small" type="button" @click="app.setView('live')">
-            返回录音处理
-          </button>
-        </div>
+        <template v-if="app.view !== 'live' && (session.unsavedCount > 0 || transcribingLabel)">
+          <div v-if="session.unsavedCount > 0" class="banner banner-danger" role="alert">
+            <span v-if="transcribingLabel">
+              {{ transcribingLabel }}，且有 {{ session.unsavedCount }} 段文字尚未保存
+            </span>
+            <span v-else>
+              <strong>有 {{ session.unsavedCount }} 段文字尚未保存</strong>，请返回「录音转写」处理。
+            </span>
+            <button class="btn btn-danger btn-small" type="button" @click="app.setView('live')">
+              返回录音处理
+            </button>
+          </div>
+          <div v-else class="banner banner-info" role="status">
+            <span class="engine-row">
+              <span class="status-dot dot-live" aria-hidden="true"></span>
+              <span>{{ transcribingLabel }}</span>
+            </span>
+            <button class="btn btn-ghost btn-small" type="button" @click="app.setView('live')">
+              返回录音
+            </button>
+          </div>
+        </template>
       </div>
       <component :is="currentView" />
     </main>

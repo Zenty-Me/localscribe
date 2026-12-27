@@ -20,6 +20,7 @@ import type {
 } from "@/types/protocol";
 import ConfirmOverwriteDialog from "@/components/ConfirmOverwriteDialog.vue";
 import EditConflictDialog from "@/components/EditConflictDialog.vue";
+import AppIcon from "@/components/AppIcon.vue";
 
 type StreamItem =
   | { key: string; kind: "segment"; segment: SegmentRow; seqValue: bigint }
@@ -767,18 +768,7 @@ function dismissConflict(): void {
       </div>
       <div class="unsaved-actions">
         <button class="btn btn-primary" type="button" @click="organizeRecordedSession">
-          <svg
-            class="icon-svg"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.8"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"
-          >
-            <path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2L12 3z" />
-          </svg>
+          <AppIcon name="sparkles" :size="16" />
           AI 整理为笔记
         </button>
         <button class="btn btn-ghost btn-small" type="button" @click="viewRecordedSession">
@@ -803,9 +793,11 @@ function dismissConflict(): void {
             class="btn btn-ghost btn-small"
             type="button"
             :disabled="exportingFormat !== null"
+            :aria-expanded="showExportMenu"
             @click="showExportMenu = !showExportMenu"
           >
-            {{ exportingFormat ? "导出中…" : "导出 ▾" }}
+            {{ exportingFormat ? "导出中…" : "导出" }}
+            <AppIcon v-if="exportingFormat === null" name="chevron-down" :size="14" />
           </button>
           <div v-if="showExportMenu" class="dropdown-menu dropdown-right" role="menu">
             <button
@@ -881,7 +873,7 @@ function dismissConflict(): void {
             <template v-for="item in streamItems" :key="item.key">
               <li
                 v-if="item.kind === 'segment'"
-                class="transcript-row"
+                class="transcript-row live-transcript-row"
                 :class="{ editing: editingId === item.segment.segment_id }"
               >
                 <span class="transcript-ts num">{{ formatTimestamp(item.segment.start_ms) }}</span>

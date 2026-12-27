@@ -20,6 +20,7 @@ export type ToastKind = "info" | "success" | "warning" | "error";
 export interface PendingOrganizeTarget {
   sessionId: string;
   autoGenerate: boolean;
+  targetMode?: "ai" | "transcript";
 }
 
 export interface ToastItem {
@@ -141,8 +142,12 @@ export const useAppStore = defineStore("app", () => {
     view.value = "settings";
   }
 
-  function openSessionForOrganize(sessionId: string, autoGenerate = true): void {
-    pendingOrganize.value = { sessionId, autoGenerate };
+  function openSessionForOrganize(
+    sessionId: string,
+    autoGenerate = true,
+    targetMode?: "ai" | "transcript",
+  ): void {
+    pendingOrganize.value = targetMode ? { sessionId, autoGenerate, targetMode } : { sessionId, autoGenerate };
     view.value = "history";
   }
 

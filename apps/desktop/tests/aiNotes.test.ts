@@ -474,7 +474,7 @@ describe("useAiStore", () => {
     };
     await ai.generateNote({ sessionId: "sess-1", template: "auto" });
     expect(app.toasts[app.toasts.length - 1]).toMatchObject({
-      kind: "info",
+      kind: "warning",
       message: "⚠️ 配图生成失败，已跳过配图：timeout",
     });
     expect(app.toasts.some((t) => t.message === "AI 结构化笔记已生成并保存")).toBe(false);

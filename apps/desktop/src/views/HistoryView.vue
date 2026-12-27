@@ -12,6 +12,7 @@ import {
 } from "@/services/format";
 import type { ExportFormat, SegmentRow, SessionRow } from "@/types/protocol";
 import AiNotePanel from "@/components/AiNotePanel.vue";
+import AppIcon from "@/components/AppIcon.vue";
 import ConfirmDialog from "@/components/ConfirmDialog.vue";
 import ConfirmOverwriteDialog from "@/components/ConfirmOverwriteDialog.vue";
 import EditConflictDialog from "@/components/EditConflictDialog.vue";
@@ -157,6 +158,8 @@ async function consumePendingOrganize(): Promise<boolean> {
     detailMode.value = "ai";
     await nextTick();
     autoStartCounter.value += 1;
+  } else if (pending.targetMode === "transcript") {
+    detailMode.value = "transcript";
   } else {
     const loaded = await ai.loadNotes(pending.sessionId);
     detailMode.value = loaded.length > 0 ? "ai" : "transcript";
@@ -358,7 +361,25 @@ function copySingleSegment(segment: SegmentRow): void {
 
 function handleTopPrimaryAction(): void {
   if (activeNote.value || detailMode.value !== "transcript") return;
+  if (!ai.hasConfiguredProvider) {
+    ai.openConfigModal();
+    return;
+  }
   detailMode.value = "ai";
+  void nextTick(() => {
+    if (!isGeneratingSelected.value) autoStartCounter.value += 1;
+  });
+}
+
+function copyActiveNoteMarkdown(): void {
+  closeAllMenus();
+  const note = activeNote.value;
+  if (!note) return;
+  if (ai.hasUnsavedDraft(note.note_id)) {
+    app.pushToast("有未保存的源码修改，请先保存或取消后再复制笔记", "warning");
+    return;
+  }
+  void copyText(note.markdown, "已复制 AI 笔记 Markdown");
 }
 
 async function exportActiveNoteFile(): Promise<void> {
@@ -579,7 +600,7 @@ async function confirmDelete(): Promise<void> {
             aria-label="清空搜索"
             @click="clearSearch"
           >
-            ×
+            <AppIcon name="x" :size="14" />
           </button>
         </div>
 
@@ -590,7 +611,7 @@ async function confirmDelete(): Promise<void> {
           aria-label="导入视频"
           @click="ai.openImportModal()"
         >
-          +
+          <AppIcon name="video" :size="16" />
         </button>
 
         <div class="menu-anchor" @click.stop>
@@ -599,9 +620,10 @@ async function confirmDelete(): Promise<void> {
             type="button"
             title="管理列表"
             aria-label="管理列表"
+            :aria-expanded="showListMenu"
             @click="showListMenu = !showListMenu; showExportMenu = false; showMoreMenu = false"
           >
-            ⋯
+            <AppIcon name="ellipsis" :size="16" />
           </button>
           <div v-if="showListMenu" class="dropdown-menu dropdown-right" role="menu">
             <button class="dropdown-item" type="button" role="menuitem" @click="toggleBatchMode">
@@ -854,14 +876,24 @@ async function confirmDelete(): Promise<void> {
                 class="btn btn-ghost btn-small"
                 type="button"
                 :disabled="exportingFormat !== null || ai.exportingNote"
+                :aria-expanded="showExportMenu"
                 @click="showExportMenu = !showExportMenu; showExportOriginal = false; showMoreMenu = false; showListMenu = false"
               >
-                导出 ▾
+                导出 <AppIcon name="chevron-down" :size="14" />
               </button>
               <div v-if="showExportMenu" class="dropdown-menu dropdown-right" role="menu">
                 <button
                   v-if="activeNote"
                   class="dropdown-item dropdown-item-strong"
+                  type="button"
+                  role="menuitem"
+                  @click="copyActiveNoteMarkdown"
+                >
+                  复制笔记 Markdown
+                </button>
+                <button
+                  v-if="activeNote"
+                  class="dropdown-item"
                   type="button"
                   role="menuitem"
                   @click="exportActiveNoteFile"
@@ -886,7 +918,11 @@ async function confirmDelete(): Promise<void> {
                   @click="showExportOriginal = !showExportOriginal"
                 >
                   <span>导出原文（Markdown / TXT / JSON / SRT）</span>
-                  <span class="dropdown-caret" aria-hidden="true">{{ showExportOriginal ? "▾" : "▸" }}</span>
+                  <AppIcon
+                    class="dropdown-caret"
+                    :name="showExportOriginal ? 'chevron-down' : 'chevron-right'"
+                    :size="14"
+                  />
                 </button>
                 <div v-if="showExportOriginal" class="dropdown-subgroup" role="group">
                   <button
@@ -909,9 +945,10 @@ async function confirmDelete(): Promise<void> {
                 type="button"
                 title="更多操作"
                 aria-label="更多操作"
+                :aria-expanded="showMoreMenu"
                 @click="showMoreMenu = !showMoreMenu; showExportMenu = false; showListMenu = false"
               >
-                ⋯
+                <AppIcon name="ellipsis" :size="16" />
               </button>
               <div v-if="showMoreMenu" class="dropdown-menu dropdown-right" role="menu">
                 <button class="dropdown-item" type="button" role="menuitem" @click="startRename">
