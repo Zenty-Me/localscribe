@@ -131,6 +131,7 @@ export const useSessionStore = defineStore("session", () => {
   const exporting = ref(false);
   const pendingOverwrite = ref<PendingOverwrite | null>(null);
   const exportFailure = ref<PendingOverwrite | null>(null);
+  const exportFailureError = ref<AppError | null>(null);
   const retrySaveNotice = ref<string | null>(null);
   const editingDraft = ref<LiveEditingDraft | null>(null);
   const editError = ref<string | null>(null);
@@ -180,6 +181,7 @@ export const useSessionStore = defineStore("session", () => {
     currentGeneration.value = null;
     pendingOverwrite.value = null;
     exportFailure.value = null;
+    exportFailureError.value = null;
     retrySaveNotice.value = null;
     stateVersion = 0;
     stateEventVersion = 0;
@@ -958,6 +960,7 @@ export const useSessionStore = defineStore("session", () => {
   async function exportUnsaved(): Promise<ExportOutcome> {
     exporting.value = true;
     exportFailure.value = null;
+    exportFailureError.value = null;
     try {
       let grant: PathGrant | null = null;
       try {
@@ -991,9 +994,7 @@ export const useSessionStore = defineStore("session", () => {
         throw err;
       }
     } catch (e) {
-      const err = toAppError(e);
-      lastError.value = err;
-      throw err;
+      throw e;
     } finally {
       exporting.value = false;
     }
@@ -1006,6 +1007,7 @@ export const useSessionStore = defineStore("session", () => {
   ): Promise<ExportOutcome> {
     exporting.value = true;
     exportFailure.value = null;
+    exportFailureError.value = null;
     const title = safeFileTitle(
       options?.title ?? (sessionId.value === targetSessionId ? session.value?.title : null),
     );
@@ -1049,7 +1051,6 @@ export const useSessionStore = defineStore("session", () => {
         throw err;
       }
     } catch (e) {
-      lastError.value = toAppError(e);
       throw e;
     } finally {
       exporting.value = false;
@@ -1063,6 +1064,7 @@ export const useSessionStore = defineStore("session", () => {
     }
     exporting.value = true;
     exportFailure.value = null;
+    exportFailureError.value = null;
     try {
       let receipt: ExportReceipt;
       if (pending.kind === "session") {
@@ -1093,7 +1095,7 @@ export const useSessionStore = defineStore("session", () => {
         pendingOverwrite.value = null;
       }
       exportFailure.value = pending;
-      lastError.value = err;
+      exportFailureError.value = err;
       throw err;
     } finally {
       exporting.value = false;
@@ -1122,9 +1124,10 @@ export const useSessionStore = defineStore("session", () => {
     if (exporting.value) return;
     pendingOverwrite.value = null;
     exportFailure.value = null;
+    exportFailureError.value = null;
   }
 
-  async function editSegment(segment: SegmentRow, text: string): Promise<EditSegmentOutcome> {
+  async function editSegment(segment: SegmentRow, text: string): Promise<EditSegmentOutcome | null> {
     if (!sessionId.value) {
       throw makeAppError("invalid_state", "session", "当前没有打开的会话");
     }
@@ -1188,6 +1191,7 @@ export const useSessionStore = defineStore("session", () => {
     exporting,
     pendingOverwrite,
     exportFailure,
+    exportFailureError,
     retrySaveNotice,
     editingDraft,
     editError,

@@ -381,7 +381,7 @@ describe("session store synchronization", () => {
     await session.attach(SESSION_ID);
     const result = await session.editSegment(original, "新文本");
 
-    expect(result.outcome).toBe("updated");
+    expect(result!.outcome).toBe("updated");
     expect(session.lastSeq).toBe(5n);
     expect(session.lastAppliedSeq).toBe("8");
   });

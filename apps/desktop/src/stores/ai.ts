@@ -2,7 +2,7 @@ import { computed, ref } from "vue";
 import { defineStore } from "pinia";
 import { ipc } from "@/services/ipc";
 import { summarizeError, toAppError } from "@/services/errors";
-import { toggleMarkdownTask } from "@/services/markdown";
+import { syncActionItemsFromMarkdown, toggleMarkdownTask } from "@/services/markdown";
 import { useAppStore } from "@/stores/app";
 import { useHistoryStore } from "@/stores/history";
 import type {
@@ -238,6 +238,10 @@ export const useAiStore = defineStore("ai", () => {
   const progressMessage = ref<string | null>(null);
   const generateError = ref<AppError | null>(null);
   const generateErrorSessionId = ref<string | null>(null);
+  const cancellingGeneration = ref(false);
+  const cancelGenerationError = ref<string | null>(null);
+  const pendingCancelGenerationBeforeReceipt = ref(false);
+  let generationAttempt = 0;
   const savingNote = ref(false);
   const exportingNote = ref(false);
   const pendingNoteOverwrite = ref<PendingNoteOverwrite | null>(null);
@@ -254,7 +258,7 @@ export const useAiStore = defineStore("ai", () => {
   const lastFailedImportUrl = ref<string | null>(null);
   const cancellingVideoImport = ref(false);
   const cancelImportError = ref<string | null>(null);
-  const importedCookiesBySession = ref<Record<string, string | null>>({});
+  const sessionCookiesBySessionId = ref<Record<string, string | null>>({});
   const visualOptions = ref<NoteVisualOptions>({
     include_keyframes: true,
     include_mermaid: true,
@@ -429,6 +433,17 @@ export const useAiStore = defineStore("ai", () => {
     }
   }
 
+  async function sendCancelGeneration(jobId: string, attempt: number): Promise<void> {
+    try {
+      await ipc().cancelAiNote({ job_id: jobId });
+    } catch {
+      if (attempt !== generationAttempt || !generating.value) return;
+      cancellingGeneration.value = false;
+      cancelGenerationError.value = "未能取消，仍在等待生成结果";
+      useAppStore().pushToast(cancelGenerationError.value, "error");
+    }
+  }
+
   async function generateNote(params: {
     sessionId: string;
     profileId?: string | null;
@@ -460,6 +475,7 @@ export const useAiStore = defineStore("ai", () => {
       return;
     }
 
+    const attempt = ++generationAttempt;
     generating.value = true;
     generatingSessionId.value = params.sessionId;
     currentJobId.value = null;
@@ -467,6 +483,9 @@ export const useAiStore = defineStore("ai", () => {
     progressMessage.value = "正在连接 AI 模型并分析转写内容…";
     generateError.value = null;
     generateErrorSessionId.value = null;
+    cancellingGeneration.value = false;
+    cancelGenerationError.value = null;
+    pendingCancelGenerationBeforeReceipt.value = false;
     let settled = false;
     let lastWarning: string | null = null;
 
@@ -484,6 +503,8 @@ export const useAiStore = defineStore("ai", () => {
           cookies_browser: effectiveCookies,
         },
         (ev) => {
+          if (settled) return;
+          if (attempt !== generationAttempt) return;
           if (currentJobId.value && ev.job_id !== currentJobId.value) return;
           switch (ev.type) {
             case "started":
@@ -504,6 +525,9 @@ export const useAiStore = defineStore("ai", () => {
               currentJobId.value = null;
               progressMessage.value = null;
               streamingMarkdown.value = "";
+              cancellingGeneration.value = false;
+              cancelGenerationError.value = null;
+              pendingCancelGenerationBeforeReceipt.value = false;
               const existing = notesBySession.value[ev.note.session_id] ?? [];
               notesBySession.value = {
                 ...notesBySession.value,
@@ -535,6 +559,9 @@ export const useAiStore = defineStore("ai", () => {
               currentJobId.value = null;
               progressMessage.value = null;
               streamingMarkdown.value = "";
+              cancellingGeneration.value = false;
+              cancelGenerationError.value = null;
+              pendingCancelGenerationBeforeReceipt.value = false;
               useAppStore().pushToast("已取消 AI 整理", "info");
               params.onFinished?.();
               break;
@@ -544,6 +571,9 @@ export const useAiStore = defineStore("ai", () => {
               generatingSessionId.value = null;
               currentJobId.value = null;
               progressMessage.value = null;
+              cancellingGeneration.value = false;
+              cancelGenerationError.value = null;
+              pendingCancelGenerationBeforeReceipt.value = false;
               generateError.value = ev.error;
               generateErrorSessionId.value = params.sessionId;
               useAppStore().pushToast(summarizeError(ev.error).title, "error");
@@ -552,13 +582,23 @@ export const useAiStore = defineStore("ai", () => {
           }
         },
       );
-      if (!settled) currentJobId.value = receipt.job_id;
+      if (!settled && attempt === generationAttempt) {
+        currentJobId.value = receipt.job_id;
+        if (pendingCancelGenerationBeforeReceipt.value) {
+          pendingCancelGenerationBeforeReceipt.value = false;
+          void sendCancelGeneration(receipt.job_id, attempt);
+        }
+      }
     } catch (e) {
+      if (attempt !== generationAttempt) return;
       settled = true;
       generating.value = false;
       generatingSessionId.value = null;
       currentJobId.value = null;
       progressMessage.value = null;
+      cancellingGeneration.value = false;
+      cancelGenerationError.value = null;
+      pendingCancelGenerationBeforeReceipt.value = false;
       generateError.value = toAppError(e);
       generateErrorSessionId.value = params.sessionId;
       useAppStore().pushToast(summarizeError(generateError.value).title, "error");
@@ -567,9 +607,16 @@ export const useAiStore = defineStore("ai", () => {
   }
 
   async function cancelGeneration(): Promise<void> {
-    const jobId = currentJobId.value;
-    if (!jobId) return;
-    await ipc().cancelAiNote({ job_id: jobId });
+    if (!generating.value) return;
+    const attempt = generationAttempt;
+    cancelGenerationError.value = null;
+    if (cancellingGeneration.value) return;
+    cancellingGeneration.value = true;
+    if (!currentJobId.value) {
+      pendingCancelGenerationBeforeReceipt.value = true;
+      return;
+    }
+    await sendCancelGeneration(currentJobId.value, attempt);
   }
 
   async function updateNote(
@@ -598,12 +645,24 @@ export const useAiStore = defineStore("ai", () => {
 
   async function toggleTaskInNote(note: SessionNoteRow, taskIndex: number): Promise<SessionNoteRow> {
     const nextMarkdown = toggleMarkdownTask(note.markdown, taskIndex);
+    const actionItems = syncActionItemsFromMarkdown(
+      nextMarkdown,
+      note.structured?.action_items ?? [],
+    );
     const nextStructured = note.structured
-      ? (JSON.parse(JSON.stringify(note.structured)) as SessionNoteRow["structured"])
-      : null;
-    if (nextStructured && nextStructured.action_items[taskIndex]) {
-      nextStructured.action_items[taskIndex].done = !nextStructured.action_items[taskIndex].done;
-    }
+      ? {
+          ...(JSON.parse(JSON.stringify(note.structured)) as NonNullable<SessionNoteRow["structured"]>),
+          action_items: actionItems,
+        }
+      : actionItems.length > 0
+        ? {
+            scene: null,
+            tags: [],
+            highlights: [],
+            action_items: actionItems,
+            terms: [],
+          }
+        : null;
     return updateNote(note, { markdown: nextMarkdown, structured: nextStructured });
   }
 
@@ -794,8 +853,8 @@ export const useAiStore = defineStore("ai", () => {
               settled = true;
               finishTerminal();
               lastFailedImportUrl.value = null;
-              importedCookiesBySession.value = {
-                ...importedCookiesBySession.value,
+              sessionCookiesBySessionId.value = {
+                ...sessionCookiesBySessionId.value,
                 [ev.session.id]: params.cookiesBrowser ?? null,
               };
               params.onCompleted?.(ev.session, ev.used_subtitles);
@@ -969,7 +1028,7 @@ export const useAiStore = defineStore("ai", () => {
         timestamp_ms: timestampMs,
         caption: caption || "视频关键帧",
         cookies_browser:
-          cookiesBrowser ?? importedCookiesBySession.value[sessionId] ?? null,
+          cookiesBrowser ?? sessionCookiesBySessionId.value[sessionId] ?? null,
       });
       await appendAssetToLatestNote(sessionId, noteId, asset, "已截取视频原画并插入笔记");
       return asset;
@@ -1034,6 +1093,9 @@ export const useAiStore = defineStore("ai", () => {
     progressMessage,
     generateError,
     generateErrorSessionId,
+    cancellingGeneration,
+    cancelGenerationError,
+    pendingCancelGenerationBeforeReceipt,
     savingNote,
     exportingNote,
     pendingNoteOverwrite,
@@ -1047,6 +1109,7 @@ export const useAiStore = defineStore("ai", () => {
     lastFailedImportUrl,
     cancellingVideoImport,
     cancelImportError,
+    sessionCookiesBySessionId,
     visualOptions,
     visualOptionsTouched,
     capturingAsset,

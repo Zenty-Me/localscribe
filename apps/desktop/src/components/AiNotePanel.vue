@@ -5,7 +5,12 @@ import mermaid from "mermaid";
 import AppIcon from "@/components/AppIcon.vue";
 import { AI_TEMPLATE_OPTIONS, useAiStore } from "@/stores/ai";
 import { useAppStore } from "@/stores/app";
-import { parseStrictTimestampMs, renderMarkdown } from "@/services/markdown";
+import {
+  extractMarkdownTasks,
+  parseStrictTimestampMs,
+  renderMarkdown,
+  syncActionItemsFromMarkdown,
+} from "@/services/markdown";
 import { trapFocus } from "@/services/focusTrap";
 import { formatDateTime, formatTimestamp } from "@/services/format";
 import { summarizeError, toAppError } from "@/services/errors";
@@ -45,7 +50,22 @@ const includeAiImages = ref(ai.visualOptions.include_ai_images);
 
 const noteViewMode = ref<"smart" | "source">("smart");
 const deleteNoteConfirm = ref<SessionNoteRow | null>(null);
+const showMoreMenu = ref(false);
+const moreMenuEl = ref<HTMLElement | null>(null);
+const moreButtonEl = ref<HTMLButtonElement | null>(null);
+const reuseSessionCookies = ref(true);
 const insertError = ref<ReturnType<typeof toAppError> | null>(null);
+const sessionCookie = computed<string | null>(
+  () => ai.sessionCookiesBySessionId[props.sessionId] ?? null,
+);
+const sessionCookieLabel = computed<string>(() => {
+  const map: Record<string, string> = {
+    edge: "Microsoft Edge",
+    chrome: "Google Chrome",
+    firefox: "Firefox",
+  };
+  return map[sessionCookie.value ?? ""] ?? sessionCookie.value ?? "";
+});
 type IntelSection = "highlights" | "tasks" | "terms" | "outline";
 const openIntelSection = ref<IntelSection | null>(null);
 const articleEl = ref<HTMLElement | null>(null);
@@ -56,7 +76,7 @@ let lightboxTriggerEl: HTMLElement | null = null;
 
 let unregisterOverlay: (() => void) | null = null;
 watch(
-  () => Boolean(deleteNoteConfirm.value || lightboxImage.value),
+  () => Boolean(deleteNoteConfirm.value || lightboxImage.value || showMoreMenu.value),
   (open) => {
     if (open && unregisterOverlay === null) {
       unregisterOverlay = registerOverlayEscape(() => {
@@ -68,6 +88,10 @@ watch(
           deleteNoteConfirm.value = null;
           return true;
         }
+        if (showMoreMenu.value) {
+          closeMoreMenu(true);
+          return true;
+        }
         return false;
       });
     } else if (!open && unregisterOverlay !== null) {
@@ -77,6 +101,20 @@ watch(
   },
   { immediate: true },
 );
+
+function onDocumentPointerDown(event: PointerEvent): void {
+  if (!showMoreMenu.value) return;
+  const target = event.target as Node | null;
+  if (target && moreMenuEl.value?.contains(target)) return;
+  closeMoreMenu(false);
+}
+
+onMounted(() => {
+  document.addEventListener("pointerdown", onDocumentPointerDown);
+});
+onUnmounted(() => {
+  document.removeEventListener("pointerdown", onDocumentPointerDown);
+});
 
 watch(lightboxImage, async (open) => {
   if (open) {
@@ -316,6 +354,7 @@ watch(
     extraFrameTs.value = "";
     extraPrompt.value = "";
     openIntelSection.value = null;
+    showMoreMenu.value = false;
   },
   { immediate: true },
 );
@@ -337,8 +376,10 @@ watch(
 );
 
 watch(
-  () => [rendered.value.html, noteViewMode.value, isGeneratingHere.value],
-  () => {
+  () => [rendered.value.html, noteViewMode.value, isGeneratingHere.value, ai.savingNote],
+  async () => {
+    await nextTick();
+    syncTaskCheckboxDisabled();
     void renderMermaidDiagrams();
   },
 );
@@ -368,10 +409,18 @@ onMounted(() => {
     if (img.complete && img.naturalWidth > 0) markImageLoaded(img);
   });
   void renderMermaidDiagrams();
+  syncTaskCheckboxDisabled();
   ensureNotesLoaded();
 });
 
-watch(() => props.sessionId, ensureNotesLoaded);
+watch(
+  () => props.sessionId,
+  () => {
+    reuseSessionCookies.value = true;
+    showMoreMenu.value = false;
+    ensureNotesLoaded();
+  },
+);
 
 function templateLabel(t: AiNoteTemplate): string {
   return AI_TEMPLATE_OPTIONS.find((o) => o.value === t)?.label ?? t;
@@ -407,6 +456,8 @@ async function startGenerate(): Promise<void> {
         : ai.activeProfile?.id ?? null,
     template: selectedTemplate.value,
     customInstruction: customInstruction.value,
+    cookiesBrowser:
+      sessionCookie.value && reuseSessionCookies.value ? sessionCookie.value : null,
     visuals: {
       include_keyframes: includeKeyframes.value && Boolean(props.hasVideoSource),
       include_mermaid: includeMermaid.value,
@@ -498,14 +549,59 @@ async function saveSourceEdits(): Promise<void> {
     app.pushToast("笔记内容不能为空", "error");
     return;
   }
+  const submitted = sourceDraft.value;
+  const taskItems = syncActionItemsFromMarkdown(
+    submitted,
+    note.structured?.action_items ?? [],
+  );
+  const nextStructured = note.structured
+    ? { ...note.structured, action_items: taskItems }
+    : taskItems.length > 0
+      ? { scene: null, tags: [], highlights: [], action_items: taskItems, terms: [] }
+      : note.structured;
   try {
-    await ai.updateNote(note, { markdown: sourceDraft.value });
+    await ai.updateNote(note, { markdown: submitted, structured: nextStructured });
+    if (sourceDraft.value !== submitted) {
+      app.pushToast("保存期间内容有新的修改，请再次保存", "warning");
+      return;
+    }
     ai.clearNoteDraft(note.note_id);
     noteViewMode.value = "smart";
     app.pushToast("笔记修改已保存", "success");
   } catch (e) {
     app.pushToast(`保存失败：${toAppError(e).message}`, "error");
   }
+}
+
+function syncTaskCheckboxDisabled(): void {
+  const saving = ai.savingNote;
+  articleEl.value
+    ?.querySelectorAll<HTMLInputElement>('input.md-task-check[data-task-index]')
+    .forEach((checkbox) => {
+      checkbox.disabled = saving;
+    });
+}
+
+function closeMoreMenu(restoreFocus: boolean): void {
+  if (!showMoreMenu.value) return;
+  showMoreMenu.value = false;
+  if (restoreFocus) {
+    void nextTick(() => {
+      const el = moreButtonEl.value;
+      if (el && el.isConnected && !el.disabled) el.focus();
+    });
+  }
+}
+
+function openRegenerateFromMenu(): void {
+  showMoreMenu.value = false;
+  showInsertDrawer.value = false;
+  showRegenerateDrawer.value = true;
+}
+
+function openDeleteFromMenu(): void {
+  showMoreMenu.value = false;
+  deleteNoteConfirm.value = currentNote.value;
 }
 
 function discardSourceEdits(): void {
@@ -636,19 +732,42 @@ async function onMarkdownChange(event: Event): Promise<void> {
   if (!target || !target.matches("[data-task-index]") || !currentNote.value) return;
   const idx = Number.parseInt(target.dataset.taskIndex ?? "", 10);
   if (Number.isNaN(idx)) return;
+  const note = currentNote.value;
+  const savedTask = extractMarkdownTasks(note.markdown)[idx];
+  const previousDone = savedTask?.done ?? note.structured?.action_items?.[idx]?.done ?? !target.checked;
+  if (ai.savingNote) {
+    target.checked = previousDone;
+    target.disabled = true;
+    return;
+  }
+  target.disabled = true;
   try {
-    await ai.toggleTaskInNote(currentNote.value, idx);
+    await ai.toggleTaskInNote(note, idx);
   } catch (e) {
-    app.pushToast(`更新待办失败：${toAppError(e).message}`, "error");
+    target.checked = previousDone;
+    app.pushToast(`更新待办失败：${summarizeError(toAppError(e)).title}`, "error");
+  } finally {
+    syncTaskCheckboxDisabled();
   }
 }
 
-async function toggleStructuredAction(index: number): Promise<void> {
-  if (!currentNote.value) return;
+async function toggleStructuredAction(index: number, event: Event): Promise<void> {
+  const target = event.target as HTMLInputElement | null;
+  if (!currentNote.value || !target) return;
+  const note = currentNote.value;
+  const previousDone = note.structured?.action_items?.[index]?.done ?? !target.checked;
+  if (ai.savingNote) {
+    target.checked = previousDone;
+    return;
+  }
+  target.disabled = true;
   try {
-    await ai.toggleTaskInNote(currentNote.value, index);
+    await ai.toggleTaskInNote(note, index);
   } catch (e) {
-    app.pushToast(`更新待办失败：${toAppError(e).message}`, "error");
+    target.checked = previousDone;
+    app.pushToast(`更新待办失败：${summarizeError(toAppError(e)).title}`, "error");
+  } finally {
+    target.disabled = ai.savingNote;
   }
 }
 
@@ -738,8 +857,22 @@ defineExpose({ startGenerate, currentNote });
             {{ ai.progressMessage ? cleanWarning(ai.progressMessage) : "AI 正在整理结构化笔记…" }}
           </span>
         </div>
-        <button class="btn btn-danger btn-small" type="button" @click="ai.cancelGeneration()">
-          停止生成
+        <button
+          class="btn btn-danger btn-small"
+          type="button"
+          :disabled="ai.cancellingGeneration"
+          @click="ai.cancelGeneration()"
+        >
+          {{ ai.cancellingGeneration ? "正在取消…" : "停止生成" }}
+        </button>
+      </div>
+      <div v-if="ai.cancelGenerationError" class="banner banner-warn ai-banner" role="alert">
+        <span class="banner-message">
+          <AppIcon name="triangle-alert" :size="16" />
+          {{ ai.cancelGenerationError }}
+        </span>
+        <button class="btn btn-ghost btn-small" type="button" @click="ai.cancelGeneration()">
+          重试取消
         </button>
       </div>
       <div
@@ -834,6 +967,14 @@ defineExpose({ startGenerate, currentNote });
                   <span>AI 文生配图{{ ai.config.image_gen?.enabled && imageGenProtocolLabel ? `（${imageGenProtocolLabel}）` : "" }}</span>
                 </label>
               </div>
+              <label
+                v-if="sessionCookie"
+                class="visual-chip"
+                :class="{ active: reuseSessionCookies }"
+              >
+                <input v-model="reuseSessionCookies" type="checkbox" />
+                <span>沿用本次导入的 {{ sessionCookieLabel }} 登录状态</span>
+              </label>
             </template>
           </div>
 
@@ -953,22 +1094,38 @@ defineExpose({ startGenerate, currentNote });
               <AppIcon name="image-plus" :size="14" />
               补图
             </button>
-            <button
-              class="btn btn-ghost btn-small"
-              type="button"
-              :disabled="ai.generating && !isGeneratingHere"
-              :aria-expanded="showRegenerateDrawer"
-              @click="showRegenerateDrawer = !showRegenerateDrawer; showInsertDrawer = false"
-            >
-              {{ showRegenerateDrawer ? "收起" : "重新整理" }}
-            </button>
-            <button
-              class="btn btn-ghost btn-small"
-              type="button"
-              @click="deleteNoteConfirm = currentNote"
-            >
-              删除此版本
-            </button>
+            <div ref="moreMenuEl" class="menu-anchor" @click.stop>
+              <button
+                ref="moreButtonEl"
+                class="btn btn-ghost btn-small"
+                type="button"
+                aria-haspopup="menu"
+                :aria-expanded="showMoreMenu"
+                @click="showMoreMenu = !showMoreMenu"
+              >
+                更多
+                <AppIcon name="ellipsis" :size="14" />
+              </button>
+              <div v-if="showMoreMenu" class="dropdown-menu dropdown-right" role="menu">
+                <button
+                  class="dropdown-item"
+                  type="button"
+                  role="menuitem"
+                  :disabled="ai.generating && !isGeneratingHere"
+                  @click="openRegenerateFromMenu"
+                >
+                  重新整理
+                </button>
+                <button
+                  class="dropdown-item dropdown-item-danger"
+                  type="button"
+                  role="menuitem"
+                  @click="openDeleteFromMenu"
+                >
+                  删除此版本
+                </button>
+              </div>
+            </div>
           </template>
         </div>
       </div>
@@ -1067,6 +1224,14 @@ defineExpose({ startGenerate, currentNote });
           <input :checked="includeAiImages" type="checkbox" @change="onAiImagesToggle" />
           <span>AI 配图</span>
         </label>
+        <label
+          v-if="sessionCookie"
+          class="visual-chip"
+          :class="{ active: reuseSessionCookies }"
+        >
+          <input v-model="reuseSessionCookies" type="checkbox" />
+          <span>沿用 {{ sessionCookieLabel }} 登录状态</span>
+        </label>
         <input
           v-model="customInstruction"
           class="input ai-regen-input"
@@ -1161,7 +1326,8 @@ defineExpose({ startGenerate, currentNote });
                   <input
                     type="checkbox"
                     :checked="item.done"
-                    @change="toggleStructuredAction(idx)"
+                    :disabled="ai.savingNote"
+                    @change="toggleStructuredAction(idx, $event)"
                   />
                   <span>{{ item.text }}</span>
                 </label>
@@ -1233,6 +1399,8 @@ defineExpose({ startGenerate, currentNote });
           class="textarea ai-source-textarea md-source-editor"
           rows="22"
           aria-label="编辑 Markdown 源码"
+          :readonly="ai.savingNote"
+          :aria-busy="ai.savingNote"
         ></textarea>
       </div>
     </div>

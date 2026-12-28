@@ -32,6 +32,29 @@ const draftImageGen = ref<ImageGenConfig>({
 });
 const showKey = ref(false);
 const pickingPreset = ref(false);
+type PresetCategoryKey = "common" | "international" | "aggregator" | "local";
+const activePresetCategory = ref<PresetCategoryKey | null>(null);
+const PRESET_CATEGORIES: ReadonlyArray<{
+  key: PresetCategoryKey;
+  label: string;
+  presetKeys: ReadonlyArray<string>;
+}> = [
+  { key: "common", label: "常用云模型", presetKeys: ["deepseek", "qwen", "kimi", "glm"] },
+  {
+    key: "international",
+    label: "国际主流云",
+    presetKeys: ["openai", "anthropic", "gemini", "doubao"],
+  },
+  { key: "aggregator", label: "聚合与自定义", presetKeys: ["siliconflow", "openrouter", "custom"] },
+  { key: "local", label: "本地模型", presetKeys: ["ollama", "lmstudio"] },
+];
+const activePresets = computed<ReadonlyArray<AiProviderPreset>>(() => {
+  const category = PRESET_CATEGORIES.find((item) => item.key === activePresetCategory.value);
+  if (!category) return [];
+  return category.presetKeys
+    .map((key) => AI_PROVIDER_PRESETS.find((preset) => preset.key === key))
+    .filter((preset): preset is AiProviderPreset => Boolean(preset));
+});
 const confirmRemoveLastId = ref<string | null>(null);
 const confirmDiscardOpen = ref(false);
 const baselineSignature = ref<string | null>(null);
@@ -217,6 +240,7 @@ function initializeDraft(): void {
   const openOnImageTab = ai.configModalInitialTab === "image" && !requestedId;
   editingImageGen.value = openOnImageTab;
   pickingPreset.value = !openOnImageTab && draftProfiles.value.length === 0;
+  activePresetCategory.value = null;
   showKey.value = false;
   confirmRemoveLastId.value = null;
   validationErrors.value = {};
@@ -298,6 +322,7 @@ function beginAddProfile(): void {
   if (ai.configSaving || !canEdit.value) return;
   editingImageGen.value = false;
   pickingPreset.value = true;
+  activePresetCategory.value = null;
   editingId.value = null;
   showKey.value = false;
   confirmRemoveLastId.value = null;
@@ -321,6 +346,7 @@ function addFromPreset(preset: AiProviderPreset): void {
   editingId.value = id;
   if (!activeProfileId.value) activeProfileId.value = id;
   pickingPreset.value = false;
+  activePresetCategory.value = null;
   showKey.value = false;
   ai.clearTestResult();
 }
@@ -688,35 +714,63 @@ async function saveAll(): Promise<void> {
               </template>
 
               <template v-else-if="pickingPreset || !editingProfile">
-                <h3 class="section-title">选择主流模型一键预设</h3>
-                <p class="field-hint">
-                  覆盖全球全部主流 LLM 协议，选择后自动填好接口地址与协议，只需填入 API Key（本地 Ollama 无需 Key）。
-                </p>
-                <div class="preset-grid">
-                  <button
-                    v-for="preset in AI_PROVIDER_PRESETS"
-                    :key="preset.key"
-                    type="button"
-                    class="preset-card"
-                    @click="addFromPreset(preset)"
-                  >
-                    <div class="preset-card-top">
-                      <span class="preset-name">{{ preset.name }}</span>
-                      <span class="badge badge-neutral">
-                        {{
-                          preset.protocol === "anthropic"
-                            ? "Claude"
-                            : preset.protocol === "gemini"
-                              ? "Gemini"
-                              : preset.needsKey
-                                ? "OpenAI 兼容"
-                                : "本地离线"
-                        }}
-                      </span>
-                    </div>
-                    <p class="preset-hint">{{ preset.hint }}</p>
-                  </button>
-                </div>
+                <template v-if="activePresetCategory === null">
+                  <h3 class="section-title">选择模型分类</h3>
+                  <p class="field-hint">
+                    先选分类再挑预设，添加后自动填好接口地址与协议，只需填入 API Key（本地模型无需 Key）。
+                  </p>
+                  <div class="preset-category-grid">
+                    <button
+                      v-for="category in PRESET_CATEGORIES"
+                      :key="category.key"
+                      type="button"
+                      class="preset-card preset-category-card"
+                      @click="activePresetCategory = category.key"
+                    >
+                      <span class="preset-name">{{ category.label }} ({{ category.presetKeys.length }})</span>
+                      <AppIcon name="chevron-right" :size="16" />
+                    </button>
+                  </div>
+                </template>
+                <template v-else>
+                  <div class="editor-head-row">
+                    <h3 class="section-title">
+                      {{ PRESET_CATEGORIES.find((c) => c.key === activePresetCategory)?.label }}
+                    </h3>
+                    <button
+                      class="btn btn-ghost btn-small"
+                      type="button"
+                      @click="activePresetCategory = null"
+                    >
+                      返回分类
+                    </button>
+                  </div>
+                  <div class="preset-grid">
+                    <button
+                      v-for="preset in activePresets"
+                      :key="preset.key"
+                      type="button"
+                      class="preset-card"
+                      @click="addFromPreset(preset)"
+                    >
+                      <div class="preset-card-top">
+                        <span class="preset-name">{{ preset.name }}</span>
+                        <span class="badge badge-neutral">
+                          {{
+                            preset.protocol === "anthropic"
+                              ? "Claude"
+                              : preset.protocol === "gemini"
+                                ? "Gemini"
+                                : preset.needsKey
+                                  ? "OpenAI 兼容"
+                                  : "本地离线"
+                          }}
+                        </span>
+                      </div>
+                      <p class="preset-hint">{{ preset.hint }}</p>
+                    </button>
+                  </div>
+                </template>
               </template>
 
               <template v-else>

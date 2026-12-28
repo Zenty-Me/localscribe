@@ -60,7 +60,10 @@ export const useHistoryStore = defineStore("history", () => {
   let detailToken = 0;
   let listRequestVersion = 0;
 
-  const editor = createSegmentEditor((segment, seq) => applyEditedSegment(segment, seq));
+  const editor = createSegmentEditor(
+    (segment, seq) => applyEditedSegment(segment, seq),
+    () => detailToken,
+  );
 
   function clearDetail(): void {
     snapshotSession.value = null;
@@ -76,12 +79,16 @@ export const useHistoryStore = defineStore("history", () => {
     editor.dismissConflict();
   }
 
-  function applyEditedSegment(segment: SegmentRow, lastSeqStr: string): void {
+  function applyEditedSegment(segment: SegmentRow, lastSeqStr: string): boolean {
+    const activeSession = selectedSessionId.value;
+    if (!activeSession || segment.session_id !== activeSession) return false;
+    const index = segments.value.findIndex(
+      (s) => s.segment_id === segment.segment_id && s.session_id === segment.session_id,
+    );
+    if (index < 0) return false;
     const seq = BigInt(lastSeqStr);
-    const index = segments.value.findIndex((s) => s.segment_id === segment.segment_id);
     const copy = [...segments.value];
-    if (index >= 0) copy[index] = { ...segment };
-    else copy.push({ ...segment });
+    copy[index] = { ...segment };
     segments.value = copy.sort(compareSegments);
     const previous = segmentSeq.value[segment.segment_id];
     segmentSeq.value = {
@@ -91,6 +98,7 @@ export const useHistoryStore = defineStore("history", () => {
     if (seq > detailLastSeq.value) {
       detailLastSeq.value = seq;
     }
+    return true;
   }
 
   async function loadSessions(reset = false): Promise<void> {
@@ -259,7 +267,7 @@ export const useHistoryStore = defineStore("history", () => {
     }
   }
 
-  async function editSegment(segment: SegmentRow, text: string): Promise<EditSegmentOutcome> {
+  async function editSegment(segment: SegmentRow, text: string): Promise<EditSegmentOutcome | null> {
     const id = selectedSessionId.value;
     if (!id) throw makeAppError("invalid_state", "session", "当前没有选中的记录");
     actionError.value = null;
@@ -272,6 +280,8 @@ export const useHistoryStore = defineStore("history", () => {
   ): Promise<EditSegmentOutcome | null> {
     const id = selectedSessionId.value;
     if (!id) throw makeAppError("invalid_state", "session", "当前没有选中的记录");
+    const targetToken = detailToken;
+    const isStale = (): boolean => targetToken !== detailToken || selectedSessionId.value !== id;
     let segment = segments.value.find((s) => s.segment_id === segmentId);
     if (!segment) throw makeAppError("not_found", "session", "未找到要切换修订的段落");
     actionError.value = null;
@@ -285,6 +295,7 @@ export const useHistoryStore = defineStore("history", () => {
           expected_selection_seq: segment.selection_seq,
           op_id: newOpId(),
         });
+        if (isStale()) return null;
         if (outcome.outcome === "updated") {
           applyEditedSegment(outcome.segment, outcome.last_seq);
           return outcome;
@@ -299,11 +310,13 @@ export const useHistoryStore = defineStore("history", () => {
         };
         applyEditedSegment(segment, outcome.conflict.selection_seq);
       } catch (e) {
+        if (isStale()) return null;
         actionError.value = toAppError(e);
         useAppStore().pushToast(`切换修订失败：${actionError.value.message}`, "error");
         return null;
       }
     }
+    if (isStale()) return null;
     actionError.value = makeAppError(
       "conflict",
       "session",

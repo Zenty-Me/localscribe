@@ -609,7 +609,13 @@ async function saveEdit(segment: SegmentRow): Promise<void> {
   session.editError = null;
   try {
     const outcome = await session.editSegment(segment, text);
-    if (outcome.outcome === "updated") {
+    if (outcome?.outcome === "updated") {
+      const current = activeEditingDraft.value;
+      if (current && current.segmentId === segment.segment_id && current.text.trim() !== text) {
+        session.editError = "保存期间内容有新的修改，请再次保存";
+        app.pushToast(session.editError, "warning");
+        return;
+      }
       cancelEdit();
       app.pushToast("段落已保存", "success");
     }
@@ -620,9 +626,16 @@ async function saveEdit(segment: SegmentRow): Promise<void> {
 }
 
 async function saveEditFromLatest(): Promise<void> {
+  const submitted = activeEditingDraft.value?.text ?? "";
   try {
     const outcome = await session.saveEditFromLatest();
     if (outcome && outcome.outcome === "updated") {
+      const current = activeEditingDraft.value;
+      if (current && current.text !== submitted) {
+        session.editError = "保存期间内容有新的修改，请再次保存";
+        app.pushToast(session.editError, "warning");
+        return;
+      }
       cancelEdit();
       app.pushToast("已基于最新版本保存", "success");
     }
@@ -1075,6 +1088,8 @@ function dismissConflict(): void {
                       class="textarea segment-editor"
                       rows="3"
                       aria-label="编辑段落"
+                      :readonly="session.editSaving"
+                      :aria-busy="session.editSaving"
                       @input="onEditInput"
                     ></textarea>
                     <p v-if="session.editError" class="field-hint field-hint-error">

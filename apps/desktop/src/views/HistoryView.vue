@@ -46,6 +46,7 @@ const autoStartCounter = ref(0);
 const highlightedSegmentId = ref<string | null>(null);
 
 const showListMenu = ref(false);
+const listMenuButtonEl = ref<HTMLButtonElement | null>(null);
 const showExportMenu = ref(false);
 const exportButtonEl = ref<HTMLButtonElement | null>(null);
 const moreButtonEl = ref<HTMLButtonElement | null>(null);
@@ -69,7 +70,10 @@ const titleInputEl = ref<HTMLInputElement | null>(null);
 const detailSearch = ref("");
 const editingId = ref<string | null>(null);
 const editText = ref("");
+const editOriginalText = ref("");
 const editError = ref<string | null>(null);
+let editSessionId: string | null = null;
+const editDrafts = new Map<string, string>();
 const switchingRev = ref<number | null>(null);
 const deleteTarget = ref<SessionRow | null>(null);
 const deleteBusy = ref(false);
@@ -145,6 +149,7 @@ watch(
     ) {
       emptyCleanupConfirm.value = null;
       app.pushToast("记录内容已更新，请重新核对", "info");
+      restoreListMenuFocus();
     }
   },
   { deep: true },
@@ -206,7 +211,12 @@ watch(
     detailSearch.value = "";
     highlightedSegmentId.value = null;
     closeAllMenus();
-    cancelEdit();
+    if (previousId && editingId.value && editSessionId === previousId) {
+      stashActiveEdit();
+      clearActiveEdit();
+    } else {
+      cancelEdit();
+    }
   },
   { immediate: true },
 );
@@ -242,6 +252,28 @@ watch(
     if (autoSelectModeAllowed && detailMode.value !== "split") {
       const notesFailed = Boolean(ai.notesErrorBySession[id]);
       detailMode.value = !notesFailed && (loaded.length > 0 || isGeneratingSelected.value) ? "ai" : "transcript";
+    }
+  },
+);
+
+watch(
+  () => [history.selectedSessionId, history.loadingDetail, history.snapshotSession?.id ?? null, history.segments.length] as const,
+  ([id, loading, snapshotId]) => {
+    if (!id || loading || snapshotId !== id || editingId.value) return;
+    const prefix = `${id}:`;
+    for (const [key, text] of editDrafts) {
+      if (!key.startsWith(prefix)) continue;
+      const segmentId = key.slice(prefix.length);
+      const segment = history.segments.find((s) => s.segment_id === segmentId);
+      if (!segment) continue;
+      autoSelectModeAllowed = false;
+      if (detailMode.value === "ai") detailMode.value = "transcript";
+      editingId.value = segmentId;
+      editSessionId = id;
+      editOriginalText.value = segment.text;
+      editText.value = text;
+      editError.value = null;
+      break;
     }
   },
 );
@@ -293,6 +325,8 @@ watch(
 
 function chooseDetailMode(mode: DetailMode): void {
   autoSelectModeAllowed = false;
+  pendingTargetMode = null;
+  pendingTargetSessionId = null;
   detailMode.value = mode;
 }
 
@@ -467,8 +501,17 @@ function askCleanupEmpty(): void {
   };
 }
 
+function restoreListMenuFocus(): void {
+  void nextTick(() => {
+    const el = listMenuButtonEl.value;
+    if (el && el.isConnected && !el.disabled) el.focus();
+  });
+}
+
 function cancelEmptyCleanup(): void {
-  if (!deleteBusy.value) emptyCleanupConfirm.value = null;
+  if (deleteBusy.value) return;
+  emptyCleanupConfirm.value = null;
+  restoreListMenuFocus();
 }
 
 async function confirmEmptyCleanup(): Promise<void> {
@@ -771,18 +814,46 @@ function retryDetail(): void {
   if (id) void history.selectSession(id);
 }
 
+function editDraftKey(sessionId: string, segmentId: string): string {
+  return `${sessionId}:${segmentId}`;
+}
+
+function stashActiveEdit(): void {
+  if (!editingId.value || !editSessionId) return;
+  if (editText.value === editOriginalText.value) return;
+  editDrafts.set(editDraftKey(editSessionId, editingId.value), editText.value);
+}
+
+function clearActiveEdit(): void {
+  editingId.value = null;
+  editText.value = "";
+  editOriginalText.value = "";
+  editError.value = null;
+  editSessionId = null;
+}
+
 function startEdit(segment: SegmentRow): void {
+  const sid = history.selectedSessionId;
+  if (!sid) return;
   autoSelectModeAllowed = false;
+  pendingTargetMode = null;
+  pendingTargetSessionId = null;
+  if (editingId.value === segment.segment_id && editSessionId === sid) return;
+  stashActiveEdit();
+  const key = editDraftKey(sid, segment.segment_id);
   editingId.value = segment.segment_id;
-  editText.value = segment.text;
+  editSessionId = sid;
+  editOriginalText.value = segment.text;
+  editText.value = editDrafts.get(key) ?? segment.text;
   editError.value = null;
   history.clearActionError();
 }
 
 function cancelEdit(): void {
-  editingId.value = null;
-  editText.value = "";
-  editError.value = null;
+  if (editingId.value && editSessionId) {
+    editDrafts.delete(editDraftKey(editSessionId, editingId.value));
+  }
+  clearActiveEdit();
 }
 
 async function saveEdit(segment: SegmentRow): Promise<void> {
@@ -792,10 +863,17 @@ async function saveEdit(segment: SegmentRow): Promise<void> {
     return;
   }
   editError.value = null;
+  const targetSessionId = editSessionId;
   try {
     const outcome = await history.editSegment(segment, text);
-    if (outcome.outcome === "updated") {
-      cancelEdit();
+    if (outcome?.outcome === "updated") {
+      if (editingId.value === segment.segment_id && editText.value.trim() !== text) {
+        editError.value = "保存期间内容有新的修改，请再次保存";
+        app.pushToast(editError.value, "warning");
+        return;
+      }
+      if (targetSessionId) editDrafts.delete(editDraftKey(targetSessionId, segment.segment_id));
+      clearActiveEdit();
       app.pushToast("段落已保存", "success");
     }
   } catch (e) {
@@ -805,10 +883,19 @@ async function saveEdit(segment: SegmentRow): Promise<void> {
 }
 
 async function saveFromLatest(): Promise<void> {
+  const submitted = history.editDraft?.text ?? editText.value;
   try {
     const outcome = await history.saveEditFromLatest();
     if (outcome && outcome.outcome === "updated") {
-      cancelEdit();
+      if (editingId.value && editText.value.trim() !== submitted.trim()) {
+        editError.value = "保存期间内容有新的修改，请再次保存";
+        app.pushToast(editError.value, "warning");
+        return;
+      }
+      if (editingId.value && editSessionId) {
+        editDrafts.delete(editDraftKey(editSessionId, editingId.value));
+      }
+      clearActiveEdit();
       app.pushToast("已基于最新版本保存", "success");
     }
   } catch (e) {
@@ -819,7 +906,10 @@ async function saveFromLatest(): Promise<void> {
 function adoptLatest(): void {
   const draft = history.editDraft;
   history.adoptLatestEdit();
-  if (draft && editingId.value === draft.segment.segment_id) cancelEdit();
+  if (draft && editingId.value === draft.segment.segment_id) {
+    if (editSessionId) editDrafts.delete(editDraftKey(editSessionId, editingId.value));
+    clearActiveEdit();
+  }
   app.pushToast("已采用最新版本", "info");
 }
 
@@ -926,6 +1016,7 @@ async function confirmDelete(): Promise<void> {
 
         <div class="menu-anchor" @click.stop>
           <button
+            ref="listMenuButtonEl"
             class="icon-btn"
             type="button"
             title="管理列表"
@@ -1395,6 +1486,8 @@ async function confirmDelete(): Promise<void> {
                       class="textarea segment-editor"
                       rows="3"
                       aria-label="编辑段落"
+                      :readonly="history.editSaving"
+                      :aria-busy="history.editSaving"
                     ></textarea>
                     <p v-if="editError" class="field-hint field-hint-error">{{ editError }}</p>
                     <div class="segment-actions">

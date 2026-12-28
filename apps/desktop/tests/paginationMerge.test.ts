@@ -75,7 +75,7 @@ describe("pagination merge uses fixed as_of_seq without overwriting newer segmen
       last_seq: "25",
     });
     const edited = await history.editSegment(segA, "新版 A");
-    expect(edited.outcome).toBe("updated");
+    expect(edited!.outcome).toBe("updated");
     expect(history.segments.find((s) => s.segment_id === "seg-a")?.text).toBe("新版 A");
     expect(history.detailLastSeq).toBe(25n);
     expect(history.segmentSeq["seg-a"]).toBe(25n);
@@ -164,7 +164,7 @@ describe("pagination merge uses fixed as_of_seq without overwriting newer segmen
       last_seq: "25",
     });
     const edited = await session.editSegment(segA, "新版 A");
-    expect(edited.outcome).toBe("updated");
+    expect(edited!.outcome).toBe("updated");
     expect(session.segments.find((s) => s.segment_id === "seg-a")?.text).toBe("新版 A");
     expect(session.segmentSeq["seg-a"]).toBe(25n);
     expect(session.historyHighWater).toBe(20n);

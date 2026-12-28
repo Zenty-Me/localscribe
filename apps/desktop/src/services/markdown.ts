@@ -1,3 +1,5 @@
+import type { NoteActionItem } from "@/types/protocol";
+
 export interface OutlineHeading {
   id: string;
   level: number;
@@ -509,4 +511,101 @@ export function toggleMarkdownTask(markdown: string, targetIndex: number): strin
     idx += 1;
   }
   return lines.join("\n");
+}
+
+export interface MarkdownTask {
+  text: string;
+  done: boolean;
+  timestampMs: number | null;
+}
+
+export function extractMarkdownTasks(markdown: string): MarkdownTask[] {
+  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+  const tasks: MarkdownTask[] = [];
+  let inFence = false;
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (line.trim().startsWith("```")) {
+      inFence = !inFence;
+      i += 1;
+      continue;
+    }
+    if (inFence) {
+      i += 1;
+      continue;
+    }
+    const item = line.match(/^(\s*)([-*+]|\d+\.)\s+(.*)$/);
+    if (!item) {
+      i += 1;
+      continue;
+    }
+    const ordered = /^\d+\.$/.test(item[2]);
+    if (ordered) {
+      i += 1;
+      continue;
+    }
+    const task = item[3].match(/^\[([ xX])\]\s+(.*)$/);
+    if (!task) {
+      i += 1;
+      continue;
+    }
+    const parts = [task[2]];
+    let j = i + 1;
+    while (j < lines.length) {
+      const next = lines[j];
+      if (!next.trim()) break;
+      if (/^(\s*)([-*+]|\d+\.)\s+/.test(next)) break;
+      const leading = next.match(/^\s*/)?.[0] ?? "";
+      if (leading.replace(/\t/g, "    ").length >= 2) {
+        parts.push(next.trim());
+        j += 1;
+        continue;
+      }
+      break;
+    }
+    const rawText = joinSoftLines(parts);
+    let timestampMs: number | null = null;
+    const text = rawText
+      .replace(/\[(\d{1,3}:\d{2}(?::\d{2})?)\]/g, (full, ts: string) => {
+        const parsed = parseStrictTimestampMs(ts);
+        if (parsed === null) return full;
+        if (timestampMs === null) timestampMs = parsed;
+        return "";
+      })
+      .replace(/\s+/g, " ")
+      .trim();
+    tasks.push({ text, done: task[1].toLowerCase() === "x", timestampMs });
+    i = j;
+  }
+  return tasks;
+}
+
+export function syncActionItemsFromMarkdown(
+  markdown: string,
+  previous: ReadonlyArray<NoteActionItem> = [],
+): NoteActionItem[] {
+  const tasks = extractMarkdownTasks(markdown);
+  const used = new Set<number>();
+  return tasks.map((task) => {
+    const idx = previous.findIndex(
+      (item, i) => !used.has(i) && item.text.trim() === task.text.trim(),
+    );
+    if (idx >= 0) {
+      used.add(idx);
+      const prev = previous[idx];
+      return {
+        text: task.text,
+        owner: prev.owner ?? null,
+        done: task.done,
+        timestamp_ms: prev.timestamp_ms ?? task.timestampMs,
+      };
+    }
+    return {
+      text: task.text,
+      owner: null,
+      done: task.done,
+      timestamp_ms: task.timestampMs,
+    };
+  });
 }

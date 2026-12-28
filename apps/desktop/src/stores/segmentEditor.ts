@@ -22,15 +22,19 @@ export function newOpId(): string {
 
 export function createSegmentEditor(
   applyUpdated: (segment: SegmentRow, lastSeq: string) => void,
+  currentToken: () => number = () => 0,
 ) {
   const draft = ref<SegmentDraft | null>(null);
   const saving = ref(false);
+  let opSeq = 0;
 
   async function editSegment(
     sessionId: string,
     segment: SegmentRow,
     text: string,
-  ): Promise<EditSegmentOutcome> {
+  ): Promise<EditSegmentOutcome | null> {
+    const token = currentToken();
+    const op = ++opSeq;
     saving.value = true;
     try {
       const outcome = await ipc().editSegment({
@@ -41,6 +45,7 @@ export function createSegmentEditor(
         text,
         op_id: newOpId(),
       });
+      if (token !== currentToken()) return null;
       if (outcome.outcome === "conflict") {
         draft.value = {
           sessionId,
@@ -54,13 +59,15 @@ export function createSegmentEditor(
       }
       return outcome;
     } finally {
-      saving.value = false;
+      if (op === opSeq) saving.value = false;
     }
   }
 
   async function saveFromLatest(): Promise<EditSegmentOutcome | null> {
     const current = draft.value;
     if (!current || !current.conflict) return null;
+    const token = currentToken();
+    const op = ++opSeq;
     saving.value = true;
     try {
       const outcome = await ipc().editSegment({
@@ -71,6 +78,7 @@ export function createSegmentEditor(
         text: current.text,
         op_id: newOpId(),
       });
+      if (token !== currentToken()) return null;
       if (outcome.outcome === "conflict") {
         draft.value = { ...current, conflict: outcome.conflict };
       } else {
@@ -79,7 +87,7 @@ export function createSegmentEditor(
       }
       return outcome;
     } finally {
-      saving.value = false;
+      if (op === opSeq) saving.value = false;
     }
   }
 

@@ -5623,3 +5623,21 @@ html {
     border-color: Highlight;
   }
 }
+
+.preset-category-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.preset-category-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  text-align: left;
+}
+.md-body input.md-task-check:disabled,
+.intel-tasks input[type="checkbox"]:disabled {
+  cursor: default;
+  opacity: 0.65;
+}

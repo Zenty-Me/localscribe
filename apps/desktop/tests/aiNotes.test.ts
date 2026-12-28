@@ -654,7 +654,8 @@ describe("AI note and config components", () => {
     });
     await flushPromises();
     expect(wrapper.text()).not.toContain("文件已存在");
-    await wrapper.findAll("button").find((b) => b.text() === "重新整理")!.trigger("click");
+    await wrapper.findAll("button").find((b) => b.text().includes("更多"))!.trigger("click");
+    await wrapper.findAll(".dropdown-menu button").find((b) => b.text() === "重新整理")!.trigger("click");
     await wrapper.find('select[aria-label="选择 AI 模型"]').setValue("p2");
     await wrapper.findAll("button").find((b) => b.text() === "生成新版本")!.trigger("click");
     await flushPromises();

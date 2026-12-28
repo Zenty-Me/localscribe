@@ -2337,3 +2337,108 @@ fn export_note_encodes_asset_links_and_rejects_missing_assets() {
     assert!(err.message.contains("missing.jpg"), "message: {}", err.message);
     assert!(!missing_path.exists());
 }
+
+#[test]
+fn export_note_never_overwrites_existing_asset_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let storage = SqliteStorage::open(dir.path()).unwrap();
+    create_session(&storage, "s-ov");
+
+    let asset_dir = dir.path().join("assets").join("s-ov");
+    fs::create_dir_all(&asset_dir).unwrap();
+    fs::write(asset_dir.join("frame_1000.jpg"), b"new-bytes").unwrap();
+
+    let old_assets = out.path().join("note_assets");
+    fs::create_dir_all(&old_assets).unwrap();
+    fs::write(old_assets.join("frame_1000.jpg"), b"old-bytes").unwrap();
+
+    storage
+        .save_note(localscribe_protocol::SaveNoteRequest {
+            note_id: "note-ov".into(),
+            session_id: "s-ov".into(),
+            template: localscribe_protocol::AiNoteTemplate::TechVideo,
+            provider_id: "deepseek".into(),
+            model: "deepseek-chat".into(),
+            title: "覆盖测试".into(),
+            summary: "摘要".into(),
+            markdown: "# 覆盖\n\n![图](localscribe-asset://s-ov/frame_1000.jpg)\n".into(),
+            structured: None,
+            custom_instruction: None,
+            source_last_seq: 1,
+        })
+        .unwrap();
+
+    let md_path = out.path().join("note.md");
+    storage
+        .export_note(&localscribe_protocol::ExportNoteRequest {
+            note_id: "note-ov".into(),
+            target_path: md_path.clone(),
+            overwrite_confirmed: false,
+        })
+        .unwrap();
+
+    let exported = fs::read_to_string(&md_path).unwrap();
+    assert!(
+        exported.contains("./note_assets_2/frame_1000.jpg"),
+        "unexpected exported markdown: {exported}"
+    );
+    assert_eq!(
+        fs::read(old_assets.join("frame_1000.jpg")).unwrap(),
+        b"old-bytes"
+    );
+    assert_eq!(
+        fs::read(out.path().join("note_assets_2").join("frame_1000.jpg")).unwrap(),
+        b"new-bytes"
+    );
+}
+
+#[test]
+fn export_note_validates_all_assets_before_touching_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let storage = SqliteStorage::open(dir.path()).unwrap();
+    create_session(&storage, "s-val");
+
+    let asset_dir = dir.path().join("assets").join("s-val");
+    fs::create_dir_all(&asset_dir).unwrap();
+    fs::write(asset_dir.join("frame_1.jpg"), b"first").unwrap();
+
+    let old_assets = out.path().join("note_assets");
+    fs::create_dir_all(&old_assets).unwrap();
+    fs::write(old_assets.join("frame_1000.jpg"), b"old-bytes").unwrap();
+
+    storage
+        .save_note(localscribe_protocol::SaveNoteRequest {
+            note_id: "note-val".into(),
+            session_id: "s-val".into(),
+            template: localscribe_protocol::AiNoteTemplate::TechVideo,
+            provider_id: "deepseek".into(),
+            model: "deepseek-chat".into(),
+            title: "校验测试".into(),
+            summary: "摘要".into(),
+            markdown: "# 校验\n\n![一](localscribe-asset://s-val/frame_1.jpg)\n\n![二](localscribe-asset://s-val/frame_2.jpg)\n".into(),
+            structured: None,
+            custom_instruction: None,
+            source_last_seq: 1,
+        })
+        .unwrap();
+
+    let md_path = out.path().join("note.md");
+    let err = storage
+        .export_note(&localscribe_protocol::ExportNoteRequest {
+            note_id: "note-val".into(),
+            target_path: md_path.clone(),
+            overwrite_confirmed: true,
+        })
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::StorageIoFailed);
+    assert_eq!(err.stage, localscribe_protocol::Stage::Export);
+    assert!(err.message.contains("frame_2.jpg"), "message: {}", err.message);
+    assert_eq!(
+        fs::read(old_assets.join("frame_1000.jpg")).unwrap(),
+        b"old-bytes"
+    );
+    assert!(!out.path().join("note_assets_2").exists());
+    assert!(!md_path.exists());
+}

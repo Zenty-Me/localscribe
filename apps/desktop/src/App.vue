@@ -71,10 +71,21 @@ const backgroundTaskMessage = computed(() => {
     if (ai.cancellingVideoImport) return "正在取消…";
     return ai.importProgressMessage ?? "正在解析视频…";
   }
+  if (ai.cancelGenerationError) return ai.cancelGenerationError;
+  if (ai.cancellingGeneration) return "正在取消…";
   return ai.progressMessage ?? "正在生成笔记…";
 });
-const importCancelFailed = computed(() => ai.importingVideo && Boolean(ai.cancelImportError));
-const importCancelling = computed(() => ai.importingVideo && ai.cancellingVideoImport);
+const taskCancelFailed = computed(() =>
+  ai.importingVideo
+    ? Boolean(ai.cancelImportError)
+    : ai.generating && Boolean(ai.cancelGenerationError),
+);
+const taskCancelling = computed(() =>
+  ai.importingVideo ? ai.cancellingVideoImport : ai.generating && ai.cancellingGeneration,
+);
+const taskCancelLabel = computed(() =>
+  taskCancelling.value ? "正在取消…" : taskCancelFailed.value ? "重试取消" : "取消",
+);
 
 function cancelBackgroundTask(): void {
   if (ai.importingVideo) {
@@ -298,10 +309,10 @@ onUnmounted(() => {
               <button
                 class="btn-link-inline"
                 type="button"
-                :disabled="importCancelling"
+                :disabled="taskCancelling"
                 @click="cancelBackgroundTask"
               >
-                {{ importCancelling ? "正在取消…" : importCancelFailed ? "重试取消" : "取消" }}
+                {{ taskCancelLabel }}
               </button>
             </div>
           </template>

@@ -2985,7 +2985,7 @@ impl StorageHandle for SqliteStorage {
             ));
         }
         let note = self.with_reader(|conn| load_single_note(conn, &req.note_id))?;
-        let mut content = copy_and_rewrite_note_assets(
+        let (mut content, created_asset_dir) = copy_and_rewrite_note_assets(
             &self.data_dir,
             &req.target_path,
             &note.markdown,
@@ -2993,7 +2993,16 @@ impl StorageHandle for SqliteStorage {
         if !content.ends_with('\n') {
             content.push('\n');
         }
-        export::write_atomic(&req.target_path, content.as_bytes(), req.overwrite_confirmed)?;
+        if let Err(err) = export::write_atomic(
+            &req.target_path,
+            content.as_bytes(),
+            req.overwrite_confirmed,
+        ) {
+            if let Some(dir) = created_asset_dir {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            return Err(err);
+        }
         Ok(ExportReceipt {
             path: req.target_path.to_string_lossy().into_owned(),
             format: localscribe_protocol::ExportFormat::Markdown,
@@ -3011,15 +3020,16 @@ impl StorageHandle for SqliteStorage {
 }
 
 /// Copies any `localscribe-asset://<session_id>/<file>` images referenced in `markdown`
-/// into `<target_dir>/<note_stem>_assets/` and rewrites links to relative Markdown paths.
+/// into a freshly created `<target_dir>/<note_stem>_assets[_N]/` directory and rewrites
+/// links to relative Markdown paths. Every reference is validated before any disk write.
 fn copy_and_rewrite_note_assets(
     data_dir: &Path,
     target_md: &Path,
     markdown: &str,
-) -> AppResult<String> {
+) -> AppResult<(String, Option<PathBuf>)> {
     const PREFIX: &str = "localscribe-asset://";
     if !markdown.contains(PREFIX) {
-        return Ok(markdown.to_string());
+        return Ok((markdown.to_string(), None));
     }
     let parent = target_md.parent().unwrap_or_else(|| Path::new("."));
     let stem = target_md
@@ -3027,20 +3037,19 @@ fn copy_and_rewrite_note_assets(
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("note");
-    let asset_folder_name = format!("{stem}_assets");
-    let asset_dest_dir = parent.join(&asset_folder_name);
 
-    let mut out = String::with_capacity(markdown.len());
-    let mut rest = markdown;
-    while let Some(pos) = rest.find(PREFIX) {
-        out.push_str(&rest[..pos]);
-        let after = &rest[pos + PREFIX.len()..];
+    // Pass 1: resolve and validate every asset before creating any directory.
+    let mut refs: Vec<(usize, usize, PathBuf, String)> = Vec::new();
+    let mut search_from = 0;
+    while let Some(offset) = markdown[search_from..].find(PREFIX) {
+        let pos = search_from + offset;
+        let after = &markdown[pos + PREFIX.len()..];
         let end = after
             .find(|c: char| c == ')' || c.is_whitespace() || c == '"' || c == '\'')
             .unwrap_or(after.len());
         let rel = &after[..end];
-        rest = &after[end..];
-
+        let token_end = pos + PREFIX.len() + end;
+        search_from = token_end;
         let src_path = resolve_managed_path(&data_dir.join("assets"), rel)
             .filter(|p| p.is_file())
             .ok_or_else(|| {
@@ -3050,6 +3059,13 @@ fn copy_and_rewrite_note_assets(
                     format!("note asset not found: {rel}"),
                 )
             })?;
+        std::fs::File::open(&src_path).map_err(|e| {
+            AppError::new(
+                ErrorCode::StorageIoFailed,
+                Stage::Export,
+                format!("note asset not readable: {rel}: {e}"),
+            )
+        })?;
         let file_name = src_path
             .file_name()
             .and_then(|n| n.to_str())
@@ -3059,30 +3075,59 @@ fn copy_and_rewrite_note_assets(
                     Stage::Export,
                     format!("invalid note asset file name: {rel}"),
                 )
-            })?;
-        std::fs::create_dir_all(&asset_dest_dir).map_err(|e| {
-            AppError::new(
-                ErrorCode::StorageIoFailed,
-                Stage::Export,
-                format!("create asset export dir {}: {e}", asset_dest_dir.display()),
-            )
-        })?;
+            })?
+            .to_string();
+        refs.push((pos, token_end, src_path, file_name));
+    }
+
+    // Claim an exclusive directory so existing `<stem>_assets` content is never touched.
+    let base_name = format!("{stem}_assets");
+    let mut counter = 1u32;
+    let (asset_folder_name, asset_dest_dir) = loop {
+        let name = if counter == 1 {
+            base_name.clone()
+        } else {
+            format!("{base_name}_{counter}")
+        };
+        let dir = parent.join(&name);
+        match std::fs::create_dir(&dir) {
+            Ok(()) => break (name, dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => counter += 1,
+            Err(e) => {
+                return Err(AppError::new(
+                    ErrorCode::StorageIoFailed,
+                    Stage::Export,
+                    format!("create asset export dir {}: {e}", dir.display()),
+                ));
+            }
+        }
+    };
+
+    for (_, _, src_path, file_name) in &refs {
         let dest_path = asset_dest_dir.join(file_name);
-        std::fs::copy(&src_path, &dest_path).map_err(|e| {
-            AppError::new(
+        if let Err(e) = std::fs::copy(src_path, &dest_path) {
+            let _ = std::fs::remove_dir_all(&asset_dest_dir);
+            return Err(AppError::new(
                 ErrorCode::StorageIoFailed,
                 Stage::Export,
-                format!("copy note asset {rel} to {}: {e}", dest_path.display()),
-            )
-        })?;
+                format!("copy note asset {file_name} to {}: {e}", dest_path.display()),
+            ));
+        }
+    }
+
+    let mut out = String::with_capacity(markdown.len());
+    let mut cursor = 0;
+    for (pos, token_end, _, file_name) in &refs {
+        out.push_str(&markdown[cursor..*pos]);
         out.push_str(&format!(
             "./{}/{}",
             percent_encode_path_segment(&asset_folder_name),
             percent_encode_path_segment(file_name)
         ));
+        cursor = *token_end;
     }
-    out.push_str(rest);
-    Ok(out)
+    out.push_str(&markdown[cursor..]);
+    Ok((out, Some(asset_dest_dir)))
 }
 
 fn percent_encode_path_segment(segment: &str) -> String {

@@ -74,7 +74,7 @@ describe("segment edit conflict flow", () => {
     });
 
     const outcome = await history.editSegment(segment, "我的草稿内容");
-    expect(outcome.outcome).toBe("conflict");
+    expect(outcome!.outcome).toBe("conflict");
     const draft = history.editDraft;
     expect(draft).not.toBeNull();
     if (!draft) throw new Error("expected draft to be preserved");
