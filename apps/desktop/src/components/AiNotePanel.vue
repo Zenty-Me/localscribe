@@ -3,7 +3,11 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { registerOverlayEscape } from "@/services/overlayEscape";
 import mermaid from "mermaid";
 import AppIcon from "@/components/AppIcon.vue";
-import { AI_TEMPLATE_OPTIONS, useAiStore } from "@/stores/ai";
+import {
+  AI_TEMPLATE_OPTIONS,
+  mapActionItemsToMarkdownTasks,
+  useAiStore,
+} from "@/stores/ai";
 import { useAppStore } from "@/stores/app";
 import {
   extractMarkdownTasks,
@@ -53,6 +57,7 @@ const deleteNoteConfirm = ref<SessionNoteRow | null>(null);
 const showMoreMenu = ref(false);
 const moreMenuEl = ref<HTMLElement | null>(null);
 const moreButtonEl = ref<HTMLButtonElement | null>(null);
+const panelEl = ref<HTMLElement | null>(null);
 const reuseSessionCookies = ref(true);
 const insertError = ref<ReturnType<typeof toAppError> | null>(null);
 const sessionCookie = computed<string | null>(
@@ -76,7 +81,13 @@ let lightboxTriggerEl: HTMLElement | null = null;
 
 let unregisterOverlay: (() => void) | null = null;
 watch(
-  () => Boolean(deleteNoteConfirm.value || lightboxImage.value || showMoreMenu.value),
+  () =>
+    Boolean(
+      deleteNoteConfirm.value ||
+        lightboxImage.value ||
+        showMoreMenu.value ||
+        showRegenerateDrawer.value,
+    ),
   (open) => {
     if (open && unregisterOverlay === null) {
       unregisterOverlay = registerOverlayEscape(() => {
@@ -90,6 +101,10 @@ watch(
         }
         if (showMoreMenu.value) {
           closeMoreMenu(true);
+          return true;
+        }
+        if (showRegenerateDrawer.value) {
+          closeRegenerateDrawer(true);
           return true;
         }
         return false;
@@ -286,6 +301,20 @@ const deleteNoteMessage = computed(() => {
 const isCapturingThisNote = computed(
   () => Boolean(currentNote.value && ai.capturingAssetTask?.noteId === currentNote.value.note_id),
 );
+const taskCheckLockReason = computed<string | null>(() => {
+  if (sourceDirty.value) return "有未保存的源码修改，请先保存或取消后再勾选待办";
+  if (isCapturingThisNote.value) return "正在为当前笔记补图，完成后可勾选待办";
+  return null;
+});
+const taskCheckboxDisabled = computed(
+  () => ai.savingNote || taskCheckLockReason.value !== null,
+);
+const actionTaskMapping = computed<Array<number | null>>(() => {
+  const note = currentNote.value;
+  if (!note?.structured) return [];
+  return mapActionItemsToMarkdownTasks(note.markdown, note.structured.action_items);
+});
+
 const frameCapturing = computed(
   () => isCapturingThisNote.value && ai.capturingAssetTask?.kind === "frame",
 );
@@ -376,7 +405,14 @@ watch(
 );
 
 watch(
-  () => [rendered.value.html, noteViewMode.value, isGeneratingHere.value, ai.savingNote],
+  () => [
+    rendered.value.html,
+    noteViewMode.value,
+    isGeneratingHere.value,
+    ai.savingNote,
+    sourceDirty.value,
+    isCapturingThisNote.value,
+  ],
   async () => {
     await nextTick();
     syncTaskCheckboxDisabled();
@@ -549,6 +585,7 @@ async function saveSourceEdits(): Promise<void> {
     app.pushToast("笔记内容不能为空", "error");
     return;
   }
+  const submittedNoteId = note.note_id;
   const submitted = sourceDraft.value;
   const taskItems = syncActionItemsFromMarkdown(
     submitted,
@@ -561,24 +598,27 @@ async function saveSourceEdits(): Promise<void> {
       : note.structured;
   try {
     await ai.updateNote(note, { markdown: submitted, structured: nextStructured });
-    if (sourceDraft.value !== submitted) {
+    const latestDraft = ai.draftForNote(submittedNoteId);
+    if (latestDraft && latestDraft.markdown !== submitted) {
       app.pushToast("保存期间内容有新的修改，请再次保存", "warning");
       return;
     }
-    ai.clearNoteDraft(note.note_id);
-    noteViewMode.value = "smart";
-    app.pushToast("笔记修改已保存", "success");
+    ai.clearNoteDraft(submittedNoteId);
+    if (currentNote.value?.note_id === submittedNoteId) {
+      noteViewMode.value = "smart";
+      app.pushToast("笔记修改已保存", "success");
+    }
   } catch (e) {
     app.pushToast(`保存失败：${toAppError(e).message}`, "error");
   }
 }
 
 function syncTaskCheckboxDisabled(): void {
-  const saving = ai.savingNote;
+  const disabled = taskCheckboxDisabled.value;
   articleEl.value
     ?.querySelectorAll<HTMLInputElement>('input.md-task-check[data-task-index]')
     .forEach((checkbox) => {
-      checkbox.disabled = saving;
+      checkbox.disabled = disabled;
     });
 }
 
@@ -593,16 +633,43 @@ function closeMoreMenu(restoreFocus: boolean): void {
   }
 }
 
+function closeRegenerateDrawer(restoreFocus: boolean): void {
+  if (!showRegenerateDrawer.value) return;
+  showRegenerateDrawer.value = false;
+  if (restoreFocus) {
+    void nextTick(() => {
+      const el = moreButtonEl.value;
+      if (el && el.isConnected && !el.disabled) {
+        el.focus();
+      } else {
+        panelEl.value?.focus();
+      }
+    });
+  }
+}
+
 function openRegenerateFromMenu(): void {
   showMoreMenu.value = false;
   showInsertDrawer.value = false;
-  showRegenerateDrawer.value = true;
+  showRegenerateDrawer.value = !showRegenerateDrawer.value;
 }
 
 function openDeleteFromMenu(): void {
   showMoreMenu.value = false;
   deleteNoteConfirm.value = currentNote.value;
 }
+
+watch(deleteNoteConfirm, (open, previous) => {
+  if (!previous || open) return;
+  void nextTick(() => {
+    const el = moreButtonEl.value;
+    if (el && el.isConnected && !el.disabled) {
+      el.focus();
+    } else {
+      panelEl.value?.focus();
+    }
+  });
+});
 
 function discardSourceEdits(): void {
   if (currentNote.value) ai.clearNoteDraft(currentNote.value.note_id);
@@ -735,9 +802,11 @@ async function onMarkdownChange(event: Event): Promise<void> {
   const note = currentNote.value;
   const savedTask = extractMarkdownTasks(note.markdown)[idx];
   const previousDone = savedTask?.done ?? note.structured?.action_items?.[idx]?.done ?? !target.checked;
-  if (ai.savingNote) {
+  const lockReason = taskCheckLockReason.value;
+  if (ai.savingNote || lockReason) {
     target.checked = previousDone;
     target.disabled = true;
+    if (lockReason) app.pushToast(lockReason, "warning");
     return;
   }
   target.disabled = true;
@@ -756,18 +825,28 @@ async function toggleStructuredAction(index: number, event: Event): Promise<void
   if (!currentNote.value || !target) return;
   const note = currentNote.value;
   const previousDone = note.structured?.action_items?.[index]?.done ?? !target.checked;
-  if (ai.savingNote) {
+  const lockReason = taskCheckLockReason.value;
+  if (ai.savingNote || lockReason) {
     target.checked = previousDone;
+    if (lockReason) app.pushToast(lockReason, "warning");
+    return;
+  }
+  const taskIndex = actionTaskMapping.value[index];
+  if (taskIndex === null || taskIndex === undefined) {
+    target.checked = previousDone;
+    target.disabled = true;
+    app.pushToast("无法确认该待办对应正文中的任务，请在源码中修改", "warning");
     return;
   }
   target.disabled = true;
   try {
-    await ai.toggleTaskInNote(note, index);
+    await ai.toggleActionItemInNote(note, index);
   } catch (e) {
     target.checked = previousDone;
     app.pushToast(`更新待办失败：${summarizeError(toAppError(e)).title}`, "error");
   } finally {
-    target.disabled = ai.savingNote;
+    target.disabled = taskCheckboxDisabled.value || actionTaskMapping.value[index] === null;
+    syncTaskCheckboxDisabled();
   }
 }
 
@@ -792,9 +871,11 @@ defineExpose({ startGenerate, currentNote });
 
 <template>
   <section
+    ref="panelEl"
     class="ai-note-panel ai-note-surface"
     :class="{ 'is-source-mode': noteViewMode === 'source' && !!currentNote }"
     aria-label="AI 结构化笔记"
+    tabindex="-1"
   >
     <div v-if="visibleGenerateError && generateErrorSummary" class="banner banner-danger ai-banner" role="alert">
       <span class="banner-message">
@@ -1246,10 +1327,20 @@ defineExpose({ startGenerate, currentNote });
         >
           生成新版本
         </button>
+        <button
+          class="btn btn-ghost btn-small"
+          type="button"
+          @click="closeRegenerateDrawer(true)"
+        >
+          收起
+        </button>
       </div>
 
       <!-- Smart Editorial Reading View -->
       <template v-if="noteViewMode === 'smart'">
+        <p v-if="taskCheckLockReason" class="field-hint ai-task-lock-hint" role="status">
+          {{ taskCheckLockReason }}
+        </p>
         <div class="intel-dashboard">
           <div v-if="currentNote.summary" class="intel-tldr">
             <span class="intel-summary-label">摘要</span>
@@ -1326,10 +1417,16 @@ defineExpose({ startGenerate, currentNote });
                   <input
                     type="checkbox"
                     :checked="item.done"
-                    :disabled="ai.savingNote"
+                    :disabled="taskCheckboxDisabled || actionTaskMapping[idx] === null"
                     @change="toggleStructuredAction(idx, $event)"
                   />
                   <span>{{ item.text }}</span>
+                  <span
+                    v-if="actionTaskMapping[idx] === null"
+                    class="field-hint intel-task-unmatched"
+                  >
+                    无法对应正文任务
+                  </span>
                 </label>
                 <button
                   v-if="item.timestamp_ms !== null && item.timestamp_ms !== undefined"

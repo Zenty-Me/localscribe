@@ -103,7 +103,7 @@ async function retryLocation(): Promise<void> {
 }
 
 const failureDetail = computed(() => {
-  const err = session.exportFailureError ?? session.lastError;
+  const err = session.exportFailureError;
   return err ? summarizeError(toAppError(err)).detail : "";
 });
 

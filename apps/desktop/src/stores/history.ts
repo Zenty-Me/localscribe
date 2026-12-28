@@ -17,6 +17,16 @@ import type {
 const LIST_LIMIT = 30;
 const SNAPSHOT_LIMIT = 200;
 
+export interface SegmentEditDraft {
+  text: string;
+  baseRev: number;
+  expectedSelectionSeq: string;
+}
+
+export function segmentDraftKey(sessionId: string, segmentId: string): string {
+  return `${sessionId}:${segmentId}`;
+}
+
 function compareSegments(a: SegmentRow, b: SegmentRow): number {
   if (a.start_ms !== b.start_ms) return a.start_ms - b.start_ms;
   const ca = BigInt(a.created_seq);
@@ -52,6 +62,7 @@ export const useHistoryStore = defineStore("history", () => {
   const deleting = ref(false);
   const deletingSessionId = ref<string | null>(null);
 
+  const segmentDrafts = ref<Record<string, SegmentEditDraft>>({});
   const revisions = ref<RevisionRow[]>([]);
   const revisionsSegmentId = ref<string | null>(null);
   const revisionsLoading = ref(false);
@@ -267,11 +278,58 @@ export const useHistoryStore = defineStore("history", () => {
     }
   }
 
-  async function editSegment(segment: SegmentRow, text: string): Promise<EditSegmentOutcome | null> {
+  function getSegmentDraft(sessionId: string, segmentId: string): SegmentEditDraft | null {
+    return segmentDrafts.value[segmentDraftKey(sessionId, segmentId)] ?? null;
+  }
+
+  function setSegmentDraft(sessionId: string, segment: SegmentRow, text: string): void {
+    const key = segmentDraftKey(sessionId, segment.segment_id);
+    if (text === segment.text) {
+      if (key in segmentDrafts.value) {
+        const next = { ...segmentDrafts.value };
+        delete next[key];
+        segmentDrafts.value = next;
+      }
+      return;
+    }
+    const existing = segmentDrafts.value[key];
+    segmentDrafts.value = {
+      ...segmentDrafts.value,
+      [key]: {
+        text,
+        baseRev: existing?.baseRev ?? segment.selected_rev,
+        expectedSelectionSeq: existing?.expectedSelectionSeq ?? segment.selection_seq,
+      },
+    };
+  }
+
+  function deleteSegmentDraft(sessionId: string, segmentId: string): void {
+    const key = segmentDraftKey(sessionId, segmentId);
+    if (!(key in segmentDrafts.value)) return;
+    const next = { ...segmentDrafts.value };
+    delete next[key];
+    segmentDrafts.value = next;
+  }
+
+  function clearSessionSegmentDrafts(sessionId: string): void {
+    const prefix = `${sessionId}:`;
+    const next = Object.fromEntries(
+      Object.entries(segmentDrafts.value).filter(([key]) => !key.startsWith(prefix)),
+    );
+    if (Object.keys(next).length !== Object.keys(segmentDrafts.value).length) {
+      segmentDrafts.value = next;
+    }
+  }
+
+  async function editSegment(
+    segment: SegmentRow,
+    text: string,
+    base?: { baseRev: number; expectedSelectionSeq: string },
+  ): Promise<EditSegmentOutcome | null> {
     const id = selectedSessionId.value;
     if (!id) throw makeAppError("invalid_state", "session", "当前没有选中的记录");
     actionError.value = null;
-    return editor.editSegment(id, segment, text);
+    return editor.editSegment(id, segment, text, base);
   }
 
   async function selectRevision(
@@ -363,6 +421,7 @@ export const useHistoryStore = defineStore("history", () => {
         expected_last_seq: expectedLastSeq ?? null,
       });
       sessions.value = sessions.value.filter((s) => s.id !== id);
+      clearSessionSegmentDrafts(id);
       if (selectedSessionId.value === id) {
         detailToken += 1;
         selectedSessionId.value = null;
@@ -407,6 +466,7 @@ export const useHistoryStore = defineStore("history", () => {
       }
       if (deletedSet.size > 0) {
         sessions.value = sessions.value.filter((s) => !deletedSet.has(s.id));
+        for (const id of deletedSet) clearSessionSegmentDrafts(id);
         if (selectedSessionId.value && deletedSet.has(selectedSessionId.value)) {
           detailToken += 1;
           selectedSessionId.value = null;
@@ -450,6 +510,7 @@ export const useHistoryStore = defineStore("history", () => {
     actionError,
     deleting,
     deletingSessionId,
+    segmentDrafts,
     revisions,
     revisionsSegmentId,
     revisionsLoading,
@@ -464,6 +525,9 @@ export const useHistoryStore = defineStore("history", () => {
     loadOlderSegments,
     loadAllSegmentsForSelected,
     editSegment,
+    getSegmentDraft,
+    setSegmentDraft,
+    deleteSegmentDraft,
     saveEditFromLatest: editor.saveFromLatest,
     adoptLatestEdit: editor.adoptLatest,
     dismissEditConflict: editor.dismissConflict,

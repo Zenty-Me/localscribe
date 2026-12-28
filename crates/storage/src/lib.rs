@@ -1,6 +1,7 @@
 mod export;
 
 use std::{
+    collections::{HashMap, HashSet},
     fs::{File, OpenOptions},
     path::{Component, Path, PathBuf},
     sync::Mutex,
@@ -3040,6 +3041,8 @@ fn copy_and_rewrite_note_assets(
 
     // Pass 1: resolve and validate every asset before creating any directory.
     let mut refs: Vec<(usize, usize, PathBuf, String)> = Vec::new();
+    let mut src_to_dest: HashMap<PathBuf, String> = HashMap::new();
+    let mut used_dest_names: HashSet<String> = HashSet::new();
     let mut search_from = 0;
     while let Some(offset) = markdown[search_from..].find(PREFIX) {
         let pos = search_from + offset;
@@ -3077,7 +3080,35 @@ fn copy_and_rewrite_note_assets(
                 )
             })?
             .to_string();
-        refs.push((pos, token_end, src_path, file_name));
+        let dest_file_name = if let Some(existing) = src_to_dest.get(&src_path) {
+            existing.clone()
+        } else {
+            let dest = if used_dest_names.contains(&file_name) {
+                let path = Path::new(&file_name);
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&file_name);
+                let extension = path.extension().and_then(|e| e.to_str());
+                let mut suffix = 2u32;
+                loop {
+                    let candidate = match extension {
+                        Some(ext) => format!("{stem}_{suffix}.{ext}"),
+                        None => format!("{stem}_{suffix}"),
+                    };
+                    if !used_dest_names.contains(&candidate) {
+                        break candidate;
+                    }
+                    suffix += 1;
+                }
+            } else {
+                file_name.clone()
+            };
+            used_dest_names.insert(dest.clone());
+            src_to_dest.insert(src_path.clone(), dest.clone());
+            dest
+        };
+        refs.push((pos, token_end, src_path, dest_file_name));
     }
 
     // Claim an exclusive directory so existing `<stem>_assets` content is never touched.
@@ -3103,7 +3134,7 @@ fn copy_and_rewrite_note_assets(
         }
     };
 
-    for (_, _, src_path, file_name) in &refs {
+    for (src_path, file_name) in &src_to_dest {
         let dest_path = asset_dest_dir.join(file_name);
         if let Err(e) = std::fs::copy(src_path, &dest_path) {
             let _ = std::fs::remove_dir_all(&asset_dest_dir);

@@ -957,29 +957,51 @@ export const useSessionStore = defineStore("session", () => {
     }
   }
 
-  async function exportUnsaved(): Promise<ExportOutcome> {
+  async function exportUnsaved(options?: {
+    preserveFailure?: PendingOverwrite;
+  }): Promise<ExportOutcome> {
+    const previousFailure = options?.preserveFailure ?? null;
     exporting.value = true;
-    exportFailure.value = null;
-    exportFailureError.value = null;
+    if (!previousFailure) {
+      exportFailure.value = null;
+      exportFailureError.value = null;
+    }
+    let grant: PathGrant | null = null;
     try {
-      let grant: PathGrant | null = null;
       try {
         grant = await ipc().pickExportTarget({ format: "txt", default_name: "未保存转写.txt" });
       } catch (e) {
-        if (toAppError(e).code === "cancelled") return { status: "cancelled" };
-        throw e;
+        const err = toAppError(e);
+        if (err.code === "cancelled") {
+          exportFailure.value = null;
+          exportFailureError.value = null;
+          return { status: "cancelled" };
+        }
+        if (previousFailure) {
+          exportFailure.value = previousFailure;
+          exportFailureError.value = err;
+        }
+        throw err;
       }
-      if (!grant) return { status: "cancelled" };
+      if (!grant) {
+        exportFailure.value = null;
+        exportFailureError.value = null;
+        return { status: "cancelled" };
+      }
       try {
         const receipt = await ipc().exportUnsaved({
           grant_id: grant.grant_id,
           overwrite_confirmed: false,
         });
+        exportFailure.value = null;
+        exportFailureError.value = null;
         useAppStore().pushToast(`未保存文字已导出：${receipt.path}`, "success");
         return { status: "exported", receipt };
       } catch (e) {
         const err = toAppError(e);
         if (err.code === "export_target_exists") {
+          exportFailure.value = null;
+          exportFailureError.value = null;
           pendingOverwrite.value = {
             kind: "unsaved",
             format: "txt",
@@ -991,10 +1013,20 @@ export const useSessionStore = defineStore("session", () => {
           };
           return { status: "needs_overwrite", grant };
         }
+        if (previousFailure) {
+          exportFailure.value = {
+            kind: "unsaved",
+            format: "txt",
+            grant,
+            sessionId: null,
+            expectedLastSeq: null,
+            title: "未保存转写",
+            fileName: fileNameOf(grant.display_name),
+          };
+          exportFailureError.value = err;
+        }
         throw err;
       }
-    } catch (e) {
-      throw e;
     } finally {
       exporting.value = false;
     }
@@ -1003,27 +1035,47 @@ export const useSessionStore = defineStore("session", () => {
   async function exportSession(
     targetSessionId: string,
     format: ExportFormat,
-    options?: { title?: string | null; expectedLastSeq?: string | null },
+    options?: {
+      title?: string | null;
+      expectedLastSeq?: string | null;
+      preserveFailure?: PendingOverwrite;
+    },
   ): Promise<ExportOutcome> {
+    const previousFailure = options?.preserveFailure ?? null;
     exporting.value = true;
-    exportFailure.value = null;
-    exportFailureError.value = null;
+    if (!previousFailure) {
+      exportFailure.value = null;
+      exportFailureError.value = null;
+    }
     const title = safeFileTitle(
       options?.title ?? (sessionId.value === targetSessionId ? session.value?.title : null),
     );
     const expectedLastSeq = options?.expectedLastSeq ?? null;
+    let grant: PathGrant | null = null;
     try {
-      let grant: PathGrant | null = null;
       try {
         grant = await ipc().pickExportTarget({
           format,
           default_name: `${title}.${EXPORT_EXTENSIONS[format]}`,
         });
       } catch (e) {
-        if (toAppError(e).code === "cancelled") return { status: "cancelled" };
-        throw e;
+        const err = toAppError(e);
+        if (err.code === "cancelled") {
+          exportFailure.value = null;
+          exportFailureError.value = null;
+          return { status: "cancelled" };
+        }
+        if (previousFailure) {
+          exportFailure.value = previousFailure;
+          exportFailureError.value = err;
+        }
+        throw err;
       }
-      if (!grant) return { status: "cancelled" };
+      if (!grant) {
+        exportFailure.value = null;
+        exportFailureError.value = null;
+        return { status: "cancelled" };
+      }
       try {
         const receipt = await ipc().exportSession({
           session_id: targetSessionId,
@@ -1032,11 +1084,15 @@ export const useSessionStore = defineStore("session", () => {
           expected_last_seq: expectedLastSeq,
           overwrite_confirmed: false,
         });
+        exportFailure.value = null;
+        exportFailureError.value = null;
         useAppStore().pushToast(`已导出到 ${receipt.path}`, "success");
         return { status: "exported", receipt };
       } catch (e) {
         const err = toAppError(e);
         if (err.code === "export_target_exists") {
+          exportFailure.value = null;
+          exportFailureError.value = null;
           pendingOverwrite.value = {
             kind: "session",
             format,
@@ -1048,10 +1104,20 @@ export const useSessionStore = defineStore("session", () => {
           };
           return { status: "needs_overwrite", grant };
         }
+        if (previousFailure) {
+          exportFailure.value = {
+            kind: "session",
+            format,
+            grant,
+            sessionId: targetSessionId,
+            expectedLastSeq,
+            title,
+            fileName: fileNameOf(grant.display_name),
+          };
+          exportFailureError.value = err;
+        }
         throw err;
       }
-    } catch (e) {
-      throw e;
     } finally {
       exporting.value = false;
     }
@@ -1105,18 +1171,18 @@ export const useSessionStore = defineStore("session", () => {
   async function retryChooseExportLocation(): Promise<void> {
     const failed = exportFailure.value;
     if (!failed || exporting.value) return;
-    exportFailure.value = null;
     try {
       if (failed.kind === "session" && failed.sessionId) {
         await exportSession(failed.sessionId, failed.format, {
           title: failed.title,
           expectedLastSeq: failed.expectedLastSeq,
+          preserveFailure: failed,
         });
       } else {
-        await exportUnsaved();
+        await exportUnsaved({ preserveFailure: failed });
       }
     } catch {
-      // Store and dialog keep the latest failure details.
+      // Export helpers record the latest failure for the retry dialog.
     }
   }
 

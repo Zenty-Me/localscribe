@@ -2339,6 +2339,71 @@ fn export_note_encodes_asset_links_and_rejects_missing_assets() {
 }
 
 #[test]
+fn export_note_keeps_distinct_files_for_same_named_images() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let storage = SqliteStorage::open(dir.path()).unwrap();
+    create_session(&storage, "sess-a");
+    create_session(&storage, "sess-b");
+
+    for (session, bytes) in [
+        ("sess-a", b"bytes-from-a".as_slice()),
+        ("sess-b", b"bytes-from-b".as_slice()),
+    ] {
+        let asset_dir = dir.path().join("assets").join(session);
+        fs::create_dir_all(&asset_dir).unwrap();
+        fs::write(asset_dir.join("frame_1000.jpg"), bytes).unwrap();
+    }
+
+    storage
+        .save_note(localscribe_protocol::SaveNoteRequest {
+            note_id: "note-dup-name".into(),
+            session_id: "sess-a".into(),
+            template: localscribe_protocol::AiNoteTemplate::TechVideo,
+            provider_id: "deepseek".into(),
+            model: "deepseek-chat".into(),
+            title: "同名图片".into(),
+            summary: "摘要".into(),
+            markdown: "# 同名图片\n\n![A](localscribe-asset://sess-a/frame_1000.jpg)\n\n![B](localscribe-asset://sess-b/frame_1000.jpg)\n".into(),
+            structured: None,
+            custom_instruction: None,
+            source_last_seq: 1,
+        })
+        .unwrap();
+
+    let md_path = out.path().join("note.md");
+    storage
+        .export_note(&localscribe_protocol::ExportNoteRequest {
+            note_id: "note-dup-name".into(),
+            target_path: md_path.clone(),
+            overwrite_confirmed: false,
+        })
+        .unwrap();
+
+    let exported = fs::read_to_string(&md_path).unwrap();
+    let line_a = exported.lines().find(|l| l.contains("![A]")).unwrap();
+    let line_b = exported.lines().find(|l| l.contains("![B]")).unwrap();
+    assert!(
+        line_a.contains("(./note_assets/frame_1000.jpg)"),
+        "unexpected line A: {line_a}"
+    );
+    assert!(
+        line_b.contains("(./note_assets/frame_1000_2.jpg)"),
+        "unexpected line B: {line_b}"
+    );
+    let asset_dir = out.path().join("note_assets");
+    assert_eq!(fs::read_dir(&asset_dir).unwrap().count(), 2);
+    assert_eq!(
+        fs::read(asset_dir.join("frame_1000.jpg")).unwrap(),
+        b"bytes-from-a"
+    );
+    assert_eq!(
+        fs::read(asset_dir.join("frame_1000_2.jpg")).unwrap(),
+        b"bytes-from-b"
+    );
+}
+
+#[test]
 fn export_note_never_overwrites_existing_asset_dir() {
     let dir = tempfile::tempdir().unwrap();
     let out = tempfile::tempdir().unwrap();

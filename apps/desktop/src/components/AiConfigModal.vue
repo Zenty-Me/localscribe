@@ -66,6 +66,8 @@ interface ProfileFieldErrors {
 const validationErrors = ref<Record<string, ProfileFieldErrors>>({});
 const modalEl = ref<HTMLElement | null>(null);
 const closeButtonEl = ref<HTMLButtonElement | null>(null);
+const presetCategoryGridEl = ref<HTMLElement | null>(null);
+const presetGridEl = ref<HTMLElement | null>(null);
 let previouslyFocused: HTMLElement | null = null;
 let unregisterOverlay: (() => void) | null = null;
 
@@ -329,7 +331,23 @@ function beginAddProfile(): void {
   ai.clearTestResult();
 }
 
-function addFromPreset(preset: AiProviderPreset): void {
+async function enterPresetCategory(key: PresetCategoryKey): Promise<void> {
+  activePresetCategory.value = key;
+  await nextTick();
+  presetGridEl.value?.querySelector<HTMLElement>(".preset-card")?.focus();
+}
+
+async function backToPresetCategories(): Promise<void> {
+  const previous = activePresetCategory.value;
+  activePresetCategory.value = null;
+  await nextTick();
+  if (!previous) return;
+  presetCategoryGridEl.value
+    ?.querySelector<HTMLElement>(`[data-category="${previous}"]`)
+    ?.focus();
+}
+
+async function addFromPreset(preset: AiProviderPreset): Promise<void> {
   if (ai.configSaving || !canEdit.value) return;
   const id = `${preset.key}-${Date.now().toString(36)}`;
   const profile: AiProviderProfile = {
@@ -349,6 +367,8 @@ function addFromPreset(preset: AiProviderPreset): void {
   activePresetCategory.value = null;
   showKey.value = false;
   ai.clearTestResult();
+  await nextTick();
+  modalEl.value?.querySelector<HTMLInputElement>("#ai-name")?.focus();
 }
 
 function selectProfile(id: string): void {
@@ -719,13 +739,14 @@ async function saveAll(): Promise<void> {
                   <p class="field-hint">
                     先选分类再挑预设，添加后自动填好接口地址与协议，只需填入 API Key（本地模型无需 Key）。
                   </p>
-                  <div class="preset-category-grid">
+                  <div ref="presetCategoryGridEl" class="preset-category-grid">
                     <button
                       v-for="category in PRESET_CATEGORIES"
                       :key="category.key"
                       type="button"
                       class="preset-card preset-category-card"
-                      @click="activePresetCategory = category.key"
+                      :data-category="category.key"
+                      @click="enterPresetCategory(category.key)"
                     >
                       <span class="preset-name">{{ category.label }} ({{ category.presetKeys.length }})</span>
                       <AppIcon name="chevron-right" :size="16" />
@@ -740,12 +761,12 @@ async function saveAll(): Promise<void> {
                     <button
                       class="btn btn-ghost btn-small"
                       type="button"
-                      @click="activePresetCategory = null"
+                      @click="backToPresetCategories"
                     >
                       返回分类
                     </button>
                   </div>
-                  <div class="preset-grid">
+                  <div ref="presetGridEl" class="preset-grid">
                     <button
                       v-for="preset in activePresets"
                       :key="preset.key"

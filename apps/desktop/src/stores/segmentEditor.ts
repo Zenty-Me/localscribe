@@ -32,6 +32,7 @@ export function createSegmentEditor(
     sessionId: string,
     segment: SegmentRow,
     text: string,
+    base?: { baseRev: number; expectedSelectionSeq: string },
   ): Promise<EditSegmentOutcome | null> {
     const token = currentToken();
     const op = ++opSeq;
@@ -40,8 +41,8 @@ export function createSegmentEditor(
       const outcome = await ipc().editSegment({
         session_id: sessionId,
         segment_id: segment.segment_id,
-        base_rev: segment.selected_rev,
-        expected_selection_seq: segment.selection_seq,
+        base_rev: base?.baseRev ?? segment.selected_rev,
+        expected_selection_seq: base?.expectedSelectionSeq ?? segment.selection_seq,
         text,
         op_id: newOpId(),
       });

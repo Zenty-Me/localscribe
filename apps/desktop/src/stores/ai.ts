@@ -1,8 +1,12 @@
 import { computed, ref } from "vue";
 import { defineStore } from "pinia";
 import { ipc } from "@/services/ipc";
-import { summarizeError, toAppError } from "@/services/errors";
-import { syncActionItemsFromMarkdown, toggleMarkdownTask } from "@/services/markdown";
+import { makeAppError, summarizeError, toAppError } from "@/services/errors";
+import {
+  extractMarkdownTasks,
+  syncActionItemsFromMarkdown,
+  toggleMarkdownTask,
+} from "@/services/markdown";
 import { useAppStore } from "@/stores/app";
 import { useHistoryStore } from "@/stores/history";
 import type {
@@ -14,11 +18,40 @@ import type {
   AppError,
   AssetCaptureResult,
   ExportReceipt,
+  NoteActionItem,
   NoteVisualOptions,
   SessionNoteRow,
   SessionRow,
   VideoToolsStatus,
 } from "@/types/protocol";
+
+export function mapActionItemsToMarkdownTasks(
+  markdown: string,
+  actionItems: ReadonlyArray<NoteActionItem>,
+): Array<number | null> {
+  const tasks = extractMarkdownTasks(markdown);
+  const used = new Set<number>();
+  return actionItems.map((item) => {
+    const text = item.text.trim();
+    const candidates = tasks
+      .map((task, index) => ({ task, index }))
+      .filter(
+        ({ task, index }) => !used.has(index) && task.text.trim() === text,
+      );
+    if (candidates.length === 0) return null;
+    let picked = candidates.length === 1 ? candidates[0] : undefined;
+    if (!picked) {
+      const timestamp = item.timestamp_ms ?? null;
+      const byTimestamp = candidates.filter(
+        ({ task }) => task.timestampMs === timestamp,
+      );
+      if (byTimestamp.length === 1) picked = byTimestamp[0];
+    }
+    if (!picked) return null;
+    used.add(picked.index);
+    return picked.index;
+  });
+}
 
 export interface ReadyNotification {
   sessionId: string;
@@ -666,6 +699,23 @@ export const useAiStore = defineStore("ai", () => {
     return updateNote(note, { markdown: nextMarkdown, structured: nextStructured });
   }
 
+  async function toggleActionItemInNote(
+    note: SessionNoteRow,
+    actionIndex: number,
+  ): Promise<SessionNoteRow> {
+    const actionItems = note.structured?.action_items ?? [];
+    const mapping = mapActionItemsToMarkdownTasks(note.markdown, actionItems);
+    const taskIndex = mapping[actionIndex];
+    if (taskIndex === null || taskIndex === undefined) {
+      throw makeAppError(
+        "invalid_state",
+        "session",
+        "无法确认该待办对应正文中的任务，请在源码中修改",
+      );
+    }
+    return toggleTaskInNote(note, taskIndex);
+  }
+
   async function deleteNote(note: SessionNoteRow): Promise<void> {
     await ipc().deleteNote({ note_id: note.note_id });
     const next = (notesBySession.value[note.session_id] ?? []).filter(
@@ -1135,6 +1185,7 @@ export const useAiStore = defineStore("ai", () => {
     cancelGeneration,
     updateNote,
     toggleTaskInNote,
+    toggleActionItemInNote,
     deleteNote,
     exportNote,
     confirmNoteOverwrite,

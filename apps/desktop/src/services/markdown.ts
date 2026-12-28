@@ -598,7 +598,7 @@ export function syncActionItemsFromMarkdown(
         text: task.text,
         owner: prev.owner ?? null,
         done: task.done,
-        timestamp_ms: prev.timestamp_ms ?? task.timestampMs,
+        timestamp_ms: task.timestampMs ?? prev.timestamp_ms,
       };
     }
     return {
