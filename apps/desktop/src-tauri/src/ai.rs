@@ -1393,17 +1393,61 @@ fn extract_checkbox_items(markdown: &str) -> Vec<NoteActionItem> {
         } else {
             continue;
         };
-        let text = rest.trim();
+        let (text, timestamp_ms) = split_action_timestamp(rest.trim());
         if !text.is_empty() {
             items.push(NoteActionItem {
-                text: text.to_string(),
+                text,
                 owner: None,
                 done,
-                timestamp_ms: None,
+                timestamp_ms,
             });
         }
     }
     items
+}
+
+fn parse_action_timestamp(token: &str) -> Option<u64> {
+    let parts: Vec<&str> = token.split(':').collect();
+    let digits_only = |s: &str, min: usize, max: usize| {
+        s.len() >= min && s.len() <= max && s.bytes().all(|b| b.is_ascii_digit())
+    };
+    let (hours, minutes, seconds) = match parts.as_slice() {
+        [m, s] if digits_only(m, 1, 3) && digits_only(s, 2, 2) => {
+            (0u64, m.parse::<u64>().ok()?, s.parse::<u64>().ok()?)
+        }
+        [h, m, s]
+            if digits_only(h, 1, 3) && digits_only(m, 2, 2) && digits_only(s, 2, 2) =>
+        {
+            (
+                h.parse::<u64>().ok()?,
+                m.parse::<u64>().ok()?,
+                s.parse::<u64>().ok()?,
+            )
+        }
+        _ => return None,
+    };
+    if minutes > 59 || seconds > 59 {
+        return None;
+    }
+    Some(((hours * 60 + minutes) * 60 + seconds) * 1000)
+}
+
+fn split_action_timestamp(text: &str) -> (String, Option<u64>) {
+    let mut search_from = 0;
+    while let Some(rel_start) = text[search_from..].find('[') {
+        let start = search_from + rel_start;
+        let Some(rel_end) = text[start + 1..].find(']') else {
+            break;
+        };
+        let end = start + 1 + rel_end;
+        if let Some(ms) = parse_action_timestamp(&text[start + 1..end]) {
+            let cleaned = format!("{}{}", &text[..start], &text[end + 1..]);
+            let normalized = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+            return (normalized, Some(ms));
+        }
+        search_from = start + 1;
+    }
+    (text.to_string(), None)
 }
 
 #[cfg(test)]
@@ -1581,5 +1625,31 @@ mod tests {
         assert_eq!(parsed.summary, "本次会议敲定了下周发布节奏。");
         assert_eq!(parsed.structured.action_items.len(), 1);
         assert_eq!(parsed.structured.action_items[0].text, "完成回归测试");
+    }
+
+    #[test]
+    fn extracts_strict_timestamps_from_checkbox_items_without_meta_fence() {
+        let raw = "# 会议纪要\n\n- [ ] Follow up [00:11]\n- [ ] 签合同 [01:02:03]\n- [ ] 复核 [00:85]\n";
+        let parsed = parse_ai_note_output(raw, "旧标题");
+        let items = &parsed.structured.action_items;
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].text, "Follow up");
+        assert_eq!(items[0].timestamp_ms, Some(11_000));
+        assert_eq!(items[1].text, "签合同");
+        assert_eq!(items[1].timestamp_ms, Some(3_723_000));
+        assert_eq!(items[2].text, "复核 [00:85]");
+        assert_eq!(items[2].timestamp_ms, None);
+    }
+
+    #[test]
+    fn extracts_checkbox_timestamps_when_meta_action_items_are_empty() {
+        let raw = "# 会议纪要\n\n- [ ] Follow up [00:11]\n- [ ] 复核 [00:85]\n\n```localscribe-meta\n{\n  \"title\": \"会议纪要\",\n  \"action_items\": []\n}\n```\n";
+        let parsed = parse_ai_note_output(raw, "旧标题");
+        let items = &parsed.structured.action_items;
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].text, "Follow up");
+        assert_eq!(items[0].timestamp_ms, Some(11_000));
+        assert_eq!(items[1].text, "复核 [00:85]");
+        assert_eq!(items[1].timestamp_ms, None);
     }
 }

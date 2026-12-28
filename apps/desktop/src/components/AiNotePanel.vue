@@ -833,7 +833,7 @@ async function onMarkdownChange(event: Event): Promise<void> {
   }
   target.disabled = true;
   try {
-    await ai.toggleTaskInNote(note, idx);
+    await ai.toggleTaskInNote(note, idx, target.checked);
   } catch (e) {
     target.checked = previousDone;
     app.pushToast(`更新待办失败：${summarizeError(toAppError(e)).title}`, "error");
@@ -862,7 +862,7 @@ async function toggleStructuredAction(index: number, event: Event): Promise<void
   }
   target.disabled = true;
   try {
-    await ai.toggleActionItemInNote(note, index);
+    await ai.toggleTaskInNote(note, taskIndex, target.checked);
   } catch (e) {
     target.checked = previousDone;
     app.pushToast(`更新待办失败：${summarizeError(toAppError(e)).title}`, "error");

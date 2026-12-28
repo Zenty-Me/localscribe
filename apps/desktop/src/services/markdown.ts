@@ -489,9 +489,13 @@ export function renderMarkdown(source: string): RenderedMarkdown {
 }
 
 /**
- * Toggle the N-th GFM task checkbox (`- [ ]` / `- [x]`) in a Markdown document.
+ * Set the N-th GFM task checkbox (`- [ ]` / `- [x]`) to an explicit state.
  */
-export function toggleMarkdownTask(markdown: string, targetIndex: number): string {
+export function setMarkdownTask(
+  markdown: string,
+  targetIndex: number,
+  targetDone: boolean,
+): string {
   const lines = markdown.replace(/\r\n/g, "\n").split("\n");
   let idx = 0;
   let inFence = false;
@@ -504,8 +508,7 @@ export function toggleMarkdownTask(markdown: string, targetIndex: number): strin
     const match = lines[i].match(/^(\s*[-*+]\s+\[)([ xX])(\]\s+.*)$/);
     if (!match) continue;
     if (idx === targetIndex) {
-      const nextMark = match[2].toLowerCase() === "x" ? " " : "x";
-      lines[i] = `${match[1]}${nextMark}${match[3]}`;
+      lines[i] = `${match[1]}${targetDone ? "x" : " "}${match[3]}`;
       break;
     }
     idx += 1;
@@ -513,10 +516,33 @@ export function toggleMarkdownTask(markdown: string, targetIndex: number): strin
   return lines.join("\n");
 }
 
+/**
+ * Toggle the N-th GFM task checkbox (`- [ ]` / `- [x]`) in a Markdown document.
+ */
+export function toggleMarkdownTask(markdown: string, targetIndex: number): string {
+  const task = extractMarkdownTasks(markdown)[targetIndex];
+  if (!task) return markdown.replace(/\r\n/g, "\n");
+  return setMarkdownTask(markdown, targetIndex, !task.done);
+}
+
 export interface MarkdownTask {
   text: string;
   done: boolean;
   timestampMs: number | null;
+}
+
+function parseTaskText(rawText: string): { text: string; timestampMs: number | null } {
+  let timestampMs: number | null = null;
+  const text = rawText
+    .replace(/\[(\d{1,3}:\d{2}(?::\d{2})?)\]/g, (full, ts: string) => {
+      const parsed = parseStrictTimestampMs(ts);
+      if (parsed === null) return full;
+      if (timestampMs === null) timestampMs = parsed;
+      return "";
+    })
+    .replace(/\s+/g, " ")
+    .trim();
+  return { text, timestampMs };
 }
 
 export function extractMarkdownTasks(markdown: string): MarkdownTask[] {
@@ -564,18 +590,8 @@ export function extractMarkdownTasks(markdown: string): MarkdownTask[] {
       }
       break;
     }
-    const rawText = joinSoftLines(parts);
-    let timestampMs: number | null = null;
-    const text = rawText
-      .replace(/\[(\d{1,3}:\d{2}(?::\d{2})?)\]/g, (full, ts: string) => {
-        const parsed = parseStrictTimestampMs(ts);
-        if (parsed === null) return full;
-        if (timestampMs === null) timestampMs = parsed;
-        return "";
-      })
-      .replace(/\s+/g, " ")
-      .trim();
-    tasks.push({ text, done: task[1].toLowerCase() === "x", timestampMs });
+    const parsed = parseTaskText(joinSoftLines(parts));
+    tasks.push({ text: parsed.text, done: task[1].toLowerCase() === "x", timestampMs: parsed.timestampMs });
     i = j;
   }
   return tasks;
@@ -585,22 +601,47 @@ function normalizeActionItemText(text: string): string {
   return text.trim().replace(/\s+/g, " ");
 }
 
+/**
+ * Legacy notes may store `[mm:ss]` markers inside action item text while
+ * `timestamp_ms` is still null. Normalize them with the same strict rules as
+ * Markdown task extraction before matching or saving.
+ */
+export function normalizeActionItemForMatch(item: NoteActionItem): NoteActionItem {
+  const owner = item.owner ?? null;
+  if (item.timestamp_ms === null || item.timestamp_ms === undefined) {
+    const parsed = parseTaskText(item.text);
+    if (parsed.timestampMs !== null) {
+      return { ...item, text: parsed.text, owner, timestamp_ms: parsed.timestampMs };
+    }
+  }
+  return { ...item, owner, timestamp_ms: item.timestamp_ms ?? null };
+}
+
+function exactTaskKey(text: string, timestampMs: number | null): string {
+  return `${normalizeActionItemText(text)}\u0000${timestampMs ?? "null"}`;
+}
+
+/**
+ * Display mapping for the overview list. Ambiguous duplicate groups stay
+ * unmatched (null) so their checkboxes remain disabled in the UI.
+ */
 export function matchActionItemsToMarkdownTasks(
   actionItems: ReadonlyArray<NoteActionItem>,
   mdTasks: ReadonlyArray<MarkdownTask>,
 ): Array<number | null> {
-  const result: Array<number | null> = actionItems.map(() => null);
+  const normalizedItems = actionItems.map(normalizeActionItemForMatch);
+  const result: Array<number | null> = normalizedItems.map(() => null);
   const pairedItems = new Set<number>();
   const pairedTasks = new Set<number>();
 
   const itemsByKey = new Map<string, number[]>();
   const tasksByKey = new Map<string, number[]>();
-  actionItems.forEach((item, index) => {
-    const key = `${normalizeActionItemText(item.text)}\u0000${item.timestamp_ms ?? "null"}`;
+  normalizedItems.forEach((item, index) => {
+    const key = exactTaskKey(item.text, item.timestamp_ms);
     itemsByKey.set(key, [...(itemsByKey.get(key) ?? []), index]);
   });
   mdTasks.forEach((task, index) => {
-    const key = `${normalizeActionItemText(task.text)}\u0000${task.timestampMs ?? "null"}`;
+    const key = exactTaskKey(task.text, task.timestampMs);
     tasksByKey.set(key, [...(tasksByKey.get(key) ?? []), index]);
   });
   for (const [key, itemIndices] of itemsByKey) {
@@ -613,8 +654,58 @@ export function matchActionItemsToMarkdownTasks(
 
   const remainingItems = new Map<string, number[]>();
   const remainingTasks = new Map<string, number[]>();
-  actionItems.forEach((item, index) => {
+  normalizedItems.forEach((item, index) => {
     if (pairedItems.has(index)) return;
+    const key = normalizeActionItemText(item.text);
+    remainingItems.set(key, [...(remainingItems.get(key) ?? []), index]);
+  });
+  mdTasks.forEach((task, index) => {
+    if (pairedTasks.has(index)) return;
+    const key = normalizeActionItemText(task.text);
+    remainingTasks.set(key, [...(remainingTasks.get(key) ?? []), index]);
+  });
+  for (const [key, itemIndices] of remainingItems) {
+    const taskIndices = remainingTasks.get(key);
+    if (itemIndices.length !== 1 || taskIndices?.length !== 1) continue;
+    result[itemIndices[0]] = taskIndices[0];
+  }
+  return result;
+}
+
+/**
+ * Sync mapping: duplicate `(normalizedText, timestampMs)` tasks consume existing
+ * items one-to-one in occurrence order; unique text pairs still match as a
+ * fallback.
+ */
+export function pairActionItemsToMarkdownTasks(
+  actionItems: ReadonlyArray<NoteActionItem>,
+  mdTasks: ReadonlyArray<MarkdownTask>,
+): Array<number | null> {
+  const normalizedItems = actionItems.map(normalizeActionItemForMatch);
+  const result: Array<number | null> = normalizedItems.map(() => null);
+  const pairedTasks = new Set<number>();
+  const tasksByKey = new Map<string, number[]>();
+  mdTasks.forEach((task, index) => {
+    const key = exactTaskKey(task.text, task.timestampMs);
+    tasksByKey.set(key, [...(tasksByKey.get(key) ?? []), index]);
+  });
+  const nextByKey = new Map<string, number>();
+  normalizedItems.forEach((item, index) => {
+    const key = exactTaskKey(item.text, item.timestamp_ms);
+    const taskIndices = tasksByKey.get(key);
+    if (!taskIndices) return;
+    const position = nextByKey.get(key) ?? 0;
+    const taskIndex = taskIndices[position];
+    if (taskIndex === undefined) return;
+    result[index] = taskIndex;
+    pairedTasks.add(taskIndex);
+    nextByKey.set(key, position + 1);
+  });
+
+  const remainingItems = new Map<string, number[]>();
+  const remainingTasks = new Map<string, number[]>();
+  normalizedItems.forEach((item, index) => {
+    if (result[index] !== null) return;
     const key = normalizeActionItemText(item.text);
     remainingItems.set(key, [...(remainingItems.get(key) ?? []), index]);
   });
@@ -636,19 +727,20 @@ export function reconcileActionItemsForSourceSave(
   nextMarkdown: string,
   previous: ReadonlyArray<NoteActionItem> = [],
 ): NoteActionItem[] {
-  const previousMapping = matchActionItemsToMarkdownTasks(
-    previous,
+  const normalizedPrevious = previous.map(normalizeActionItemForMatch);
+  const previousMapping = pairActionItemsToMarkdownTasks(
+    normalizedPrevious,
     extractMarkdownTasks(previousMarkdown),
   );
-  const overviewOnly = previous.filter((_, index) => previousMapping[index] === null);
-  const matchedPrevious = previous.filter((_, index) => previousMapping[index] !== null);
+  const boundPrevious = normalizedPrevious.filter((_, index) => previousMapping[index] !== null);
+  const overviewOnly = normalizedPrevious.filter((_, index) => previousMapping[index] === null);
   const nextTasks = extractMarkdownTasks(nextMarkdown);
-  const nextMapping = matchActionItemsToMarkdownTasks(matchedPrevious, nextTasks);
+  const boundMapping = pairActionItemsToMarkdownTasks(boundPrevious, nextTasks);
   const matchedByTask = new Map<number, NoteActionItem>();
-  nextMapping.forEach((taskIndex, itemIndex) => {
+  boundMapping.forEach((taskIndex, itemIndex) => {
     if (taskIndex === null) return;
     const task = nextTasks[taskIndex];
-    const old = matchedPrevious[itemIndex];
+    const old = boundPrevious[itemIndex];
     matchedByTask.set(taskIndex, {
       text: task.text,
       owner: old.owner ?? null,
@@ -656,6 +748,25 @@ export function reconcileActionItemsForSourceSave(
       timestamp_ms: task.timestampMs ?? old.timestamp_ms,
     });
   });
+
+  const freeTaskIndices = nextTasks
+    .map((_, index) => index)
+    .filter((index) => !matchedByTask.has(index));
+  const freeTasks = freeTaskIndices.map((index) => nextTasks[index]);
+  const overviewMapping = pairActionItemsToMarkdownTasks(overviewOnly, freeTasks);
+  overviewMapping.forEach((localTaskIndex, itemIndex) => {
+    if (localTaskIndex === null) return;
+    const taskIndex = freeTaskIndices[localTaskIndex];
+    const task = nextTasks[taskIndex];
+    const old = overviewOnly[itemIndex];
+    matchedByTask.set(taskIndex, {
+      text: task.text,
+      owner: old.owner ?? null,
+      done: task.done,
+      timestamp_ms: task.timestampMs ?? old.timestamp_ms,
+    });
+  });
+
   const result = nextTasks.map(
     (task, taskIndex) =>
       matchedByTask.get(taskIndex) ?? {
@@ -665,7 +776,10 @@ export function reconcileActionItemsForSourceSave(
         timestamp_ms: task.timestampMs,
       },
   );
-  result.push(...overviewOnly.map((item) => ({ ...item, owner: item.owner ?? null })));
+  overviewOnly.forEach((item, itemIndex) => {
+    if (overviewMapping[itemIndex] !== null) return;
+    result.push({ ...item, owner: item.owner ?? null });
+  });
   return result;
 }
 

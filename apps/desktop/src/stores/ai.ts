@@ -4,8 +4,9 @@ import { ipc } from "@/services/ipc";
 import { makeAppError, summarizeError, toAppError } from "@/services/errors";
 import {
   extractMarkdownTasks,
-  matchActionItemsToMarkdownTasks,
-  toggleMarkdownTask,
+  normalizeActionItemForMatch,
+  pairActionItemsToMarkdownTasks,
+  setMarkdownTask,
 } from "@/services/markdown";
 import { useAppStore } from "@/stores/app";
 import { useHistoryStore } from "@/stores/history";
@@ -648,33 +649,36 @@ export const useAiStore = defineStore("ai", () => {
     }
   }
 
-  async function toggleTaskInNote(note: SessionNoteRow, taskIndex: number): Promise<SessionNoteRow> {
-    const previousItems = note.structured?.action_items ?? [];
+  async function toggleTaskInNote(
+    note: SessionNoteRow,
+    taskIndex: number,
+    targetDone?: boolean,
+  ): Promise<SessionNoteRow> {
+    const previousItems = (note.structured?.action_items ?? []).map(normalizeActionItemForMatch);
     const oldTasks = extractMarkdownTasks(note.markdown);
-    const mapping = matchActionItemsToMarkdownTasks(previousItems, oldTasks);
-    const nextMarkdown = toggleMarkdownTask(note.markdown, taskIndex);
-    const nextTasks = extractMarkdownTasks(nextMarkdown);
-    const pairedTaskIndices = new Set(mapping.filter((index): index is number => index !== null));
+    const mapping = pairActionItemsToMarkdownTasks(previousItems, oldTasks);
+    const oldTask = oldTasks[taskIndex];
+    const desiredDone = targetDone ?? !(oldTask?.done ?? false);
+    const nextMarkdown = setMarkdownTask(note.markdown, taskIndex, desiredDone);
+    const nextTask = extractMarkdownTasks(nextMarkdown)[taskIndex];
+    const targetItemIndex = mapping.findIndex((taskIndexForItem) => taskIndexForItem === taskIndex);
     const actionItems: NoteActionItem[] = previousItems.map((item, index) => {
-      const taskIndexForItem = mapping[index];
-      if (taskIndexForItem === null) return item;
-      const task = nextTasks[taskIndexForItem];
-      if (!task) return item;
+      if (index !== targetItemIndex) return item;
       return {
         ...item,
-        done: task.done,
-        timestamp_ms: task.timestampMs ?? item.timestamp_ms,
+        text: nextTask?.text ?? item.text,
+        done: desiredDone,
+        timestamp_ms: nextTask?.timestampMs ?? item.timestamp_ms,
       };
     });
-    nextTasks.forEach((task, index) => {
-      if (pairedTaskIndices.has(index)) return;
+    if (targetItemIndex < 0 && nextTask) {
       actionItems.push({
-        text: task.text,
+        text: nextTask.text,
         owner: null,
-        done: task.done,
-        timestamp_ms: task.timestampMs,
+        done: desiredDone,
+        timestamp_ms: nextTask.timestampMs,
       });
-    });
+    }
     const nextStructured = note.structured
       ? {
           ...(JSON.parse(JSON.stringify(note.structured)) as NonNullable<SessionNoteRow["structured"]>),
@@ -695,12 +699,11 @@ export const useAiStore = defineStore("ai", () => {
   async function toggleActionItemInNote(
     note: SessionNoteRow,
     actionIndex: number,
+    targetDone?: boolean,
   ): Promise<SessionNoteRow> {
-    const actionItems = note.structured?.action_items ?? [];
-    const mapping = matchActionItemsToMarkdownTasks(
-      actionItems,
-      extractMarkdownTasks(note.markdown),
-    );
+    const actionItems = (note.structured?.action_items ?? []).map(normalizeActionItemForMatch);
+    const oldTasks = extractMarkdownTasks(note.markdown);
+    const mapping = pairActionItemsToMarkdownTasks(actionItems, oldTasks);
     const taskIndex = mapping[actionIndex];
     if (taskIndex === null || taskIndex === undefined) {
       throw makeAppError(
@@ -709,7 +712,8 @@ export const useAiStore = defineStore("ai", () => {
         "无法确认该待办对应正文中的任务，请在源码中修改",
       );
     }
-    return toggleTaskInNote(note, taskIndex);
+    const desiredDone = targetDone ?? !(oldTasks[taskIndex]?.done ?? false);
+    return toggleTaskInNote(note, taskIndex, desiredDone);
   }
 
   async function deleteNote(note: SessionNoteRow): Promise<void> {
