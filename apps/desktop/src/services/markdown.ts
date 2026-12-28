@@ -581,31 +581,97 @@ export function extractMarkdownTasks(markdown: string): MarkdownTask[] {
   return tasks;
 }
 
+function normalizeActionItemText(text: string): string {
+  return text.trim().replace(/\s+/g, " ");
+}
+
+export function matchActionItemsToMarkdownTasks(
+  actionItems: ReadonlyArray<NoteActionItem>,
+  mdTasks: ReadonlyArray<MarkdownTask>,
+): Array<number | null> {
+  const result: Array<number | null> = actionItems.map(() => null);
+  const pairedItems = new Set<number>();
+  const pairedTasks = new Set<number>();
+
+  const itemsByKey = new Map<string, number[]>();
+  const tasksByKey = new Map<string, number[]>();
+  actionItems.forEach((item, index) => {
+    const key = `${normalizeActionItemText(item.text)}\u0000${item.timestamp_ms ?? "null"}`;
+    itemsByKey.set(key, [...(itemsByKey.get(key) ?? []), index]);
+  });
+  mdTasks.forEach((task, index) => {
+    const key = `${normalizeActionItemText(task.text)}\u0000${task.timestampMs ?? "null"}`;
+    tasksByKey.set(key, [...(tasksByKey.get(key) ?? []), index]);
+  });
+  for (const [key, itemIndices] of itemsByKey) {
+    const taskIndices = tasksByKey.get(key);
+    if (itemIndices.length !== 1 || taskIndices?.length !== 1) continue;
+    result[itemIndices[0]] = taskIndices[0];
+    pairedItems.add(itemIndices[0]);
+    pairedTasks.add(taskIndices[0]);
+  }
+
+  const remainingItems = new Map<string, number[]>();
+  const remainingTasks = new Map<string, number[]>();
+  actionItems.forEach((item, index) => {
+    if (pairedItems.has(index)) return;
+    const key = normalizeActionItemText(item.text);
+    remainingItems.set(key, [...(remainingItems.get(key) ?? []), index]);
+  });
+  mdTasks.forEach((task, index) => {
+    if (pairedTasks.has(index)) return;
+    const key = normalizeActionItemText(task.text);
+    remainingTasks.set(key, [...(remainingTasks.get(key) ?? []), index]);
+  });
+  for (const [key, itemIndices] of remainingItems) {
+    const taskIndices = remainingTasks.get(key);
+    if (itemIndices.length !== 1 || taskIndices?.length !== 1) continue;
+    result[itemIndices[0]] = taskIndices[0];
+  }
+  return result;
+}
+
+export function reconcileActionItemsForSourceSave(
+  previousMarkdown: string,
+  nextMarkdown: string,
+  previous: ReadonlyArray<NoteActionItem> = [],
+): NoteActionItem[] {
+  const previousMapping = matchActionItemsToMarkdownTasks(
+    previous,
+    extractMarkdownTasks(previousMarkdown),
+  );
+  const overviewOnly = previous.filter((_, index) => previousMapping[index] === null);
+  const matchedPrevious = previous.filter((_, index) => previousMapping[index] !== null);
+  const nextTasks = extractMarkdownTasks(nextMarkdown);
+  const nextMapping = matchActionItemsToMarkdownTasks(matchedPrevious, nextTasks);
+  const matchedByTask = new Map<number, NoteActionItem>();
+  nextMapping.forEach((taskIndex, itemIndex) => {
+    if (taskIndex === null) return;
+    const task = nextTasks[taskIndex];
+    const old = matchedPrevious[itemIndex];
+    matchedByTask.set(taskIndex, {
+      text: task.text,
+      owner: old.owner ?? null,
+      done: task.done,
+      timestamp_ms: task.timestampMs ?? old.timestamp_ms,
+    });
+  });
+  const result = nextTasks.map(
+    (task, taskIndex) =>
+      matchedByTask.get(taskIndex) ?? {
+        text: task.text,
+        owner: null,
+        done: task.done,
+        timestamp_ms: task.timestampMs,
+      },
+  );
+  result.push(...overviewOnly.map((item) => ({ ...item, owner: item.owner ?? null })));
+  return result;
+}
+
 export function syncActionItemsFromMarkdown(
   markdown: string,
   previous: ReadonlyArray<NoteActionItem> = [],
 ): NoteActionItem[] {
-  const tasks = extractMarkdownTasks(markdown);
-  const used = new Set<number>();
-  return tasks.map((task) => {
-    const idx = previous.findIndex(
-      (item, i) => !used.has(i) && item.text.trim() === task.text.trim(),
-    );
-    if (idx >= 0) {
-      used.add(idx);
-      const prev = previous[idx];
-      return {
-        text: task.text,
-        owner: prev.owner ?? null,
-        done: task.done,
-        timestamp_ms: task.timestampMs ?? prev.timestamp_ms,
-      };
-    }
-    return {
-      text: task.text,
-      owner: null,
-      done: task.done,
-      timestamp_ms: task.timestampMs,
-    };
-  });
+  return reconcileActionItemsForSourceSave(markdown, markdown, previous);
 }

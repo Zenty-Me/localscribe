@@ -607,8 +607,12 @@ async function saveEdit(segment: SegmentRow): Promise<void> {
     return;
   }
   session.editError = null;
+  const draft = activeEditingDraft.value;
+  const base = draft
+    ? { baseRev: draft.baseRev, expectedSelectionSeq: draft.expectedSelectionSeq }
+    : undefined;
   try {
-    const outcome = await session.editSegment(segment, text);
+    const outcome = await session.editSegment(segment, text, base);
     if (outcome?.outcome === "updated") {
       const current = activeEditingDraft.value;
       if (current && current.segmentId === segment.segment_id && current.text.trim() !== text) {

@@ -6,11 +6,15 @@ import type {
   SegmentRow,
 } from "@/types/protocol";
 
+export interface SegmentConflict extends EditConflict {
+  baseRev: number;
+}
+
 export interface SegmentDraft {
   sessionId: string;
   segment: SegmentRow;
   text: string;
-  conflict: EditConflict | null;
+  conflict: SegmentConflict | null;
 }
 
 export function newOpId(): string {
@@ -52,7 +56,10 @@ export function createSegmentEditor(
           sessionId,
           segment: { ...segment },
           text,
-          conflict: outcome.conflict,
+          conflict: {
+            ...outcome.conflict,
+            baseRev: base?.baseRev ?? segment.selected_rev,
+          },
         };
       } else {
         applyUpdated(outcome.segment, outcome.last_seq);
@@ -81,7 +88,13 @@ export function createSegmentEditor(
       });
       if (token !== currentToken()) return null;
       if (outcome.outcome === "conflict") {
-        draft.value = { ...current, conflict: outcome.conflict };
+        draft.value = {
+          ...current,
+          conflict: {
+            ...outcome.conflict,
+            baseRev: current.conflict.current_rev,
+          },
+        };
       } else {
         applyUpdated(outcome.segment, outcome.last_seq);
         draft.value = null;

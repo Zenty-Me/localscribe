@@ -81,7 +81,7 @@ function onTab(event: KeyboardEvent): void {
       </p>
       <p class="modal-hint num">
         段落 [{{ formatTimestamp(view.segment.start_ms) }}] · 草稿基于修订 #{{
-          view.segment.selected_rev
+          view.conflict.baseRev
         }}
         · 最新为修订 #{{ view.conflict.current_rev }}
       </p>

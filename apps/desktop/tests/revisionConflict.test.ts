@@ -80,7 +80,7 @@ describe("segment edit conflict flow", () => {
     if (!draft) throw new Error("expected draft to be preserved");
     expect(draft.text).toBe("我的草稿内容");
     expect(draft.segment.segment_id).toBe("seg-1");
-    expect(draft.conflict).toEqual(conflictFixture);
+    expect(draft.conflict).toEqual({ ...conflictFixture, baseRev: 1 });
     // Conflict must not silently overwrite the list segment until the user decides.
     expect(history.segments[0].text).toBe("原版字幕");
 

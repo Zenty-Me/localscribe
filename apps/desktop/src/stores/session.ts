@@ -47,6 +47,7 @@ export interface LiveEditingDraft {
   segmentId: string;
   text: string;
   baseRev: number;
+  expectedSelectionSeq: string;
 }
 
 export interface PendingOverwrite {
@@ -1193,11 +1194,15 @@ export const useSessionStore = defineStore("session", () => {
     exportFailureError.value = null;
   }
 
-  async function editSegment(segment: SegmentRow, text: string): Promise<EditSegmentOutcome | null> {
+  async function editSegment(
+    segment: SegmentRow,
+    text: string,
+    base?: { baseRev: number; expectedSelectionSeq: string },
+  ): Promise<EditSegmentOutcome | null> {
     if (!sessionId.value) {
       throw makeAppError("invalid_state", "session", "当前没有打开的会话");
     }
-    return editor.editSegment(sessionId.value, segment, text);
+    return editor.editSegment(sessionId.value, segment, text, base);
   }
 
   function startEditingSegment(segment: SegmentRow): void {
@@ -1208,6 +1213,7 @@ export const useSessionStore = defineStore("session", () => {
       segmentId: segment.segment_id,
       text: segment.text,
       baseRev: segment.selected_rev,
+      expectedSelectionSeq: segment.selection_seq,
     };
     editError.value = null;
   }

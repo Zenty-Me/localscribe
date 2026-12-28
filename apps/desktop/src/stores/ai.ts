@@ -4,7 +4,7 @@ import { ipc } from "@/services/ipc";
 import { makeAppError, summarizeError, toAppError } from "@/services/errors";
 import {
   extractMarkdownTasks,
-  syncActionItemsFromMarkdown,
+  matchActionItemsToMarkdownTasks,
   toggleMarkdownTask,
 } from "@/services/markdown";
 import { useAppStore } from "@/stores/app";
@@ -24,34 +24,6 @@ import type {
   SessionRow,
   VideoToolsStatus,
 } from "@/types/protocol";
-
-export function mapActionItemsToMarkdownTasks(
-  markdown: string,
-  actionItems: ReadonlyArray<NoteActionItem>,
-): Array<number | null> {
-  const tasks = extractMarkdownTasks(markdown);
-  const used = new Set<number>();
-  return actionItems.map((item) => {
-    const text = item.text.trim();
-    const candidates = tasks
-      .map((task, index) => ({ task, index }))
-      .filter(
-        ({ task, index }) => !used.has(index) && task.text.trim() === text,
-      );
-    if (candidates.length === 0) return null;
-    let picked = candidates.length === 1 ? candidates[0] : undefined;
-    if (!picked) {
-      const timestamp = item.timestamp_ms ?? null;
-      const byTimestamp = candidates.filter(
-        ({ task }) => task.timestampMs === timestamp,
-      );
-      if (byTimestamp.length === 1) picked = byTimestamp[0];
-    }
-    if (!picked) return null;
-    used.add(picked.index);
-    return picked.index;
-  });
-}
 
 export interface ReadyNotification {
   sessionId: string;
@@ -677,11 +649,32 @@ export const useAiStore = defineStore("ai", () => {
   }
 
   async function toggleTaskInNote(note: SessionNoteRow, taskIndex: number): Promise<SessionNoteRow> {
+    const previousItems = note.structured?.action_items ?? [];
+    const oldTasks = extractMarkdownTasks(note.markdown);
+    const mapping = matchActionItemsToMarkdownTasks(previousItems, oldTasks);
     const nextMarkdown = toggleMarkdownTask(note.markdown, taskIndex);
-    const actionItems = syncActionItemsFromMarkdown(
-      nextMarkdown,
-      note.structured?.action_items ?? [],
-    );
+    const nextTasks = extractMarkdownTasks(nextMarkdown);
+    const pairedTaskIndices = new Set(mapping.filter((index): index is number => index !== null));
+    const actionItems: NoteActionItem[] = previousItems.map((item, index) => {
+      const taskIndexForItem = mapping[index];
+      if (taskIndexForItem === null) return item;
+      const task = nextTasks[taskIndexForItem];
+      if (!task) return item;
+      return {
+        ...item,
+        done: task.done,
+        timestamp_ms: task.timestampMs ?? item.timestamp_ms,
+      };
+    });
+    nextTasks.forEach((task, index) => {
+      if (pairedTaskIndices.has(index)) return;
+      actionItems.push({
+        text: task.text,
+        owner: null,
+        done: task.done,
+        timestamp_ms: task.timestampMs,
+      });
+    });
     const nextStructured = note.structured
       ? {
           ...(JSON.parse(JSON.stringify(note.structured)) as NonNullable<SessionNoteRow["structured"]>),
@@ -704,7 +697,10 @@ export const useAiStore = defineStore("ai", () => {
     actionIndex: number,
   ): Promise<SessionNoteRow> {
     const actionItems = note.structured?.action_items ?? [];
-    const mapping = mapActionItemsToMarkdownTasks(note.markdown, actionItems);
+    const mapping = matchActionItemsToMarkdownTasks(
+      actionItems,
+      extractMarkdownTasks(note.markdown),
+    );
     const taskIndex = mapping[actionIndex];
     if (taskIndex === null || taskIndex === undefined) {
       throw makeAppError(

@@ -3,17 +3,14 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { registerOverlayEscape } from "@/services/overlayEscape";
 import mermaid from "mermaid";
 import AppIcon from "@/components/AppIcon.vue";
-import {
-  AI_TEMPLATE_OPTIONS,
-  mapActionItemsToMarkdownTasks,
-  useAiStore,
-} from "@/stores/ai";
+import { AI_TEMPLATE_OPTIONS, useAiStore } from "@/stores/ai";
 import { useAppStore } from "@/stores/app";
 import {
   extractMarkdownTasks,
+  matchActionItemsToMarkdownTasks,
   parseStrictTimestampMs,
+  reconcileActionItemsForSourceSave,
   renderMarkdown,
-  syncActionItemsFromMarkdown,
 } from "@/services/markdown";
 import { trapFocus } from "@/services/focusTrap";
 import { formatDateTime, formatTimestamp } from "@/services/format";
@@ -74,6 +71,7 @@ const sessionCookieLabel = computed<string>(() => {
 type IntelSection = "highlights" | "tasks" | "terms" | "outline";
 const openIntelSection = ref<IntelSection | null>(null);
 const articleEl = ref<HTMLElement | null>(null);
+const overviewTasksEl = ref<HTMLElement | null>(null);
 const lightboxImage = ref<{ src: string; alt: string } | null>(null);
 const lightboxPanelEl = ref<HTMLElement | null>(null);
 const lightboxCloseEl = ref<HTMLButtonElement | null>(null);
@@ -312,7 +310,10 @@ const taskCheckboxDisabled = computed(
 const actionTaskMapping = computed<Array<number | null>>(() => {
   const note = currentNote.value;
   if (!note?.structured) return [];
-  return mapActionItemsToMarkdownTasks(note.markdown, note.structured.action_items);
+  return matchActionItemsToMarkdownTasks(
+    note.structured.action_items,
+    extractMarkdownTasks(note.markdown),
+  );
 });
 
 const frameCapturing = computed(
@@ -417,6 +418,17 @@ watch(
     await nextTick();
     syncTaskCheckboxDisabled();
     void renderMermaidDiagrams();
+  },
+);
+
+watch(
+  () => [
+    structured.value?.action_items?.map((item) => `${item.done}`).join(",") ?? "",
+    actionTaskMapping.value.map((index) => index ?? "none").join(","),
+  ],
+  async () => {
+    await nextTick();
+    syncTaskCheckboxDisabled();
   },
 );
 
@@ -587,7 +599,8 @@ async function saveSourceEdits(): Promise<void> {
   }
   const submittedNoteId = note.note_id;
   const submitted = sourceDraft.value;
-  const taskItems = syncActionItemsFromMarkdown(
+  const taskItems = reconcileActionItemsForSourceSave(
+    note.markdown,
     submitted,
     note.structured?.action_items ?? [],
   );
@@ -619,6 +632,15 @@ function syncTaskCheckboxDisabled(): void {
     ?.querySelectorAll<HTMLInputElement>('input.md-task-check[data-task-index]')
     .forEach((checkbox) => {
       checkbox.disabled = disabled;
+    });
+  const items = structured.value?.action_items ?? [];
+  overviewTasksEl.value
+    ?.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')
+    .forEach((checkbox, index) => {
+      const done = Boolean(items[index]?.done);
+      if (checkbox.checked !== done) checkbox.checked = done;
+      checkbox.disabled =
+        disabled || actionTaskMapping.value[index] === null || actionTaskMapping.value[index] === undefined;
     });
 }
 
@@ -1406,10 +1428,10 @@ defineExpose({ startGenerate, currentNote });
           </div>
 
           <div v-if="openIntelSection === 'tasks'" class="intel-panel">
-            <ul class="intel-tasks">
+            <ul ref="overviewTasksEl" class="intel-tasks">
               <li
                 v-for="(item, idx) in structured!.action_items"
-                :key="idx"
+                :key="`${item.text}::${item.timestamp_ms ?? 'none'}::${idx}`"
                 class="intel-task-row"
                 :class="{ done: item.done }"
               >
