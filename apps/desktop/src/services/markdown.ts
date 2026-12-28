@@ -608,13 +608,21 @@ function normalizeActionItemText(text: string): string {
  */
 export function normalizeActionItemForMatch(item: NoteActionItem): NoteActionItem {
   const owner = item.owner ?? null;
-  if (item.timestamp_ms === null || item.timestamp_ms === undefined) {
-    const parsed = parseTaskText(item.text);
-    if (parsed.timestampMs !== null) {
-      return { ...item, text: parsed.text, owner, timestamp_ms: parsed.timestampMs };
-    }
+  const parsed = parseTaskText(item.text);
+  if (item.timestamp_ms !== null && item.timestamp_ms !== undefined) {
+    // Legacy backfilled items can keep `[mm:ss]` markers inside text even when
+    // timestamp_ms is already set; strip them without replacing the timestamp.
+    return {
+      ...item,
+      text: parsed.timestampMs !== null ? parsed.text : item.text,
+      owner,
+      timestamp_ms: item.timestamp_ms,
+    };
   }
-  return { ...item, owner, timestamp_ms: item.timestamp_ms ?? null };
+  if (parsed.timestampMs !== null) {
+    return { ...item, text: parsed.text, owner, timestamp_ms: parsed.timestampMs };
+  }
+  return { ...item, owner, timestamp_ms: null };
 }
 
 function exactTaskKey(text: string, timestampMs: number | null): string {
@@ -722,63 +730,149 @@ export function pairActionItemsToMarkdownTasks(
   return result;
 }
 
+interface TaggedActionItem {
+  item: NoteActionItem;
+  kind: "bound" | "overview";
+  prevTaskIndex: number | null;
+}
+
+function pairUniqueByText(
+  itemIndices: ReadonlyArray<number>,
+  taskIndices: ReadonlyArray<number>,
+  itemText: (index: number) => string,
+  taskText: (index: number) => string,
+): Array<[number, number]> {
+  const itemsByText = new Map<string, number[]>();
+  for (const index of itemIndices) {
+    const key = itemText(index);
+    itemsByText.set(key, [...(itemsByText.get(key) ?? []), index]);
+  }
+  const tasksByText = new Map<string, number[]>();
+  for (const index of taskIndices) {
+    const key = taskText(index);
+    tasksByText.set(key, [...(tasksByText.get(key) ?? []), index]);
+  }
+  const pairs: Array<[number, number]> = [];
+  for (const [key, oldIndices] of itemsByText) {
+    const newIndices = tasksByText.get(key);
+    if (oldIndices.length !== 1 || newIndices?.length !== 1) continue;
+    pairs.push([oldIndices[0], newIndices[0]]);
+  }
+  return pairs;
+}
+
 export function reconcileActionItemsForSourceSave(
   previousMarkdown: string,
   nextMarkdown: string,
   previous: ReadonlyArray<NoteActionItem> = [],
 ): NoteActionItem[] {
   const normalizedPrevious = previous.map(normalizeActionItemForMatch);
-  const previousMapping = pairActionItemsToMarkdownTasks(
-    normalizedPrevious,
-    extractMarkdownTasks(previousMarkdown),
-  );
-  const boundPrevious = normalizedPrevious.filter((_, index) => previousMapping[index] !== null);
-  const overviewOnly = normalizedPrevious.filter((_, index) => previousMapping[index] === null);
+  const previousTasks = extractMarkdownTasks(previousMarkdown);
+  const previousMapping = pairActionItemsToMarkdownTasks(normalizedPrevious, previousTasks);
+  const boundEntries: TaggedActionItem[] = [];
+  const overviewEntries: TaggedActionItem[] = [];
+  normalizedPrevious.forEach((item, index) => {
+    const prevTaskIndex = previousMapping[index];
+    if (prevTaskIndex === null) {
+      overviewEntries.push({ item, kind: "overview", prevTaskIndex: null });
+    } else {
+      boundEntries.push({ item, kind: "bound", prevTaskIndex });
+    }
+  });
+  // Bound items take priority over overview-only items on the same exact key.
+  const entries = [...boundEntries, ...overviewEntries];
   const nextTasks = extractMarkdownTasks(nextMarkdown);
-  const boundMapping = pairActionItemsToMarkdownTasks(boundPrevious, nextTasks);
-  const matchedByTask = new Map<number, NoteActionItem>();
-  boundMapping.forEach((taskIndex, itemIndex) => {
-    if (taskIndex === null) return;
-    const task = nextTasks[taskIndex];
-    const old = boundPrevious[itemIndex];
-    matchedByTask.set(taskIndex, {
-      text: task.text,
-      owner: old.owner ?? null,
-      done: task.done,
-      timestamp_ms: task.timestampMs ?? old.timestamp_ms,
-    });
+  const matchedByTask = new Map<number, TaggedActionItem>();
+  const pairings: Array<number | null> = entries.map(() => null);
+
+  // Step 1: exact (normalizedText, timestampMs) occurrence pairing across all old items.
+  const taskQueuesByKey = new Map<string, number[]>();
+  nextTasks.forEach((task, index) => {
+    const key = exactTaskKey(task.text, task.timestampMs);
+    taskQueuesByKey.set(key, [...(taskQueuesByKey.get(key) ?? []), index]);
+  });
+  const taskPosByKey = new Map<string, number>();
+  entries.forEach((entry, entryIndex) => {
+    const key = exactTaskKey(entry.item.text, entry.item.timestamp_ms);
+    const queue = taskQueuesByKey.get(key);
+    if (!queue) return;
+    const position = taskPosByKey.get(key) ?? 0;
+    const taskIndex = queue[position];
+    if (taskIndex === undefined) return;
+    taskPosByKey.set(key, position + 1);
+    pairings[entryIndex] = taskIndex;
+    matchedByTask.set(taskIndex, entry);
   });
 
-  const freeTaskIndices = nextTasks
+  // Step 2: remaining bound items may follow unique text matches even if timestamps changed.
+  const remainingBound = entries
+    .map((entry, index) => ({ entry, index }))
+    .filter(({ entry, index }) => entry.kind === "bound" && pairings[index] === null)
+    .map(({ index }) => index);
+  const remainingTasksAfterExact = nextTasks
     .map((_, index) => index)
     .filter((index) => !matchedByTask.has(index));
-  const freeTasks = freeTaskIndices.map((index) => nextTasks[index]);
-  const overviewMapping = pairActionItemsToMarkdownTasks(overviewOnly, freeTasks);
-  overviewMapping.forEach((localTaskIndex, itemIndex) => {
-    if (localTaskIndex === null) return;
-    const taskIndex = freeTaskIndices[localTaskIndex];
-    const task = nextTasks[taskIndex];
-    const old = overviewOnly[itemIndex];
-    matchedByTask.set(taskIndex, {
-      text: task.text,
-      owner: old.owner ?? null,
-      done: task.done,
-      timestamp_ms: task.timestampMs ?? old.timestamp_ms,
-    });
-  });
+  const boundPairs = pairUniqueByText(
+    remainingBound,
+    remainingTasksAfterExact,
+    (index) => normalizeActionItemText(entries[index].item.text),
+    (index) => normalizeActionItemText(nextTasks[index].text),
+  );
+  for (const [entryIndex, taskIndex] of boundPairs) {
+    pairings[entryIndex] = taskIndex;
+    matchedByTask.set(taskIndex, entries[entryIndex]);
+  }
 
-  const result = nextTasks.map(
-    (task, taskIndex) =>
-      matchedByTask.get(taskIndex) ?? {
+  // Step 3: overview-only items merge only with unique text when timestamps are compatible.
+  const remainingOverview = entries
+    .map((entry, index) => ({ entry, index }))
+    .filter(({ entry, index }) => entry.kind === "overview" && pairings[index] === null)
+    .map(({ index }) => index);
+  const remainingTasks = nextTasks
+    .map((_, index) => index)
+    .filter((index) => !matchedByTask.has(index));
+  const overviewPairs = pairUniqueByText(
+    remainingOverview,
+    remainingTasks,
+    (index) => normalizeActionItemText(entries[index].item.text),
+    (index) => normalizeActionItemText(nextTasks[index].text),
+  );
+  for (const [entryIndex, taskIndex] of overviewPairs) {
+    const old = entries[entryIndex].item;
+    const task = nextTasks[taskIndex];
+    const oldTs = old.timestamp_ms ?? null;
+    if (oldTs !== null && task.timestampMs !== null && oldTs !== task.timestampMs) continue;
+    pairings[entryIndex] = taskIndex;
+    matchedByTask.set(taskIndex, entries[entryIndex]);
+  }
+
+  const result = nextTasks.map((task, taskIndex) => {
+    const matched = matchedByTask.get(taskIndex);
+    if (!matched) {
+      return {
         text: task.text,
         owner: null,
         done: task.done,
         timestamp_ms: task.timestampMs,
-      },
-  );
-  overviewOnly.forEach((item, itemIndex) => {
-    if (overviewMapping[itemIndex] !== null) return;
-    result.push({ ...item, owner: item.owner ?? null });
+      };
+    }
+    const old = matched.item;
+    let done = task.done;
+    if (matched.kind === "bound" && matched.prevTaskIndex !== null) {
+      const prevTask = previousTasks[matched.prevTaskIndex];
+      // Only an explicit source checkbox change may override the structured state.
+      if (prevTask && prevTask.done === task.done) done = old.done;
+    }
+    return {
+      text: task.text,
+      owner: old.owner ?? null,
+      done,
+      timestamp_ms: task.timestampMs ?? old.timestamp_ms ?? null,
+    };
+  });
+  entries.forEach((entry, entryIndex) => {
+    if (entry.kind !== "overview" || pairings[entryIndex] !== null) return;
+    result.push({ ...entry.item, owner: entry.item.owner ?? null });
   });
   return result;
 }

@@ -1379,10 +1379,64 @@ fn extract_fallback_summary(markdown: &str) -> String {
     String::new()
 }
 
+fn is_cjk_boundary(c: char) -> bool {
+    matches!(c, '\u{2E80}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{FF00}'..='\u{FFEF}')
+}
+
+fn join_soft_lines(parts: &[String]) -> String {
+    let mut result = String::new();
+    for part in parts {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some(prev) = result.chars().last() {
+            let next = part.chars().next().unwrap_or(' ');
+            if !is_cjk_boundary(prev) && !is_cjk_boundary(next) {
+                result.push(' ');
+            }
+        }
+        result.push_str(part);
+    }
+    result
+}
+
+fn is_list_item(trimmed: &str) -> bool {
+    let mut chars = trimmed.chars();
+    match chars.next() {
+        Some('-' | '*' | '+') => chars.next().is_some_and(char::is_whitespace),
+        Some(c) if c.is_ascii_digit() => {
+            let rest = trimmed.trim_start_matches(|c: char| c.is_ascii_digit());
+            rest.strip_prefix('.')
+                .and_then(|r| r.chars().next())
+                .is_some_and(char::is_whitespace)
+        }
+        _ => false,
+    }
+}
+
+fn is_markdown_rule(trimmed: &str) -> bool {
+    let compact: Vec<char> = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    compact.len() >= 3 && matches!(compact.first(), Some('-' | '*' | '_')) && compact.iter().all(|c| *c == compact[0])
+}
+
 fn extract_checkbox_items(markdown: &str) -> Vec<NoteActionItem> {
+    let lines: Vec<&str> = markdown.lines().collect();
     let mut items = Vec::new();
-    for line in markdown.lines() {
-        let trimmed = line.trim();
+    let mut in_fence = false;
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        if line.trim().starts_with("```") {
+            in_fence = !in_fence;
+            i += 1;
+            continue;
+        }
+        if in_fence {
+            i += 1;
+            continue;
+        }
+        let trimmed = line.trim_start();
         let (done, rest) = if let Some(r) = trimmed.strip_prefix("- [ ] ") {
             (false, r)
         } else if let Some(r) = trimmed
@@ -1391,9 +1445,35 @@ fn extract_checkbox_items(markdown: &str) -> Vec<NoteActionItem> {
         {
             (true, r)
         } else {
+            i += 1;
             continue;
         };
-        let (text, timestamp_ms) = split_action_timestamp(rest.trim());
+        let mut parts = vec![rest.to_string()];
+        let mut j = i + 1;
+        while j < lines.len() {
+            let next = lines[j];
+            if next.trim().is_empty() {
+                break;
+            }
+            let next_trimmed = next.trim_start();
+            if next_trimmed.starts_with('#')
+                || next_trimmed.starts_with("```")
+                || next_trimmed.starts_with('>')
+                || is_list_item(next_trimmed)
+                || is_markdown_rule(next_trimmed)
+            {
+                break;
+            }
+            let leading = &next[..next.len() - next_trimmed.len()];
+            let indent: usize = leading.chars().map(|c| if c == '\t' { 4 } else { 1 }).sum();
+            if indent < 2 {
+                break;
+            }
+            parts.push(next_trimmed.trim_end().to_string());
+            j += 1;
+        }
+        let merged = join_soft_lines(&parts);
+        let (text, timestamp_ms) = split_action_timestamp(&merged);
         if !text.is_empty() {
             items.push(NoteActionItem {
                 text,
@@ -1402,6 +1482,7 @@ fn extract_checkbox_items(markdown: &str) -> Vec<NoteActionItem> {
                 timestamp_ms,
             });
         }
+        i = j;
     }
     items
 }
@@ -1433,6 +1514,8 @@ fn parse_action_timestamp(token: &str) -> Option<u64> {
 }
 
 fn split_action_timestamp(text: &str) -> (String, Option<u64>) {
+    let mut output = String::with_capacity(text.len());
+    let mut first_timestamp: Option<u64> = None;
     let mut search_from = 0;
     while let Some(rel_start) = text[search_from..].find('[') {
         let start = search_from + rel_start;
@@ -1440,14 +1523,19 @@ fn split_action_timestamp(text: &str) -> (String, Option<u64>) {
             break;
         };
         let end = start + 1 + rel_end;
+        output.push_str(&text[search_from..start]);
         if let Some(ms) = parse_action_timestamp(&text[start + 1..end]) {
-            let cleaned = format!("{}{}", &text[..start], &text[end + 1..]);
-            let normalized = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-            return (normalized, Some(ms));
+            if first_timestamp.is_none() {
+                first_timestamp = Some(ms);
+            }
+        } else {
+            output.push_str(&text[start..=end]);
         }
-        search_from = start + 1;
+        search_from = end + 1;
     }
-    (text.to_string(), None)
+    output.push_str(&text[search_from..]);
+    let normalized = output.split_whitespace().collect::<Vec<_>>().join(" ");
+    (normalized, first_timestamp)
 }
 
 #[cfg(test)]
@@ -1651,5 +1739,25 @@ mod tests {
         assert_eq!(items[0].timestamp_ms, Some(11_000));
         assert_eq!(items[1].text, "复核 [00:85]");
         assert_eq!(items[1].timestamp_ms, None);
+    }
+
+    #[test]
+    fn removes_all_valid_timestamps_and_keeps_first() {
+        let raw = "# 会议纪要\n\n- [ ] 复核合同 [00:11] [00:22]\n";
+        let items = extract_checkbox_items(raw);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].text, "复核合同");
+        assert_eq!(items[0].timestamp_ms, Some(11_000));
+    }
+
+    #[test]
+    fn merges_indented_continuation_into_checkbox_item() {
+        let raw = "# 会议纪要\n\n- [ ] 复核合同 [00:11]\n  补齐附件\n";
+        let items = extract_checkbox_items(raw);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].text.contains("复核合同"));
+        assert!(items[0].text.contains("补齐附件"));
+        assert!(!items[0].text.contains("[00:11]"));
+        assert_eq!(items[0].timestamp_ms, Some(11_000));
     }
 }

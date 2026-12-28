@@ -660,7 +660,8 @@ export const useAiStore = defineStore("ai", () => {
     const oldTask = oldTasks[taskIndex];
     const desiredDone = targetDone ?? !(oldTask?.done ?? false);
     const nextMarkdown = setMarkdownTask(note.markdown, taskIndex, desiredDone);
-    const nextTask = extractMarkdownTasks(nextMarkdown)[taskIndex];
+    const nextTasks = extractMarkdownTasks(nextMarkdown);
+    const nextTask = nextTasks[taskIndex];
     const targetItemIndex = mapping.findIndex((taskIndexForItem) => taskIndexForItem === taskIndex);
     const actionItems: NoteActionItem[] = previousItems.map((item, index) => {
       if (index !== targetItemIndex) return item;
@@ -671,14 +672,19 @@ export const useAiStore = defineStore("ai", () => {
         timestamp_ms: nextTask?.timestampMs ?? item.timestamp_ms,
       };
     });
-    if (targetItemIndex < 0 && nextTask) {
+    const nextMapping = pairActionItemsToMarkdownTasks(actionItems, nextTasks);
+    const pairedTasks = new Set(
+      nextMapping.filter((taskIndexForItem): taskIndexForItem is number => taskIndexForItem !== null),
+    );
+    nextTasks.forEach((task, index) => {
+      if (pairedTasks.has(index)) return;
       actionItems.push({
-        text: nextTask.text,
+        text: task.text,
         owner: null,
-        done: desiredDone,
-        timestamp_ms: nextTask.timestampMs,
+        done: task.done,
+        timestamp_ms: task.timestampMs,
       });
-    }
+    });
     const nextStructured = note.structured
       ? {
           ...(JSON.parse(JSON.stringify(note.structured)) as NonNullable<SessionNoteRow["structured"]>),
