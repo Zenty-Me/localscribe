@@ -177,9 +177,24 @@ function openSettingsFromSidebar(): void {
   app.openSettings(settingsTarget.value);
 }
 
+async function ensureCloseListener(): Promise<void> {
+  if (unlistenCloseRequested || unmounted) return;
+  const pending = ipc().onCloseRequested?.(handleCloseRequested);
+  if (!pending) return;
+  try {
+    const dispose = await pending;
+    if (unmounted || unlistenCloseRequested) dispose();
+    else unlistenCloseRequested = dispose;
+  } catch {
+    // 忽略无事件桥环境
+  }
+}
+
 async function boot(): Promise<void> {
   booting.value = true;
   try {
+    await ensureCloseListener();
+    if (unmounted) return;
     await app.initialize();
     if (app.initialized && app.bootstrap) {
       session.hydrate(app.bootstrap);
@@ -231,16 +246,6 @@ function handleGlobalKeydown(event: KeyboardEvent): void {
 onMounted(() => {
   void boot();
   window.addEventListener("keydown", handleGlobalKeydown);
-  const transport = ipc();
-  const pendingUnlisten = transport.onCloseRequested?.(handleCloseRequested);
-  if (pendingUnlisten) {
-    void pendingUnlisten
-      .then((dispose) => {
-        if (unmounted) dispose();
-        else unlistenCloseRequested = dispose;
-      })
-      .catch(() => {});
-  }
 });
 
 onUnmounted(() => {
