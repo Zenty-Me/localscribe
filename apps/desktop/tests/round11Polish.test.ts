@@ -242,7 +242,14 @@ describe("round 11 polish regressions", () => {
       { text: "新增待办", owner: null, done: false, timestamp_ms: 30_000 },
     ]);
     expect(extractMarkdownTasks("```md\n- [ ] 代码块内\n```\n- [x] 正文 [00:05]")).toEqual([
-      { text: "正文", done: true, timestampMs: 5000 },
+      {
+        text: "正文",
+        done: true,
+        timestampMs: 5000,
+        firstLineText: "正文",
+        plainText: "正文",
+        plainFirstLineText: "正文",
+      },
     ]);
   });
 

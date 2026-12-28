@@ -6,6 +6,9 @@ import type { ViewId } from "@/stores/app";
 import { useSessionStore } from "@/stores/session";
 import { useModelsStore } from "@/stores/models";
 import { useAiStore } from "@/stores/ai";
+import { useHistoryStore } from "@/stores/history";
+import { ipc } from "@/services/ipc";
+import ConfirmDialog from "@/components/ConfirmDialog.vue";
 import LiveView from "@/views/LiveView.vue";
 import HistoryView from "@/views/HistoryView.vue";
 import SettingsView from "@/views/SettingsView.vue";
@@ -20,10 +23,46 @@ const app = useAppStore();
 const session = useSessionStore();
 const models = useModelsStore();
 const ai = useAiStore();
+const history = useHistoryStore();
 
 const booting = ref(true);
 const sidebarCollapsed = ref(false);
 const sidebarToggle = ref<HTMLButtonElement | null>(null);
+const closeConfirmOpen = ref(false);
+let unlistenCloseRequested: (() => void) | null = null;
+let unmounted = false;
+
+const closeDirtyNoteCount = computed(() => ai.dirtySourceDraftCount);
+const closeDirtySourceCount = computed(
+  () => history.dirtySegmentDraftCount + (session.hasDirtyEditDraft ? 1 : 0),
+);
+const hasUnsavedDrafts = computed(
+  () => closeDirtyNoteCount.value > 0 || closeDirtySourceCount.value > 0,
+);
+const closeConfirmMessage = computed(() => {
+  const parts: string[] = [];
+  if (closeDirtyNoteCount.value > 0) parts.push(`${closeDirtyNoteCount.value} 份 AI 笔记修改`);
+  if (closeDirtySourceCount.value > 0) parts.push(`${closeDirtySourceCount.value} 处原文修改`);
+  return `有 ${parts.join("、")}尚未保存，退出将丢失这些修改。`;
+});
+
+function handleCloseRequested(): void {
+  if (closeConfirmOpen.value) return;
+  if (!hasUnsavedDrafts.value) {
+    void ipc().confirmWindowClose();
+    return;
+  }
+  closeConfirmOpen.value = true;
+}
+
+function cancelCloseConfirm(): void {
+  closeConfirmOpen.value = false;
+}
+
+function confirmCloseDiscard(): void {
+  closeConfirmOpen.value = false;
+  void ipc().confirmWindowClose();
+}
 
 const PRIMARY_NAV: ReadonlyArray<{
   id: "live" | "history";
@@ -192,9 +231,22 @@ function handleGlobalKeydown(event: KeyboardEvent): void {
 onMounted(() => {
   void boot();
   window.addEventListener("keydown", handleGlobalKeydown);
+  const transport = ipc();
+  const pendingUnlisten = transport.onCloseRequested?.(handleCloseRequested);
+  if (pendingUnlisten) {
+    void pendingUnlisten
+      .then((dispose) => {
+        if (unmounted) dispose();
+        else unlistenCloseRequested = dispose;
+      })
+      .catch(() => {});
+  }
 });
 
 onUnmounted(() => {
+  unmounted = true;
+  unlistenCloseRequested?.();
+  unlistenCloseRequested = null;
   window.removeEventListener("keydown", handleGlobalKeydown);
 });
 </script>
@@ -406,4 +458,14 @@ onUnmounted(() => {
   <AppToastStack />
   <AiConfigModal />
   <ImportVideoModal />
+  <ConfirmDialog
+    v-if="closeConfirmOpen"
+    title="有未保存的修改"
+    :message="closeConfirmMessage"
+    cancel-label="返回编辑"
+    confirm-label="放弃并退出"
+    danger
+    @cancel="cancelCloseConfirm"
+    @confirm="confirmCloseDiscard"
+  />
 </template>

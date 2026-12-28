@@ -41,6 +41,7 @@ pub struct AppState {
     pub active_video_jobs: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pub allow_close: AtomicBool,
     pub closing_in_progress: AtomicBool,
+    pub frontend_ready: AtomicBool,
 }
 
 impl AppState {
@@ -106,6 +107,7 @@ impl AppState {
             active_video_jobs: Arc::new(Mutex::new(HashMap::new())),
             allow_close: AtomicBool::new(false),
             closing_in_progress: AtomicBool::new(false),
+            frontend_ready: AtomicBool::new(false),
         }))
     }
 

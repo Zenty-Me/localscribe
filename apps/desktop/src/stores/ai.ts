@@ -302,6 +302,24 @@ export const useAiStore = defineStore("ai", () => {
     return Boolean(noteId && drafts.value[noteId]?.dirty);
   }
 
+  function findSavedNote(noteId: string): SessionNoteRow | null {
+    for (const list of Object.values(notesBySession.value)) {
+      const found = list.find((note) => note.note_id === noteId);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  const dirtySourceDraftCount = computed(() => {
+    let count = 0;
+    for (const [noteId, draft] of Object.entries(drafts.value)) {
+      if (!draft.dirty) continue;
+      const saved = findSavedNote(noteId);
+      if (!saved || saved.markdown !== draft.markdown) count += 1;
+    }
+    return count;
+  });
+
   function setVisualOptions(patch: Partial<NoteVisualOptions>): void {
     visualOptions.value = { ...visualOptions.value, ...patch };
     if (patch.include_ai_images !== undefined) {
@@ -667,7 +685,7 @@ export const useAiStore = defineStore("ai", () => {
       if (index !== targetItemIndex) return item;
       return {
         ...item,
-        text: nextTask?.text ?? item.text,
+        text: nextTask ? nextTask.plainText || nextTask.text : item.text,
         done: desiredDone,
         timestamp_ms: nextTask?.timestampMs ?? item.timestamp_ms,
       };
@@ -679,7 +697,7 @@ export const useAiStore = defineStore("ai", () => {
     nextTasks.forEach((task, index) => {
       if (pairedTasks.has(index)) return;
       actionItems.push({
-        text: task.text,
+        text: task.plainText || task.text,
         owner: null,
         done: task.done,
         timestamp_ms: task.timestampMs,
@@ -1177,6 +1195,7 @@ export const useAiStore = defineStore("ai", () => {
     setNoteDraft,
     clearNoteDraft,
     hasUnsavedDraft,
+    dirtySourceDraftCount,
     activeProfile,
     hasConfiguredProvider,
     hasImageGen,

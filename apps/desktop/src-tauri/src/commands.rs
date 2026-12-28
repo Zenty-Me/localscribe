@@ -319,7 +319,18 @@ pub struct AiJobReceipt {
 
 #[tauri::command(async)]
 pub fn get_bootstrap(state: State<'_, Arc<AppState>>) -> AppResult<BootstrapPayload> {
-    state.controller.bootstrap()
+    let payload = state.controller.bootstrap()?;
+    state.frontend_ready.store(true, Ordering::SeqCst);
+    Ok(payload)
+}
+
+#[tauri::command(async)]
+pub fn confirm_window_close(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+) -> AppResult<()> {
+    state.start_graceful_close(window.as_ref().window());
+    Ok(())
 }
 
 #[tauri::command(async)]

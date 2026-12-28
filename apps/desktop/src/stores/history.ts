@@ -1,4 +1,4 @@
-import { ref } from "vue";
+import { computed, ref } from "vue";
 import { defineStore } from "pinia";
 import { ipc } from "@/services/ipc";
 import { makeAppError, toAppError } from "@/services/errors";
@@ -63,6 +63,21 @@ export const useHistoryStore = defineStore("history", () => {
   const deletingSessionId = ref<string | null>(null);
 
   const segmentDrafts = ref<Record<string, SegmentEditDraft>>({});
+  const dirtySegmentDraftCount = computed(() => {
+    let count = 0;
+    const activeId = selectedSessionId.value;
+    for (const [key, draft] of Object.entries(segmentDrafts.value)) {
+      const separator = key.indexOf(":");
+      const sessionKey = separator >= 0 ? key.slice(0, separator) : "";
+      const segmentKey = separator >= 0 ? key.slice(separator + 1) : "";
+      const saved =
+        sessionKey === activeId
+          ? segments.value.find((segment) => segment.segment_id === segmentKey)
+          : undefined;
+      if (!saved || saved.text !== draft.text) count += 1;
+    }
+    return count;
+  });
   const revisions = ref<RevisionRow[]>([]);
   const revisionsSegmentId = ref<string | null>(null);
   const revisionsLoading = ref(false);
@@ -511,6 +526,7 @@ export const useHistoryStore = defineStore("history", () => {
     deleting,
     deletingSessionId,
     segmentDrafts,
+    dirtySegmentDraftCount,
     revisions,
     revisionsSegmentId,
     revisionsLoading,

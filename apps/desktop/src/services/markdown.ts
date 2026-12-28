@@ -529,6 +529,25 @@ export interface MarkdownTask {
   text: string;
   done: boolean;
   timestampMs: number | null;
+  firstLineText: string;
+  plainText: string;
+  plainFirstLineText: string;
+}
+
+export function stripInlineEmphasis(text: string): string {
+  let current = text;
+  for (let pass = 0; pass < 5; pass += 1) {
+    const next = current
+      .replace(/\*\*\*([^*]+)\*\*\*/g, "$1")
+      .replace(/\*\*([^*]+)\*\*/g, "$1")
+      .replace(/__([^_]+)__/g, "$1")
+      .replace(/~~([^~]+)~~/g, "$1")
+      .replace(/`([^`]+)`/g, "$1")
+      .replace(/\*([^*]+)\*/g, "$1");
+    if (next === current) return current;
+    current = next;
+  }
+  return current;
 }
 
 function parseTaskText(rawText: string): { text: string; timestampMs: number | null } {
@@ -591,7 +610,17 @@ export function extractMarkdownTasks(markdown: string): MarkdownTask[] {
       break;
     }
     const parsed = parseTaskText(joinSoftLines(parts));
-    tasks.push({ text: parsed.text, done: task[1].toLowerCase() === "x", timestampMs: parsed.timestampMs });
+    const firstLineText = parseTaskText(task[2]).text;
+    const plainText = normalizeActionItemText(stripInlineEmphasis(parsed.text));
+    const plainFirstLineText = normalizeActionItemText(stripInlineEmphasis(firstLineText));
+    tasks.push({
+      text: parsed.text,
+      done: task[1].toLowerCase() === "x",
+      timestampMs: parsed.timestampMs,
+      firstLineText,
+      plainText,
+      plainFirstLineText,
+    });
     i = j;
   }
   return tasks;
@@ -627,6 +656,66 @@ export function normalizeActionItemForMatch(item: NoteActionItem): NoteActionIte
 
 function exactTaskKey(text: string, timestampMs: number | null): string {
   return `${normalizeActionItemText(text)}\u0000${timestampMs ?? "null"}`;
+}
+
+function itemFallbackKeys(item: NoteActionItem): string[] {
+  const keys = new Set<string>();
+  const normalized = normalizeActionItemText(item.text);
+  if (!normalized) return [];
+  keys.add(normalized);
+  const plain = normalizeActionItemText(stripInlineEmphasis(normalized));
+  if (plain) keys.add(plain);
+  return [...keys];
+}
+
+function taskFallbackKeys(task: MarkdownTask): string[] {
+  const keys = new Set<string>();
+  for (const candidate of [task.plainText, task.firstLineText, task.plainFirstLineText, task.text]) {
+    if (!candidate) continue;
+    const normalized = normalizeActionItemText(candidate);
+    if (!normalized) continue;
+    keys.add(normalized);
+    const plain = normalizeActionItemText(stripInlineEmphasis(normalized));
+    if (plain) keys.add(plain);
+  }
+  return [...keys];
+}
+
+function isFallbackTaskMatch(item: NoteActionItem, task: MarkdownTask): boolean {
+  if ((item.timestamp_ms ?? null) !== (task.timestampMs ?? null)) return false;
+  const itemKeys = itemFallbackKeys(item);
+  if (itemKeys.length === 0) return false;
+  const taskKeys = new Set(taskFallbackKeys(task));
+  return itemKeys.some((key) => taskKeys.has(key));
+}
+
+function pairUniqueFallback(
+  itemIndices: ReadonlyArray<number>,
+  taskIndices: ReadonlyArray<number>,
+  matches: (itemIndex: number, taskIndex: number) => boolean,
+): Array<[number, number]> {
+  const itemCandidates = new Map<number, number[]>();
+  const taskCandidates = new Map<number, number[]>();
+  for (const itemIndex of itemIndices) {
+    const candidates: number[] = [];
+    for (const taskIndex of taskIndices) {
+      if (!matches(itemIndex, taskIndex)) continue;
+      candidates.push(taskIndex);
+      const existing = taskCandidates.get(taskIndex) ?? [];
+      existing.push(itemIndex);
+      taskCandidates.set(taskIndex, existing);
+    }
+    itemCandidates.set(itemIndex, candidates);
+  }
+  const pairs: Array<[number, number]> = [];
+  for (const itemIndex of itemIndices) {
+    const candidates = itemCandidates.get(itemIndex) ?? [];
+    if (candidates.length !== 1) continue;
+    const taskIndex = candidates[0];
+    if ((taskCandidates.get(taskIndex) ?? []).length !== 1) continue;
+    pairs.push([itemIndex, taskIndex]);
+  }
+  return pairs;
 }
 
 /**
@@ -677,6 +766,22 @@ export function matchActionItemsToMarkdownTasks(
     if (itemIndices.length !== 1 || taskIndices?.length !== 1) continue;
     result[itemIndices[0]] = taskIndices[0];
   }
+
+  const usedTasks = new Set(result.filter((value): value is number => value !== null));
+  const unmatchedItems = normalizedItems
+    .map((_, index) => index)
+    .filter((index) => result[index] === null);
+  const unmatchedTasks = mdTasks
+    .map((_, index) => index)
+    .filter((index) => !usedTasks.has(index));
+  const fallbackPairs = pairUniqueFallback(
+    unmatchedItems,
+    unmatchedTasks,
+    (itemIndex, taskIndex) => isFallbackTaskMatch(normalizedItems[itemIndex], mdTasks[taskIndex]),
+  );
+  for (const [itemIndex, taskIndex] of fallbackPairs) {
+    result[itemIndex] = taskIndex;
+  }
   return result;
 }
 
@@ -726,6 +831,22 @@ export function pairActionItemsToMarkdownTasks(
     const taskIndices = remainingTasks.get(key);
     if (itemIndices.length !== 1 || taskIndices?.length !== 1) continue;
     result[itemIndices[0]] = taskIndices[0];
+  }
+
+  const usedTasks = new Set(result.filter((value): value is number => value !== null));
+  const unmatchedItems = normalizedItems
+    .map((_, index) => index)
+    .filter((index) => result[index] === null);
+  const unmatchedTasks = mdTasks
+    .map((_, index) => index)
+    .filter((index) => !usedTasks.has(index));
+  const fallbackPairs = pairUniqueFallback(
+    unmatchedItems,
+    unmatchedTasks,
+    (itemIndex, taskIndex) => isFallbackTaskMatch(normalizedItems[itemIndex], mdTasks[taskIndex]),
+  );
+  for (const [itemIndex, taskIndex] of fallbackPairs) {
+    result[itemIndex] = taskIndex;
   }
   return result;
 }
@@ -823,6 +944,24 @@ export function reconcileActionItemsForSourceSave(
     matchedByTask.set(taskIndex, entries[entryIndex]);
   }
 
+  const fallbackBound = entries
+    .map((entry, index) => ({ entry, index }))
+    .filter(({ entry, index }) => entry.kind === "bound" && pairings[index] === null)
+    .map(({ index }) => index);
+  const fallbackBoundTasks = nextTasks
+    .map((_, index) => index)
+    .filter((index) => !matchedByTask.has(index));
+  const boundFallbackPairs = pairUniqueFallback(
+    fallbackBound,
+    fallbackBoundTasks,
+    (entryIndex, taskIndex) =>
+      isFallbackTaskMatch(entries[entryIndex].item, nextTasks[taskIndex]),
+  );
+  for (const [entryIndex, taskIndex] of boundFallbackPairs) {
+    pairings[entryIndex] = taskIndex;
+    matchedByTask.set(taskIndex, entries[entryIndex]);
+  }
+
   // Step 3: overview-only items merge only with unique text when timestamps are compatible.
   const remainingOverview = entries
     .map((entry, index) => ({ entry, index }))
@@ -846,11 +985,29 @@ export function reconcileActionItemsForSourceSave(
     matchedByTask.set(taskIndex, entries[entryIndex]);
   }
 
+  const fallbackOverview = entries
+    .map((entry, index) => ({ entry, index }))
+    .filter(({ entry, index }) => entry.kind === "overview" && pairings[index] === null)
+    .map(({ index }) => index);
+  const fallbackOverviewTasks = nextTasks
+    .map((_, index) => index)
+    .filter((index) => !matchedByTask.has(index));
+  const overviewFallbackPairs = pairUniqueFallback(
+    fallbackOverview,
+    fallbackOverviewTasks,
+    (entryIndex, taskIndex) =>
+      isFallbackTaskMatch(entries[entryIndex].item, nextTasks[taskIndex]),
+  );
+  for (const [entryIndex, taskIndex] of overviewFallbackPairs) {
+    pairings[entryIndex] = taskIndex;
+    matchedByTask.set(taskIndex, entries[entryIndex]);
+  }
+
   const result = nextTasks.map((task, taskIndex) => {
     const matched = matchedByTask.get(taskIndex);
     if (!matched) {
       return {
-        text: task.text,
+        text: task.plainText || task.text,
         owner: null,
         done: task.done,
         timestamp_ms: task.timestampMs,
@@ -864,7 +1021,7 @@ export function reconcileActionItemsForSourceSave(
       if (prevTask && prevTask.done === task.done) done = old.done;
     }
     return {
-      text: task.text,
+      text: task.plainText || task.text,
       owner: old.owner ?? null,
       done,
       timestamp_ms: task.timestampMs ?? old.timestamp_ms ?? null,
@@ -883,3 +1040,5 @@ export function syncActionItemsFromMarkdown(
 ): NoteActionItem[] {
   return reconcileActionItemsForSourceSave(markdown, markdown, previous);
 }
+
+export const syncStructuredTasks = reconcileActionItemsForSourceSave;

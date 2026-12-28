@@ -1,4 +1,5 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import type {
   AckRenderReq,
   ActivateModelReq,
@@ -110,6 +111,8 @@ export interface IpcTransport {
   cancelVideoImport(req: CancelVideoImportReq): Promise<void>;
   captureVideoFrame(req: CaptureVideoFrameReq): Promise<AssetCaptureResult>;
   generateNoteImage(req: GenerateNoteImageReq): Promise<AssetCaptureResult>;
+  confirmWindowClose(): Promise<void>;
+  onCloseRequested?(handler: () => void): Promise<() => void>;
 }
 
 interface RawEpochRow {
@@ -371,6 +374,14 @@ class TauriIpcTransport implements IpcTransport {
 
   generateNoteImage(req: GenerateNoteImageReq): Promise<AssetCaptureResult> {
     return invoke<AssetCaptureResult>("generate_note_image", { req });
+  }
+
+  confirmWindowClose(): Promise<void> {
+    return invoke<void>("confirm_window_close");
+  }
+
+  onCloseRequested(handler: () => void): Promise<() => void> {
+    return listen("app:close_requested", () => handler());
   }
 }
 

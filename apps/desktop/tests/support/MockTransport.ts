@@ -142,6 +142,12 @@ export class MockTransport implements IpcTransport {
   deleteNoteRequests: DeleteNoteReq[] = [];
   exportNoteImpl: ((req: ExportNoteReq) => Promise<ExportReceipt>) | null = null;
   exportNoteRequests: ExportNoteReq[] = [];
+  confirmWindowCloseCalls = 0;
+  closeRequestHandlers = new Set<() => void>();
+
+  emitCloseRequested(): void {
+    for (const handler of [...this.closeRequestHandlers]) handler();
+  }
 
   subscribePendingSnapshots?: () => void;
 
@@ -479,6 +485,17 @@ export class MockTransport implements IpcTransport {
       asset_url: `localscribe-asset://${req.session_id}/ai_mock.png`,
       local_path: "ai_mock.png",
       caption: req.caption ?? "AI 配图",
+    };
+  }
+
+  async confirmWindowClose(): Promise<void> {
+    this.confirmWindowCloseCalls += 1;
+  }
+
+  async onCloseRequested(handler: () => void): Promise<() => void> {
+    this.closeRequestHandlers.add(handler);
+    return () => {
+      this.closeRequestHandlers.delete(handler);
     };
   }
 }

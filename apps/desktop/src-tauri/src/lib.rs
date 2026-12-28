@@ -11,7 +11,7 @@ use std::path::Component;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use tauri::{Manager, WindowEvent};
+use tauri::{Emitter, Manager, WindowEvent};
 
 use crate::state::AppState;
 
@@ -175,7 +175,15 @@ pub fn run() {
                     return;
                 }
                 api.prevent_close();
-                state.start_graceful_close(window.clone());
+                let frontend_ready = state.frontend_ready.load(Ordering::SeqCst);
+                let closing = state.closing_in_progress.load(Ordering::SeqCst);
+                if frontend_ready && !closing {
+                    if window.emit("app:close_requested", ()).is_err() {
+                        state.start_graceful_close(window.clone());
+                    }
+                } else {
+                    state.start_graceful_close(window.clone());
+                }
             }
             WindowEvent::Destroyed => {
                 let Some(state) = window.try_state::<Arc<AppState>>() else {
@@ -187,6 +195,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_bootstrap,
+            commands::confirm_window_close,
             commands::get_status,
             commands::list_devices,
             commands::check_runtime,

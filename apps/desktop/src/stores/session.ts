@@ -159,6 +159,16 @@ export const useSessionStore = defineStore("session", () => {
   );
   const isLive = computed(() => state.value === "live");
   const isPaused = computed(() => state.value === "paused");
+  const hasDirtyEditDraft = computed(() => {
+    const draft = editingDraft.value;
+    if (!draft) return false;
+    const segment =
+      draft.sessionId === sessionId.value
+        ? segments.value.find((item) => item.segment_id === draft.segmentId)
+        : undefined;
+    if (!segment) return true;
+    return draft.text !== segment.text;
+  });
 
   function resetSessionData(): void {
     active.value = null;
@@ -1269,6 +1279,7 @@ export const useSessionStore = defineStore("session", () => {
     editError,
     isLive,
     isPaused,
+    hasDirtyEditDraft,
     editDraft: editor.draft,
     editSaving: editor.saving,
     attach,
