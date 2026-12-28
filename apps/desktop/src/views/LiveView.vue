@@ -995,7 +995,13 @@ function dismissConflict(): void {
       role="status"
     >
       <div>
-        <strong>转写文字已保存，共 {{ session.stoppedSummary.saved_count }} 段</strong>
+        <strong>
+          {{
+            session.stoppedSummary.end_reason === "silence_timeout"
+              ? `长时间未检测到声音，已自动停止录音（已保存 ${session.stoppedSummary.saved_count} 段）`
+              : `转写文字已保存，共 ${session.stoppedSummary.saved_count} 段`
+          }}
+        </strong>
         <p>
           {{
             ai.generating
@@ -1023,6 +1029,21 @@ function dismissConflict(): void {
         <button class="btn btn-ghost btn-small" type="button" @click="viewRecordedSession">
           查看原文
         </button>
+      </div>
+    </div>
+
+    <div
+      v-else-if="
+        session.state === 'idle' &&
+        session.unsavedCount === 0 &&
+        session.stoppedSummary?.end_reason === 'silence_timeout'
+      "
+      class="banner banner-info"
+      role="status"
+    >
+      <div>
+        <strong>长时间未检测到声音，已自动停止录音</strong>
+        <p>本次录音未捕获到有效语音，重新开始即可继续转写。</p>
       </div>
     </div>
 

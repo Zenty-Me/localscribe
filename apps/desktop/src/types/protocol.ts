@@ -383,6 +383,7 @@ export interface StoppedSummary {
   gap_count: number;
   gap_ms: number;
   unsaved_count: number;
+  end_reason?: string | null;
 }
 
 export interface SessionListPage {

@@ -11,7 +11,7 @@ import App from "@/App.vue";
 import DiagnosticsView from "@/views/DiagnosticsView.vue";
 import LiveView from "@/views/LiveView.vue";
 import type { SessionListPage, SubscribeReq, SubscriptionAck, WireEvent } from "@/types/protocol";
-import { SESSION_ID, makeProgress, makeStatus, makeSubscriptionAck } from "./support/fixtures";
+import { SESSION_ID, makeProgress, makeSnapshot, makeStatus, makeSubscriptionAck } from "./support/fixtures";
 import { MockTransport } from "./support/MockTransport";
 
 function setupPiniaAndTransport(): {
@@ -409,5 +409,57 @@ describe("daemon lifecycle, tray release and autostart", () => {
     expect(transport.unsubscribeRequests).toContainEqual({ subscription_id: "sub-stale" });
     expect(session.sessionId).toBe("sess-fresh");
     expect(session.subscriptionId).toBe("sub-fresh");
+  });
+
+  it("shows silence-timeout toast and banner on LiveView for empty and non-empty recordings", async () => {
+    const { pinia, transport } = setupPiniaAndTransport();
+    const app = useAppStore();
+    await app.initialize();
+    const session = useSessionStore();
+    transport.snapshotQueue.push(makeSnapshot({ last_seq: "0", segments: [] }));
+    await session.attach(SESSION_ID);
+    const emit = transport.subscribeCallbacks[0];
+    const wrapper = mount(LiveView, { global: { plugins: [pinia] } });
+    wrappers.push(wrapper);
+    await flushPromises();
+
+    emit({
+      type: "stopped",
+      summary: {
+        session_id: SESSION_ID,
+        generation: 1,
+        last_seq: "0",
+        saved_count: 0,
+        gap_count: 0,
+        gap_ms: 0,
+        unsaved_count: 0,
+        end_reason: "silence_timeout",
+      },
+    });
+    await flushPromises();
+    await nextTick();
+
+    expect(app.toasts.some((t) => t.kind === "info" && t.message.includes("长时间未检测到声音"))).toBe(true);
+    expect(wrapper.find(".banner-info").text()).toContain("长时间未检测到声音，已自动停止录音");
+    expect(wrapper.find(".complete-bridge").exists()).toBe(false);
+
+    emit({
+      type: "stopped",
+      summary: {
+        session_id: SESSION_ID,
+        generation: 1,
+        last_seq: "5",
+        saved_count: 2,
+        gap_count: 0,
+        gap_ms: 0,
+        unsaved_count: 0,
+        end_reason: "silence_timeout",
+      },
+    });
+    await flushPromises();
+    await nextTick();
+
+    expect(wrapper.find(".complete-bridge").text()).toContain("长时间未检测到声音，已自动停止录音（已保存 2 段）");
+    expect(app.toasts.some((t) => t.message.includes("已保存 2 段"))).toBe(true);
   });
 });

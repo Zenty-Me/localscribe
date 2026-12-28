@@ -422,6 +422,7 @@ pub fn start_session(
         precision: req.precision,
         asr_threads: req.asr_threads.unwrap_or(4),
         playback_speed_x100: req.playback_speed_x100.unwrap_or(100),
+        silence_timeout_ms: localscribe_protocol::DEFAULT_SILENCE_TIMEOUT_MS,
         title: req.title,
     };
     state

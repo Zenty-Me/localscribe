@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError, bounded, select};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError, bounded, never, select, tick};
 use localscribe_audio::{AudioPipeline, AudioPipelineConfig};
 use localscribe_models::ModelService;
 use localscribe_protocol::{
@@ -100,10 +100,18 @@ struct ActiveSession {
     last_error: Option<AppError>,
 }
 
+const REQUESTED_END_PAUSE: u8 = 1;
+const REQUESTED_END_STOP: u8 = 2;
+const REQUESTED_END_SILENCE_TIMEOUT: u8 = 3;
+// Rejects low mic floor noise (~0.0005-0.002) while quiet speech still resets via post-AGC VAD.
+const SILENCE_RMS_THRESHOLD: f32 = 0.005;
+const SILENCE_SPEECH_PROB_THRESHOLD: f32 = 0.35;
+const HUNDRED_NS_PER_MS: u64 = 10_000;
+
 struct RunRuntime {
     run_key: RunKey,
     stop_signal: StopSignal,
-    requested_end: AtomicU8, // 0 none, 1 pause, 2 stop
+    requested_end: AtomicU8, // 0 none, 1 pause, 2 stop, 3 silence_timeout
     cancelled: AtomicBool,
     epoch_end_ms: AtomicU64,
     model_ready: AtomicBool,
@@ -1828,6 +1836,7 @@ fn load_and_run_epoch(shared: &Arc<Shared>, session_id: &str) {
         source_format,
         timeline_ms,
         config.playback_speed_x100,
+        config.silence_timeout_ms,
         DynVad(prepared.vad),
         asr_queue.clone(),
     );
@@ -1970,23 +1979,26 @@ fn finalize_stop(shared: &Arc<Shared>, session_id: &str) {
         .epoch_end_ms
         .load(Ordering::Acquire)
         .max(timeline_ms);
+    let end_reason = if let Some(err) = last_error.as_ref() {
+        format!("error: {}", err.message)
+    } else if run.requested_end.load(Ordering::Acquire) == REQUESTED_END_SILENCE_TIMEOUT {
+        "silence_timeout".to_string()
+    } else {
+        "stopped".to_string()
+    };
     if session_row_created {
         let status = if last_error.is_some() {
             SessionStatus::Error
         } else {
             SessionStatus::Completed
         };
-        let end_reason = last_error
-            .as_ref()
-            .map(|e| format!("error: {}", e.message))
-            .unwrap_or_else(|| "stopped".to_string());
         let op = WriteOp::FinishSession {
             op_id: format!("finish:{session_id}:{generation}:{epoch}:{end_ms}"),
             session_id: session_id.to_string(),
             epoch: if epoch_row_open { Some(epoch) } else { None },
             end_ms,
             status,
-            end_reason,
+            end_reason: end_reason.clone(),
         };
         match shared.deps.storage.write(op) {
             Ok(ack) => {
@@ -2022,15 +2034,17 @@ fn finalize_stop(shared: &Arc<Shared>, session_id: &str) {
         gap_count: active.gap_count,
         gap_ms: active.gap_ms,
         unsaved_count,
+        end_reason: Some(end_reason.clone()),
     };
     ctrl.last_stopped = Some(summary.clone());
     let run_key = run.run_key.clone();
+    let idle_reason = (end_reason == "silence_timeout").then_some(end_reason);
     broadcast_state(
         &mut ctrl,
         SessionState::Idle,
         Some(run_key),
         Some(device_name),
-        None,
+        idle_reason,
     );
     ctrl.broadcast(
         Some(session_id),
@@ -2061,8 +2075,8 @@ fn capture_thread(
         }
         Ok(original) => {
             match run.requested_end.load(Ordering::Acquire) {
-                1 => CaptureEndReason::Paused,
-                2 => CaptureEndReason::Stopped,
+                REQUESTED_END_PAUSE => CaptureEndReason::Paused,
+                REQUESTED_END_STOP | REQUESTED_END_SILENCE_TIMEOUT => CaptureEndReason::Stopped,
                 _ => *original,
             }
         }
@@ -2167,6 +2181,11 @@ struct DspState {
     format: AudioFormat,
     epoch_offset_ms: u64,
     playback_speed_x100: u16,
+    silence_timeout_ms: u64,
+    silence_origin_qpc_100ns: Option<u64>,
+    last_sound_qpc_100ns: Option<u64>,
+    last_sound_wall: Instant,
+    silence_triggered: bool,
     vad: Option<DynVad>,
     pipeline: Option<AudioPipeline<DynVad>>,
     last_processed_seq: u64,
@@ -2187,6 +2206,7 @@ impl DspState {
         format: AudioFormat,
         epoch_offset_ms: u64,
         playback_speed_x100: u16,
+        silence_timeout_ms: u64,
         vad: DynVad,
         asr_queue: Arc<AsrQueue>,
     ) -> Self {
@@ -2198,6 +2218,11 @@ impl DspState {
             format,
             epoch_offset_ms,
             playback_speed_x100,
+            silence_timeout_ms,
+            silence_origin_qpc_100ns: None,
+            last_sound_qpc_100ns: None,
+            last_sound_wall: Instant::now(),
+            silence_triggered: false,
             vad: Some(vad),
             pipeline: None,
             last_processed_seq: 0,
@@ -2207,6 +2232,83 @@ impl DspState {
             asr_queue,
             last_meter: None,
         }
+    }
+
+    fn note_sound(&mut self, qpc_100ns: Option<u64>) {
+        self.last_sound_wall = Instant::now();
+        if let Some(qpc) = qpc_100ns {
+            self.silence_origin_qpc_100ns.get_or_insert(qpc);
+            self.last_sound_qpc_100ns = Some(
+                self.last_sound_qpc_100ns
+                    .map_or(qpc, |prev| prev.max(qpc)),
+            );
+        }
+    }
+
+    fn note_silence_at(&mut self, qpc_100ns: Option<u64>) {
+        if self.silence_timeout_ms == 0 || self.silence_triggered {
+            return;
+        }
+        let Some(qpc) = qpc_100ns else {
+            return;
+        };
+        let origin = *self.silence_origin_qpc_100ns.get_or_insert(qpc);
+        let anchor = self.last_sound_qpc_100ns.unwrap_or(origin);
+        let silent_ms = qpc.saturating_sub(anchor) / HUNDRED_NS_PER_MS;
+        if silent_ms >= self.silence_timeout_ms {
+            self.trigger_silence_timeout();
+        }
+    }
+
+    fn check_wall_silence(&mut self) {
+        if self.silence_timeout_ms == 0 || self.silence_triggered {
+            return;
+        }
+        if self.last_sound_wall.elapsed() >= Duration::from_millis(self.silence_timeout_ms) {
+            self.trigger_silence_timeout();
+        }
+    }
+
+    fn trigger_silence_timeout(&mut self) {
+        if self.silence_triggered {
+            return;
+        }
+        self.silence_triggered = true;
+        let mut ctrl = self.shared.control.lock();
+        if ctrl.state != SessionState::Live {
+            return;
+        }
+        let Some(active) = ctrl
+            .active
+            .as_ref()
+            .filter(|a| a.session_id == self.session_id && Arc::ptr_eq(&a.run, &self.run))
+        else {
+            return;
+        };
+        if self
+            .run
+            .requested_end
+            .compare_exchange(
+                0,
+                REQUESTED_END_SILENCE_TIMEOUT,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return;
+        }
+        self.run.stop_signal.trigger();
+        let run_key = self.run.run_key.clone();
+        let device_name = Some(active.device_name.clone());
+        broadcast_state(
+            &mut ctrl,
+            SessionState::Stopping,
+            Some(run_key),
+            device_name,
+            Some("silence_timeout".to_string()),
+        );
+        self.shared.cv.notify_all();
     }
 
     fn update_queue_metrics(&self) {
@@ -2388,6 +2490,15 @@ impl DspState {
         if self.pipeline.is_none() {
             self.ensure_pipeline(packet.qpc_100ns.unwrap_or(0));
         }
+        let packet_end_qpc = packet.qpc_100ns.map(|qpc| {
+            let dur_100ns = if self.format.rate == 0 {
+                0
+            } else {
+                (u128::from(packet.frames) * 10_000_000 / u128::from(self.format.rate))
+                    .min(u128::from(u64::MAX)) as u64
+            };
+            qpc.saturating_add(dur_100ns)
+        });
         let Some(pipeline) = self.pipeline.as_mut() else {
             return;
         };
@@ -2402,7 +2513,21 @@ impl DspState {
         match pipeline.process_packet(raw) {
             Ok(output) => {
                 self.last_processed_seq = packet.seq;
+                let has_sound = output
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, VadEvent::Begin { .. } | VadEvent::Audio(_)))
+                    || output.level.is_some_and(|l| {
+                        l.speech_active
+                            || l.speech_prob >= SILENCE_SPEECH_PROB_THRESHOLD
+                            || l.rms >= SILENCE_RMS_THRESHOLD
+                    });
                 self.process_output(output.events, output.level);
+                if has_sound {
+                    self.note_sound(packet_end_qpc);
+                } else {
+                    self.note_silence_at(packet_end_qpc);
+                }
                 self.drain_ready_heartbeats();
             }
             Err(err) => {
@@ -2412,6 +2537,9 @@ impl DspState {
     }
 
     fn handle_heartbeat(&mut self, now_100ns: u64, through_seq: u64) {
+        if self.pipeline.is_none() && through_seq == 0 {
+            self.ensure_pipeline(now_100ns);
+        }
         if self.pipeline.is_none() || self.last_processed_seq < through_seq {
             self.queued_heartbeats.push((now_100ns, through_seq));
             return;
@@ -2421,7 +2549,17 @@ impl DspState {
         };
         match pipeline.process_heartbeat(now_100ns, through_seq) {
             Ok(output) => {
+                let has_voice = output
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, VadEvent::Begin { .. } | VadEvent::Audio(_)))
+                    || output.level.is_some_and(|l| l.speech_active);
                 self.process_output(output.events, output.level);
+                if has_voice {
+                    self.note_sound(Some(now_100ns));
+                } else {
+                    self.note_silence_at(Some(now_100ns));
+                }
             }
             Err(err) => {
                 emit_error_event(&self.shared, &self.run, err);
@@ -2460,6 +2598,11 @@ impl DspState {
     }
 
     fn finish_eoi(&mut self, eoi: localscribe_protocol::EndOfInput, raw_rx: &Receiver<OwnedPacket>) {
+        if eoi.reason != CaptureEndReason::Stopped
+            || self.run.requested_end.load(Ordering::Acquire) != 0
+        {
+            self.silence_triggered = true;
+        }
         while let Ok(packet) = raw_rx.try_recv() {
             self.process_packet(packet);
         }
@@ -2500,6 +2643,11 @@ fn dsp_thread(dsp: DspState, raw_rx: Receiver<OwnedPacket>, ctrl_rx: Receiver<Co
     let mut eoi: Option<localscribe_protocol::EndOfInput> = None;
     let mut raw_closed = false;
     let mut ctrl_closed = false;
+    let wall_tick = if dsp.silence_timeout_ms > 0 {
+        tick(Duration::from_millis((dsp.silence_timeout_ms / 4).clamp(50, 1_000)))
+    } else {
+        never()
+    };
     loop {
         while let Ok(msg) = ctrl_rx.try_recv() {
             if let ControlMsg::EndOfInput(end) = msg {
@@ -2543,6 +2691,9 @@ fn dsp_thread(dsp: DspState, raw_rx: Receiver<OwnedPacket>, ctrl_rx: Receiver<Co
                     Ok(packet) => dsp.process_packet(packet),
                     Err(_) => raw_closed = true,
                 }
+            }
+            recv(wall_tick) -> _ => {
+                dsp.check_wall_silence();
             }
         }
     }

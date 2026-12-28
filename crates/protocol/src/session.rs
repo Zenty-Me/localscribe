@@ -31,6 +31,12 @@ fn default_playback_speed_x100() -> u16 {
     100
 }
 
+pub const DEFAULT_SILENCE_TIMEOUT_MS: u64 = 300_000;
+
+pub fn default_silence_timeout_ms() -> u64 {
+    DEFAULT_SILENCE_TIMEOUT_MS
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct StartSessionConfig {
@@ -40,6 +46,8 @@ pub struct StartSessionConfig {
     pub asr_threads: u16,
     #[serde(default = "default_playback_speed_x100")]
     pub playback_speed_x100: u16,
+    #[serde(default = "default_silence_timeout_ms")]
+    pub silence_timeout_ms: u64,
     pub title: Option<String>,
 }
 
@@ -102,6 +110,8 @@ pub struct StoppedSummary {
     pub gap_count: u64,
     pub gap_ms: u64,
     pub unsaved_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

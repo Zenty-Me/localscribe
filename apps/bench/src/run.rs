@@ -848,6 +848,7 @@ pub fn cmd_loopback(cli: &Cli, args: &LoopbackArgs) -> AppResult<i32> {
         precision: args.common.precision.precision(),
         asr_threads: args.threads,
         playback_speed_x100: speed_x100,
+        silence_timeout_ms: 0,
         title: Some("localscribe-bench loopback".to_string()),
     };
     let base = BaseInfo {
@@ -999,6 +1000,7 @@ pub fn cmd_replay(cli: &Cli, args: &ReplayArgs) -> AppResult<i32> {
         precision,
         asr_threads: args.threads,
         playback_speed_x100: speed_x100,
+        silence_timeout_ms: 0,
         title: Some(if args.mock {
             "localscribe-bench replay (mock)".to_string()
         } else {

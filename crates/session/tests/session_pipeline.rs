@@ -210,6 +210,10 @@ fn harness(setup: Setup) -> Harness {
 
 impl Harness {
     fn start(&self) -> localscribe_protocol::OpReceipt {
+        self.start_with_silence_timeout(localscribe_protocol::DEFAULT_SILENCE_TIMEOUT_MS)
+    }
+
+    fn start_with_silence_timeout(&self, silence_timeout_ms: u64) -> localscribe_protocol::OpReceipt {
         self.controller
             .start_session(
                 &self.client_id,
@@ -220,6 +224,7 @@ impl Harness {
                     precision: Precision::Int8,
                     asr_threads: 2,
                     playback_speed_x100: 100,
+                    silence_timeout_ms,
                     title: Some("测试".into()),
                 },
             )
@@ -417,6 +422,7 @@ fn stale_client_and_generation_are_rejected() {
                 precision: Precision::Int8,
                 asr_threads: 1,
                 playback_speed_x100: 100,
+                silence_timeout_ms: localscribe_protocol::DEFAULT_SILENCE_TIMEOUT_MS,
                 title: None,
             },
         )
@@ -434,6 +440,7 @@ fn stale_client_and_generation_are_rejected() {
                 precision: Precision::Int8,
                 asr_threads: 1,
                 playback_speed_x100: 100,
+                silence_timeout_ms: localscribe_protocol::DEFAULT_SILENCE_TIMEOUT_MS,
                 title: None,
             },
         )
@@ -452,6 +459,7 @@ fn stale_client_and_generation_are_rejected() {
                 precision: Precision::Int8,
                 asr_threads: 1,
                 playback_speed_x100: 100,
+                silence_timeout_ms: localscribe_protocol::DEFAULT_SILENCE_TIMEOUT_MS,
                 title: None,
             },
         )
@@ -597,4 +605,81 @@ fn delete_rejects_active_and_broadcasts_session_deleted() {
         }
     }
     assert!(deleted, "expected SessionDeleted event");
+}
+
+#[test]
+fn silence_timeout_auto_stops_after_zero_packet_heartbeats() {
+    let mut src = MockAudioSource::with_default_endpoint();
+    src.push_heartbeat(Some(1_000 * 10_000))
+        .push_heartbeat(Some(5_000 * 10_000))
+        .push_heartbeat(Some(12_000 * 10_000));
+    let mut setup = Setup::default();
+    setup.sources = vec![src];
+    let h = harness(setup);
+    let sub = h.controller.subscribe(&h.client_id, None).unwrap();
+    let started = h.start_with_silence_timeout(10_000);
+    h.wait_state(SessionState::Idle, Duration::from_secs(5));
+
+    let mut stopped_summary = None;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match sub.receiver.recv_timeout(Duration::from_millis(50)) {
+            Ok(SessionEvent::Stopped(summary)) if summary.session_id == started.session_id => {
+                stopped_summary = Some(summary);
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    let summary = stopped_summary.expect("expected Stopped event on silence timeout");
+    assert_eq!(summary.saved_count, 0);
+    assert_eq!(summary.end_reason.as_deref(), Some("silence_timeout"));
+}
+
+#[test]
+fn silence_timeout_resets_on_speech_then_auto_stops_and_saves_segments() {
+    // 48kHz, 960 frames = 20ms per packet.
+    // 25 packets of speech (500ms), then silent packets + heartbeat 6s after speech.
+    let mut src = MockAudioSource::with_default_endpoint();
+    for _ in 0..25 {
+        src.push_packet(960, 0.5);
+    }
+    for _ in 0..50 {
+        src.push_silent(960);
+    }
+    src.push_heartbeat(Some(7_000 * 10_000));
+    let mut setup = Setup::default();
+    setup.sources = vec![src];
+    let h = harness(setup);
+    let sub = h.controller.subscribe(&h.client_id, None).unwrap();
+    let started = h.start_with_silence_timeout(5_000);
+    h.wait_state(SessionState::Idle, Duration::from_secs(5));
+
+    let mut stopped_summary = None;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match sub.receiver.recv_timeout(Duration::from_millis(50)) {
+            Ok(SessionEvent::Stopped(summary)) if summary.session_id == started.session_id => {
+                stopped_summary = Some(summary);
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    let summary = stopped_summary.expect("expected Stopped event after post-speech silence");
+    assert_eq!(summary.saved_count, 1);
+    assert_eq!(summary.end_reason.as_deref(), Some("silence_timeout"));
+    let page = h
+        .controller
+        .get_snapshot(&SnapshotQuery {
+            session_id: started.session_id,
+            before_cursor: None,
+            limit: 50,
+            as_of_seq: None,
+        })
+        .unwrap();
+    assert_eq!(page.session.status, SessionStatus::Completed);
+    assert_eq!(page.segments.len(), 1);
 }

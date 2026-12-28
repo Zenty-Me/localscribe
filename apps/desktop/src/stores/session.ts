@@ -438,6 +438,15 @@ export const useSessionStore = defineStore("session", () => {
         gap_count: summary.gap_count,
       };
     }
+    if (summary.end_reason === "silence_timeout") {
+      useAppStore().pushToast(
+        summary.saved_count > 0
+          ? `长时间未检测到声音，已自动停止录音（已保存 ${summary.saved_count} 段）`
+          : "长时间未检测到声音，已自动停止录音",
+        "info",
+        6000,
+      );
+    }
     void unsubscribeQuietly();
   }
 
