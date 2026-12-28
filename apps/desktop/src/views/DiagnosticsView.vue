@@ -64,8 +64,15 @@ function onThreadsChange(event: Event): void {
   target.value = String(app.preferences.asrThreads);
 }
 
+async function onAutostartChange(event: Event): Promise<void> {
+  const target = event.target as HTMLInputElement;
+  await app.toggleAutostart(target.checked);
+  target.checked = app.autostartEnabled;
+}
+
 onMounted(() => {
   void checkRuntime();
+  void app.loadAutostart();
   if (!ai.configLoaded) {
     void ai.loadConfig().catch(() => {});
   }
@@ -297,6 +304,21 @@ onMounted(() => {
           />
           <p class="field-hint">默认 4，可调范围 1~8；数值超出范围会自动收敛到 1~8。</p>
         </div>
+
+        <label class="choice">
+          <input
+            type="checkbox"
+            :checked="app.autostartEnabled"
+            :disabled="app.autostartLoading"
+            @change="onAutostartChange"
+          />
+          <span>
+            开机静默启动
+            <span class="choice-meta">
+              登录 Windows 时仅在后台托盘启动，不弹出主窗口、不占用浏览器内存
+            </span>
+          </span>
+        </label>
       </div>
     </section>
 

@@ -36,6 +36,30 @@ export interface Preferences {
 }
 
 const PREFS_KEY = "localscribe.preferences";
+const RECOVERED_TOAST_KEY = "localscribe.recoveredToastIds";
+const RECOVERED_TOAST_LIMIT = 20;
+
+function readRecoveredToastIds(): string[] {
+  if (typeof localStorage === "undefined") return [];
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(RECOVERED_TOAST_KEY) ?? "[]");
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item): item is string => typeof item === "string")
+      .slice(-RECOVERED_TOAST_LIMIT);
+  } catch {
+    return [];
+  }
+}
+
+function rememberRecoveredToastIds(ids: string[]): void {
+  if (typeof localStorage === "undefined") return;
+  const merged = [
+    ...readRecoveredToastIds().filter((id) => !ids.includes(id)),
+    ...ids,
+  ].slice(-RECOVERED_TOAST_LIMIT);
+  localStorage.setItem(RECOVERED_TOAST_KEY, JSON.stringify(merged));
+}
 
 function loadPreferences(): Preferences {
   const fallback: Preferences = { defaultPrecision: "int8", asrThreads: 4, playbackSpeedX100: 100 };
@@ -88,6 +112,8 @@ export const useAppStore = defineStore("app", () => {
     playbackSpeedX100: 100,
   });
   const firstRun = ref(false);
+  const autostartEnabled = ref(false);
+  const autostartLoading = ref(false);
 
   let toastSeq = 0;
 
@@ -177,9 +203,14 @@ export const useAppStore = defineStore("app", () => {
         view.value = "live";
       }
       initialized.value = true;
-      await refreshDevices();
+      void refreshDevices();
       if (payload.recovered_sessions.length > 0) {
-        pushToast(`已恢复 ${payload.recovered_sessions.length} 个未正常结束的记录`, "info");
+        const seen = new Set(readRecoveredToastIds());
+        const fresh = payload.recovered_sessions.filter((id) => !seen.has(id));
+        if (fresh.length > 0) {
+          rememberRecoveredToastIds(fresh);
+          pushToast(`已恢复 ${fresh.length} 个未正常结束的记录`, "info");
+        }
       }
     } catch (e) {
       error.value = toAppError(e);
@@ -238,6 +269,33 @@ export const useAppStore = defineStore("app", () => {
     savePreferences(next);
   }
 
+  async function loadAutostart(): Promise<void> {
+    if (autostartLoading.value) return;
+    autostartLoading.value = true;
+    try {
+      autostartEnabled.value = await ipc().getAutostart();
+    } catch (e) {
+      pushToast(`读取开机启动设置失败：${toAppError(e).message}`, "error");
+    } finally {
+      autostartLoading.value = false;
+    }
+  }
+
+  async function toggleAutostart(enabled: boolean): Promise<void> {
+    if (autostartLoading.value) return;
+    const previous = autostartEnabled.value;
+    autostartLoading.value = true;
+    autostartEnabled.value = enabled;
+    try {
+      autostartEnabled.value = await ipc().setAutostart(enabled);
+    } catch (e) {
+      autostartEnabled.value = previous;
+      pushToast(`更新开机启动设置失败：${toAppError(e).message}`, "error");
+    } finally {
+      autostartLoading.value = false;
+    }
+  }
+
   function clearError(): void {
     error.value = null;
   }
@@ -260,6 +318,8 @@ export const useAppStore = defineStore("app", () => {
     devicesError,
     preferences,
     firstRun,
+    autostartEnabled,
+    autostartLoading,
     hasInstalledModel,
     runtimeReady,
     preferredPrecision,
@@ -275,6 +335,8 @@ export const useAppStore = defineStore("app", () => {
     refreshRuntime,
     refreshModels,
     refreshDevices,
+    loadAutostart,
+    toggleAutostart,
     updatePreferences,
     clearError,
   };

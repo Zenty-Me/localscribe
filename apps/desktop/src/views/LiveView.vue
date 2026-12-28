@@ -293,6 +293,44 @@ watch(
   { immediate: true },
 );
 
+function stopTicker(): void {
+  if (ticker !== null) {
+    window.clearInterval(ticker);
+    ticker = null;
+  }
+}
+
+function syncTicker(): void {
+  const active = session.isLive || session.isPaused;
+  const visible =
+    typeof document === "undefined" || document.visibilityState === "visible";
+  if (active && visible) {
+    now.value = Date.now();
+    if (ticker === null) {
+      ticker = window.setInterval(() => {
+        now.value = Date.now();
+      }, 250);
+    }
+    return;
+  }
+  stopTicker();
+}
+
+function handleVisibilityChange(): void {
+  if (typeof document !== "undefined" && document.visibilityState === "visible") {
+    now.value = Date.now();
+  }
+  syncTicker();
+}
+
+watch(
+  () => session.isLive || session.isPaused,
+  () => {
+    syncTicker();
+  },
+  { immediate: true },
+);
+
 watch(selectedDeviceValue, () => {
   if (session.isPaused) resumeDeviceDirty.value = true;
 });
@@ -349,9 +387,7 @@ watch(
 );
 
 onMounted(async () => {
-  ticker = window.setInterval(() => {
-    now.value = Date.now();
-  }, 250);
+  document.addEventListener("visibilitychange", handleVisibilityChange);
   window.addEventListener("click", closeMenusOnOutside);
   unregisterOverlay = registerOverlayEscape(() => {
     if (document.querySelector('[aria-modal="true"]')) return false;
@@ -373,7 +409,8 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
-  if (ticker !== null) window.clearInterval(ticker);
+  stopTicker();
+  document.removeEventListener("visibilitychange", handleVisibilityChange);
   window.removeEventListener("click", closeMenusOnOutside);
   unregisterOverlay?.();
 });

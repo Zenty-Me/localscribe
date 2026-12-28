@@ -1,4 +1,4 @@
-import type { IpcTransport } from "@/services/ipc";
+import type { ExitFailedPayload, IpcTransport } from "@/services/ipc";
 import type {
   AckRenderReq,
   ActivateModelReq,
@@ -143,10 +143,32 @@ export class MockTransport implements IpcTransport {
   exportNoteImpl: ((req: ExportNoteReq) => Promise<ExportReceipt>) | null = null;
   exportNoteRequests: ExportNoteReq[] = [];
   confirmWindowCloseCalls = 0;
+  releaseWindowCalls = 0;
+  autostartEnabled = false;
+  autostartGetCalls = 0;
+  autostartSetRequests: boolean[] = [];
+  autostartGetImpl: (() => Promise<boolean>) | null = null;
+  autostartSetImpl: ((enabled: boolean) => Promise<boolean>) | null = null;
   closeRequestHandlers = new Set<() => void>();
+  prepareReleaseHandlers = new Set<() => void>();
+  exitFailedHandlers = new Set<(payload: ExitFailedPayload) => void>();
+  autostartChangedHandlers = new Set<(enabled: boolean) => void>();
 
   emitCloseRequested(): void {
     for (const handler of [...this.closeRequestHandlers]) handler();
+  }
+
+  emitPrepareRelease(): void {
+    for (const handler of [...this.prepareReleaseHandlers]) handler();
+  }
+
+  emitExitFailed(payload: ExitFailedPayload): void {
+    for (const handler of [...this.exitFailedHandlers]) handler(payload);
+  }
+
+  emitAutostartChanged(enabled: boolean): void {
+    this.autostartEnabled = enabled;
+    for (const handler of [...this.autostartChangedHandlers]) handler(enabled);
   }
 
   subscribePendingSnapshots?: () => void;
@@ -492,10 +514,52 @@ export class MockTransport implements IpcTransport {
     this.confirmWindowCloseCalls += 1;
   }
 
+  async releaseWindow(): Promise<void> {
+    this.releaseWindowCalls += 1;
+  }
+
+  async getAutostart(): Promise<boolean> {
+    this.autostartGetCalls += 1;
+    if (this.autostartGetImpl) return this.autostartGetImpl();
+    return this.autostartEnabled;
+  }
+
+  async setAutostart(enabled: boolean): Promise<boolean> {
+    this.autostartSetRequests.push(enabled);
+    if (this.autostartSetImpl) return this.autostartSetImpl(enabled);
+    this.autostartEnabled = enabled;
+    return enabled;
+  }
+
   async onCloseRequested(handler: () => void): Promise<() => void> {
     this.closeRequestHandlers.add(handler);
     return () => {
       this.closeRequestHandlers.delete(handler);
+    };
+  }
+
+  async onPrepareRelease(handler: () => void): Promise<() => void> {
+    this.prepareReleaseHandlers.add(handler);
+    return () => {
+      this.prepareReleaseHandlers.delete(handler);
+    };
+  }
+
+  async onExitFailed(
+    handler: (payload: ExitFailedPayload) => void,
+  ): Promise<() => void> {
+    this.exitFailedHandlers.add(handler);
+    return () => {
+      this.exitFailedHandlers.delete(handler);
+    };
+  }
+
+  async onAutostartChanged(
+    handler: (enabled: boolean) => void,
+  ): Promise<() => void> {
+    this.autostartChangedHandlers.add(handler);
+    return () => {
+      this.autostartChangedHandlers.delete(handler);
     };
   }
 }

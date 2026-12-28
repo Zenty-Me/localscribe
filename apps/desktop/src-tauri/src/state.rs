@@ -1,21 +1,22 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use crossbeam_channel::{Receiver, Sender};
 use localscribe_asr::NativeRuntime;
 use localscribe_capture::{WasapiLoopbackSource, list_render_devices};
 use localscribe_models::ModelService;
 use localscribe_protocol::{
     AppError, AppResult, AudioSource, DeviceChoice, ErrorCode, InferenceBackend, ModelSet,
-    RuntimeStatus, Stage, StoppedSummary, StorageHandle, StreamingAsrEngine, SubscriptionAck,
-    VadScorer, WireEvent,
+    RuntimeStatus, SessionState, Stage, StoppedSummary, StorageHandle, StreamingAsrEngine,
+    SubscriptionAck, VadScorer, WireEvent,
 };
 use localscribe_session::{SessionController, SessionDeps};
 use localscribe_storage::SqliteStorage;
 use parking_lot::Mutex;
-use tauri::Window;
+use tauri::AppHandle;
 use tauri::ipc::Channel;
+use tauri::menu::CheckMenuItem;
 
 use crate::commands::SubscribeReq;
 use crate::grant::GrantManager;
@@ -25,7 +26,7 @@ use crate::probe::build_model_probe;
 pub const SHUTDOWN_TIMEOUT_MS: u64 = 15_000;
 
 struct SubscriptionEntry {
-    stop: Arc<AtomicBool>,
+    stop: Sender<()>,
     channel: Channel<WireEvent>,
 }
 
@@ -39,9 +40,13 @@ pub struct AppState {
     pub active_model_jobs: Arc<Mutex<HashSet<String>>>,
     pub active_ai_jobs: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pub active_video_jobs: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
-    pub allow_close: AtomicBool,
+    pub allow_exit: AtomicBool,
     pub closing_in_progress: AtomicBool,
     pub frontend_ready: AtomicBool,
+    pub in_flight_ops: AtomicUsize,
+    pub window_creating: AtomicBool,
+    pub tray_autostart: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
+    pub pending_exit_failed: Mutex<Option<serde_json::Value>>,
 }
 
 impl AppState {
@@ -105,9 +110,13 @@ impl AppState {
             active_model_jobs: Arc::new(Mutex::new(HashSet::new())),
             active_ai_jobs: Arc::new(Mutex::new(HashMap::new())),
             active_video_jobs: Arc::new(Mutex::new(HashMap::new())),
-            allow_close: AtomicBool::new(false),
+            allow_exit: AtomicBool::new(false),
             closing_in_progress: AtomicBool::new(false),
             frontend_ready: AtomicBool::new(false),
+            in_flight_ops: AtomicUsize::new(0),
+            window_creating: AtomicBool::new(false),
+            tray_autostart: Mutex::new(None),
+            pending_exit_failed: Mutex::new(None),
         }))
     }
 
@@ -120,11 +129,11 @@ impl AppState {
             .controller
             .subscribe(&req.client_id, req.session_id.as_deref())?;
         let ack = subscription.ack.clone();
-        let stop = Arc::new(AtomicBool::new(false));
+        let (stop_tx, stop_rx) = crossbeam_channel::bounded::<()>(1);
         self.subscriptions.lock().insert(
             ack.subscription_id.clone(),
             SubscriptionEntry {
-                stop: stop.clone(),
+                stop: stop_tx,
                 channel: channel.clone(),
             },
         );
@@ -134,27 +143,27 @@ impl AppState {
         std::thread::Builder::new()
             .name(format!("ipc-subscription-{subscription_id}"))
             .spawn(move || {
-                let receiver = subscription.receiver;
+                let receiver: Receiver<_> = subscription.receiver;
                 loop {
-                    if stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    match receiver.recv_timeout(Duration::from_millis(200)) {
-                        Ok(event) => {
-                            let wire: WireEvent = event.into();
-                            if channel.send(wire).is_err() {
-                                let _ = state.controller.unsubscribe(&subscription_id);
-                                break;
+                    crossbeam_channel::select! {
+                        recv(receiver) -> msg => match msg {
+                            Ok(event) => {
+                                let wire: WireEvent = event.into();
+                                if channel.send(wire).is_err() {
+                                    break;
+                                }
                             }
-                        }
-                        Err(err) if err.is_timeout() => continue,
-                        Err(_) => break,
+                            Err(_) => break,
+                        },
+                        recv(stop_rx) -> _ => break,
                     }
                 }
+                let _ = state.controller.unsubscribe(&subscription_id);
                 state.subscriptions.lock().remove(&subscription_id);
             })
             .map_err(|e| {
                 self.subscriptions.lock().remove(&ack.subscription_id);
+                let _ = self.controller.unsubscribe(&ack.subscription_id);
                 AppError::new(
                     ErrorCode::Internal,
                     Stage::Ipc,
@@ -168,10 +177,51 @@ impl AppState {
     pub fn unsubscribe(&self, subscription_id: &str) -> AppResult<()> {
         let entry = self.subscriptions.lock().remove(subscription_id);
         if let Some(entry) = entry {
-            entry.stop.store(true, Ordering::SeqCst);
+            let _ = entry.stop.try_send(());
             self.controller.unsubscribe(subscription_id)?;
         }
         Ok(())
+    }
+
+    pub fn clear_subscriptions(&self) {
+        let entries: Vec<(String, SubscriptionEntry)> =
+            self.subscriptions.lock().drain().collect();
+        for (subscription_id, entry) in entries {
+            let _ = entry.stop.try_send(());
+            let _ = self.controller.unsubscribe(&subscription_id);
+        }
+    }
+
+    pub fn cancel_active_tasks(&self) {
+        self.cancel_active_model_jobs();
+        for flag in self.active_ai_jobs.lock().values() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        for flag in self.active_video_jobs.lock().values() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub fn can_release_window(&self, visible: bool) -> bool {
+        if visible {
+            return false;
+        }
+        if self.closing_in_progress.load(Ordering::SeqCst) {
+            return false;
+        }
+        if self.in_flight_ops.load(Ordering::SeqCst) != 0 {
+            return false;
+        }
+        if !self.active_ai_jobs.lock().is_empty()
+            || !self.active_video_jobs.lock().is_empty()
+            || !self.active_model_jobs.lock().is_empty()
+        {
+            return false;
+        }
+        match self.controller.get_status() {
+            Ok(status) => status.state == SessionState::Idle && status.unsaved_count == 0,
+            Err(_) => false,
+        }
     }
 
     pub fn cancel_active_model_jobs(&self) {
@@ -201,15 +251,13 @@ impl AppState {
         }
     }
 
-    pub fn start_graceful_close(self: &Arc<Self>, window: Window) {
-        if self.allow_close.load(Ordering::SeqCst) {
+    pub fn start_graceful_exit(self: &Arc<Self>, app_handle: AppHandle) {
+        if self.allow_exit.load(Ordering::SeqCst) {
             return;
         }
         if self.closing_in_progress.swap(true, Ordering::SeqCst) {
             return;
         }
-        self.grants.revoke_all();
-        self.cancel_active_model_jobs();
 
         let state = self.clone();
         tauri::async_runtime::spawn(async move {
@@ -229,44 +277,191 @@ impl AppState {
             };
 
             match outcome {
-                Ok(summary) => {
-                    let unsaved = summary
-                        .as_ref()
-                        .map(|s| s.unsaved_count)
-                        .filter(|count| *count > 0)
-                        .or_else(|| {
-                            state
-                                .controller
-                                .get_status()
-                                .ok()
-                                .map(|status| status.unsaved_count)
-                                .filter(|count| *count > 0)
-                        })
-                        .unwrap_or(0);
-                    if unsaved == 0 {
-                        state.allow_close.store(true, Ordering::SeqCst);
-                        state.closing_in_progress.store(false, Ordering::SeqCst);
-                        let _ = window.destroy();
-                    } else {
-                        state.closing_in_progress.store(false, Ordering::SeqCst);
-                        state.broadcast_error(AppError::new(
-                            ErrorCode::InvalidState,
-                            Stage::Session,
-                            format!(
-                                "还有 {unsaved} 条未保存的转录，窗口保持打开：请先重试保存或导出未保存内容，确认放弃后再关闭。"
-                            ),
-                        ));
+                Ok(summary) => match state.controller.get_status() {
+                    Err(err) => {
+                        let unsaved = summary
+                            .as_ref()
+                            .map(|summary| summary.unsaved_count)
+                            .unwrap_or(0);
+                        fail_graceful_exit(
+                            &state,
+                            &app_handle,
+                            format!("无法确认未保存状态，已取消退出：{}", err.message),
+                            unsaved,
+                        );
                     }
-                }
+                    Ok(status) => {
+                        let unsaved = summary
+                            .as_ref()
+                            .map(|summary| summary.unsaved_count)
+                            .unwrap_or(0)
+                            .max(status.unsaved_count);
+                        if unsaved == 0 {
+                            state.cancel_active_tasks();
+                            state.grants.revoke_all();
+                            state.clear_subscriptions();
+                            state.allow_exit.store(true, Ordering::SeqCst);
+                            state.closing_in_progress.store(false, Ordering::SeqCst);
+                            app_handle.exit(0);
+                        } else {
+                            fail_graceful_exit(
+                                &state,
+                                &app_handle,
+                                format!(
+                                    "还有 {unsaved} 条未保存的转录，已取消退出：请先重试保存或导出未保存内容，确认放弃后再退出。"
+                                ),
+                                unsaved,
+                            );
+                        }
+                    }
+                },
                 Err(err) => {
-                    state.closing_in_progress.store(false, Ordering::SeqCst);
-                    state.broadcast_error(AppError::new(
-                        ErrorCode::InvalidState,
-                        Stage::Session,
-                        format!("无法安全关闭窗口，已取消关闭：{}", err.message),
-                    ));
+                    let unsaved = state
+                        .controller
+                        .get_status()
+                        .map(|status| status.unsaved_count)
+                        .unwrap_or(0);
+                    fail_graceful_exit(
+                        &state,
+                        &app_handle,
+                        format!("无法安全退出，已取消退出：{}", err.message),
+                        unsaved,
+                    );
                 }
             }
         });
+    }
+}
+
+fn fail_graceful_exit(state: &Arc<AppState>, app_handle: &AppHandle, message: String, unsaved: u64) {
+    state.closing_in_progress.store(false, Ordering::SeqCst);
+    let payload = serde_json::json!({
+        "message": message.clone(),
+        "unsaved_count": unsaved,
+    });
+    crate::open_main_with_event(app_handle.clone(), Some(("app:exit_failed", payload)));
+    state.broadcast_error(AppError::new(
+        ErrorCode::InvalidState,
+        Stage::Session,
+        message,
+    ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    use crate::paths::AppPaths;
+
+    fn test_state() -> (tempfile::TempDir, Arc<AppState>) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths {
+            data_dir: temp.path().join("data"),
+            models_dir: temp.path().join("models"),
+            runtime_dir: temp.path().join("runtime"),
+            webview2_dir: temp.path().join("webview2"),
+            portable: false,
+        };
+        let state = AppState::new(paths).expect("state");
+        (temp, state)
+    }
+
+    fn test_channel() -> Channel<WireEvent> {
+        Channel::new(|_| Ok::<(), tauri::Error>(()))
+    }
+
+    #[test]
+    fn subscription_is_cleaned_up_on_unsubscribe_and_clear() {
+        let (_temp, state) = test_state();
+        let client_id = state.controller.bootstrap().expect("bootstrap").client_id;
+        let first = state
+            .subscribe(
+                SubscribeReq {
+                    client_id: client_id.clone(),
+                    session_id: None,
+                },
+                test_channel(),
+            )
+            .expect("subscribe first");
+        assert_eq!(state.subscriptions.lock().len(), 1);
+
+        state.unsubscribe(&first.subscription_id).expect("unsubscribe");
+        assert_eq!(state.subscriptions.lock().len(), 0);
+        assert!(state
+            .controller
+            .unsubscribe(&first.subscription_id)
+            .is_err());
+
+        let second = state
+            .subscribe(
+                SubscribeReq {
+                    client_id,
+                    session_id: None,
+                },
+                test_channel(),
+            )
+            .expect("subscribe second");
+        state.clear_subscriptions();
+        assert_eq!(state.subscriptions.lock().len(), 0);
+        assert!(state
+            .controller
+            .unsubscribe(&second.subscription_id)
+            .is_err());
+    }
+
+    #[test]
+    fn release_window_requires_hidden_idle_and_no_active_work() {
+        let (_temp, state) = test_state();
+        assert!(!state.can_release_window(true));
+        assert!(state.can_release_window(false));
+
+        state.in_flight_ops.store(1, Ordering::SeqCst);
+        assert!(!state.can_release_window(false));
+        state.in_flight_ops.store(0, Ordering::SeqCst);
+
+        let ai_flag = Arc::new(AtomicBool::new(false));
+        state
+            .active_ai_jobs
+            .lock()
+            .insert("ai-1".to_string(), ai_flag.clone());
+        assert!(!state.can_release_window(false));
+        state.active_ai_jobs.lock().clear();
+        assert!(ai_flag.load(Ordering::SeqCst) == false);
+        assert!(state.can_release_window(false));
+
+        state
+            .active_video_jobs
+            .lock()
+            .insert("video-1".to_string(), Arc::new(AtomicBool::new(false)));
+        assert!(!state.can_release_window(false));
+        state.active_video_jobs.lock().clear();
+
+        state.active_model_jobs.lock().insert("model-1".to_string());
+        assert!(!state.can_release_window(false));
+        state.active_model_jobs.lock().clear();
+
+        state.closing_in_progress.store(true, Ordering::SeqCst);
+        assert!(!state.can_release_window(false));
+        state.closing_in_progress.store(false, Ordering::SeqCst);
+        assert!(state.can_release_window(false));
+    }
+
+    #[test]
+    fn cancel_active_tasks_sets_all_flags() {
+        let (_temp, state) = test_state();
+        let ai = Arc::new(AtomicBool::new(false));
+        let video = Arc::new(AtomicBool::new(false));
+        state
+            .active_ai_jobs
+            .lock()
+            .insert("ai".to_string(), ai.clone());
+        state
+            .active_video_jobs
+            .lock()
+            .insert("video".to_string(), video.clone());
+        state.cancel_active_tasks();
+        assert!(ai.load(Ordering::SeqCst));
+        assert!(video.load(Ordering::SeqCst));
     }
 }

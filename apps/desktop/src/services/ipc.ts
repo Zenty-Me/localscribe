@@ -112,7 +112,20 @@ export interface IpcTransport {
   captureVideoFrame(req: CaptureVideoFrameReq): Promise<AssetCaptureResult>;
   generateNoteImage(req: GenerateNoteImageReq): Promise<AssetCaptureResult>;
   confirmWindowClose(): Promise<void>;
+  releaseWindow(): Promise<void>;
+  getAutostart(): Promise<boolean>;
+  setAutostart(enabled: boolean): Promise<boolean>;
   onCloseRequested?(handler: () => void): Promise<() => void>;
+  onPrepareRelease?(handler: () => void): Promise<() => void>;
+  onExitFailed?(
+    handler: (payload: ExitFailedPayload) => void,
+  ): Promise<() => void>;
+  onAutostartChanged?(handler: (enabled: boolean) => void): Promise<() => void>;
+}
+
+export interface ExitFailedPayload {
+  message: string;
+  unsaved_count: number;
 }
 
 interface RawEpochRow {
@@ -380,8 +393,34 @@ class TauriIpcTransport implements IpcTransport {
     return invoke<void>("confirm_window_close");
   }
 
+  releaseWindow(): Promise<void> {
+    return invoke<void>("release_window");
+  }
+
+  getAutostart(): Promise<boolean> {
+    return invoke<boolean>("get_autostart");
+  }
+
+  setAutostart(enabled: boolean): Promise<boolean> {
+    return invoke<boolean>("set_autostart", { enabled });
+  }
+
   onCloseRequested(handler: () => void): Promise<() => void> {
     return listen("app:close_requested", () => handler());
+  }
+
+  onPrepareRelease(handler: () => void): Promise<() => void> {
+    return listen("app:prepare_release", () => handler());
+  }
+
+  onExitFailed(
+    handler: (payload: ExitFailedPayload) => void,
+  ): Promise<() => void> {
+    return listen<ExitFailedPayload>("app:exit_failed", (event) => handler(event.payload));
+  }
+
+  onAutostartChanged(handler: (enabled: boolean) => void): Promise<() => void> {
+    return listen<boolean>("app:autostart_changed", (event) => handler(event.payload));
   }
 }
 

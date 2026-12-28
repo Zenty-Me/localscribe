@@ -685,7 +685,10 @@ export const useSessionStore = defineStore("session", () => {
           ingest(ev);
         },
       );
-      if (token !== attachToken) return;
+      if (token !== attachToken) {
+        void ipc().unsubscribe({ subscription_id: ack.subscription_id }).catch(() => {});
+        return;
+      }
       subscriptionId.value = ack.subscription_id;
       state.value = ack.state;
       if (ack.active) {

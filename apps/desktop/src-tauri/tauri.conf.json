@@ -13,6 +13,7 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "title": "LocalScribe — 本地实时转写",
         "width": 1240,
         "height": 820,

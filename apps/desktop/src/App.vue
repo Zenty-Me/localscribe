@@ -8,6 +8,7 @@ import { useModelsStore } from "@/stores/models";
 import { useAiStore } from "@/stores/ai";
 import { useHistoryStore } from "@/stores/history";
 import { ipc } from "@/services/ipc";
+import type { ExitFailedPayload } from "@/services/ipc";
 import ConfirmDialog from "@/components/ConfirmDialog.vue";
 import LiveView from "@/views/LiveView.vue";
 import HistoryView from "@/views/HistoryView.vue";
@@ -30,6 +31,9 @@ const sidebarCollapsed = ref(false);
 const sidebarToggle = ref<HTMLButtonElement | null>(null);
 const closeConfirmOpen = ref(false);
 let unlistenCloseRequested: (() => void) | null = null;
+let unlistenPrepareRelease: (() => void) | null = null;
+let unlistenExitFailed: (() => void) | null = null;
+let unlistenAutostartChanged: (() => void) | null = null;
 let unmounted = false;
 
 const closeDirtyNoteCount = computed(() => ai.dirtySourceDraftCount);
@@ -39,20 +43,84 @@ const closeDirtySourceCount = computed(
 const hasUnsavedDrafts = computed(
   () => closeDirtyNoteCount.value > 0 || closeDirtySourceCount.value > 0,
 );
+const closeTaskDetails = computed<string[]>(() => {
+  const details: string[] = [];
+  if (ai.importingVideo || ai.cancellingVideoImport) details.push("视频正在后台导入");
+  if (
+    ai.generating ||
+    ai.backgroundOrganizingSessionId !== null ||
+    ai.pendingAutoOrganize ||
+    ai.cancellingGeneration
+  ) {
+    details.push("AI 笔记整理正在进行");
+  }
+  if (ai.savingNote || ai.configSaving) details.push("笔记或配置正在保存");
+  if (
+    models.installing ||
+    models.submitting ||
+    models.cancellingJobId !== null ||
+    models.activatingKey !== null
+  ) {
+    details.push("语音模型正在安装或切换");
+  }
+  return details;
+});
+const hasCloseBackgroundTasks = computed(() => closeTaskDetails.value.length > 0);
+const closeConfirmTitle = computed(() =>
+  hasUnsavedDrafts.value ? "有未保存的修改" : "后台任务仍在进行",
+);
 const closeConfirmMessage = computed(() => {
   const parts: string[] = [];
   if (closeDirtyNoteCount.value > 0) parts.push(`${closeDirtyNoteCount.value} 份 AI 笔记修改`);
   if (closeDirtySourceCount.value > 0) parts.push(`${closeDirtySourceCount.value} 处原文修改`);
-  return `有 ${parts.join("、")}尚未保存，退出将丢失这些修改。`;
+  const draftMessage =
+    parts.length > 0 ? `有 ${parts.join("、")}尚未保存，退出将丢失这些修改。` : "";
+  const taskMessage =
+    closeTaskDetails.value.length > 0
+      ? `${closeTaskDetails.value.join("、")}，退出将中断当前操作。`
+      : "";
+  return `${draftMessage}${taskMessage}`;
 });
 
 function handleCloseRequested(): void {
   if (closeConfirmOpen.value) return;
-  if (!hasUnsavedDrafts.value) {
+  if (!hasUnsavedDrafts.value && !hasCloseBackgroundTasks.value) {
     void ipc().confirmWindowClose();
     return;
   }
   closeConfirmOpen.value = true;
+}
+
+async function handlePrepareRelease(): Promise<void> {
+  await nextTick();
+  if (unmounted) return;
+  const canReleaseWindow =
+    !hasUnsavedDrafts.value &&
+    session.state === "idle" &&
+    session.unsavedCount === 0 &&
+    !session.editSaving &&
+    !ai.hasActiveWork &&
+    !models.installing &&
+    !models.submitting &&
+    models.cancellingJobId === null &&
+    models.activatingKey === null &&
+    !ai.configModalOpen &&
+    !ai.importModalOpen &&
+    !closeConfirmOpen.value;
+  if (canReleaseWindow) {
+    void ipc().releaseWindow();
+  }
+}
+
+function handleExitFailed(payload: ExitFailedPayload): void {
+  app.pushToast(payload.message, "error");
+  if (payload.unsaved_count > 0) {
+    session.unsavedCount = Math.max(session.unsavedCount, payload.unsaved_count);
+    app.setView("live");
+    if (session.sessionId) {
+      void session.refreshStatus(true);
+    }
+  }
 }
 
 function cancelCloseConfirm(): void {
@@ -177,23 +245,72 @@ function openSettingsFromSidebar(): void {
   app.openSettings(settingsTarget.value);
 }
 
-async function ensureCloseListener(): Promise<void> {
-  if (unlistenCloseRequested || unmounted) return;
-  const pending = ipc().onCloseRequested?.(handleCloseRequested);
-  if (!pending) return;
-  try {
-    const dispose = await pending;
-    if (unmounted || unlistenCloseRequested) dispose();
-    else unlistenCloseRequested = dispose;
-  } catch {
-    // 忽略无事件桥环境
+async function registerLifecycleListeners(): Promise<void> {
+  if (unmounted) return;
+  const tasks: Promise<void>[] = [];
+  if (!unlistenCloseRequested) {
+    const pending = ipc().onCloseRequested?.(handleCloseRequested);
+    if (pending) {
+      tasks.push(
+        pending
+          .then((dispose) => {
+            if (unmounted || unlistenCloseRequested) dispose();
+            else unlistenCloseRequested = dispose;
+          })
+          .catch(() => {}),
+      );
+    }
   }
+  if (!unlistenPrepareRelease) {
+    const pending = ipc().onPrepareRelease?.(() => {
+      void handlePrepareRelease();
+    });
+    if (pending) {
+      tasks.push(
+        pending
+          .then((dispose) => {
+            if (unmounted || unlistenPrepareRelease) dispose();
+            else unlistenPrepareRelease = dispose;
+          })
+          .catch(() => {}),
+      );
+    }
+  }
+  if (!unlistenExitFailed) {
+    const pending = ipc().onExitFailed?.(handleExitFailed);
+    if (pending) {
+      tasks.push(
+        pending
+          .then((dispose) => {
+            if (unmounted || unlistenExitFailed) dispose();
+            else unlistenExitFailed = dispose;
+          })
+          .catch(() => {}),
+      );
+    }
+  }
+  if (!unlistenAutostartChanged) {
+    const pending = ipc().onAutostartChanged?.((enabled) => {
+      app.autostartEnabled = enabled;
+    });
+    if (pending) {
+      tasks.push(
+        pending
+          .then((dispose) => {
+            if (unmounted || unlistenAutostartChanged) dispose();
+            else unlistenAutostartChanged = dispose;
+          })
+          .catch(() => {}),
+      );
+    }
+  }
+  await Promise.all(tasks);
 }
 
 async function boot(): Promise<void> {
   booting.value = true;
   try {
-    await ensureCloseListener();
+    await registerLifecycleListeners();
     if (unmounted) return;
     await app.initialize();
     if (app.initialized && app.bootstrap) {
@@ -252,6 +369,12 @@ onUnmounted(() => {
   unmounted = true;
   unlistenCloseRequested?.();
   unlistenCloseRequested = null;
+  unlistenPrepareRelease?.();
+  unlistenPrepareRelease = null;
+  unlistenExitFailed?.();
+  unlistenExitFailed = null;
+  unlistenAutostartChanged?.();
+  unlistenAutostartChanged = null;
   window.removeEventListener("keydown", handleGlobalKeydown);
 });
 </script>
@@ -465,7 +588,7 @@ onUnmounted(() => {
   <ImportVideoModal />
   <ConfirmDialog
     v-if="closeConfirmOpen"
-    title="有未保存的修改"
+    :title="closeConfirmTitle"
     :message="closeConfirmMessage"
     cancel-label="返回编辑"
     confirm-label="放弃并退出"

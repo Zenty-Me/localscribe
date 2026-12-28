@@ -257,6 +257,7 @@ export const useAiStore = defineStore("ai", () => {
   const videoTools = ref<VideoToolsStatus | null>(null);
   const importModalOpen = ref(false);
   const importingVideo = ref(false);
+  const pendingAutoOrganize = ref(false);
   const currentVideoJobId = ref<string | null>(null);
   const importProgressMessage = ref<string | null>(null);
   const importProgressPercent = ref<number | null>(null);
@@ -319,6 +320,17 @@ export const useAiStore = defineStore("ai", () => {
     }
     return count;
   });
+
+  const hasActiveWork = computed(
+    () =>
+      importingVideo.value ||
+      pendingAutoOrganize.value ||
+      generating.value ||
+      cancellingVideoImport.value ||
+      cancellingGeneration.value ||
+      savingNote.value ||
+      configSaving.value,
+  );
 
   function setVisualOptions(patch: Partial<NoteVisualOptions>): void {
     visualOptions.value = { ...visualOptions.value, ...patch };
@@ -991,74 +1003,79 @@ export const useAiStore = defineStore("ai", () => {
       url: params.url,
       cookiesBrowser: params.cookiesBrowser,
       onCompleted: async (session, usedSubtitles) => {
-        const history = useHistoryStore();
-        await history.loadSessions(true);
-        app.pushToast(
-          usedSubtitles
-            ? `已提取字幕并导入「${session.title}」`
-            : `已离线转写并导入「${session.title}」`,
-          "success",
-        );
-        if (autoOrganize && !configLoaded.value) {
-          await loadConfig().catch(() => {});
-        }
-        if (!autoOrganize || !hasConfiguredProvider.value) {
-          readyNotification.value = {
-            sessionId: session.id,
-            title: session.title,
-            message: autoOrganize
-              ? `《${session.title}》已导入，未配置 AI 模型，可稍后手动整理`
-              : `《${session.title}》已导入完成`,
-            tone: autoOrganize ? "warning" : "success",
-            targetMode: "transcript",
-          };
-          return;
-        }
-        if (generating.value) {
-          readyNotification.value = {
-            sessionId: session.id,
-            title: session.title,
-            message: `《${session.title}》已导入，当前正忙于其他整理，可稍后手动整理`,
-            tone: "warning",
-            targetMode: "transcript",
-          };
-          return;
-        }
-        backgroundOrganizingSessionId.value = session.id;
-        let completed = false;
-        const finishUnfinished = (): void => {
-          if (backgroundOrganizingSessionId.value === session.id) {
-            backgroundOrganizingSessionId.value = null;
+        pendingAutoOrganize.value = true;
+        try {
+          const history = useHistoryStore();
+          await history.loadSessions(true);
+          app.pushToast(
+            usedSubtitles
+              ? `已提取字幕并导入「${session.title}」`
+              : `已离线转写并导入「${session.title}」`,
+            "success",
+          );
+          if (autoOrganize && !configLoaded.value) {
+            await loadConfig().catch(() => {});
           }
-          if (!completed) {
+          if (!autoOrganize || !hasConfiguredProvider.value) {
             readyNotification.value = {
               sessionId: session.id,
               title: session.title,
-              message: `《${session.title}》已导入，AI 整理未完成`,
+              message: autoOrganize
+                ? `《${session.title}》已导入，未配置 AI 模型，可稍后手动整理`
+                : `《${session.title}》已导入完成`,
+              tone: autoOrganize ? "warning" : "success",
+              targetMode: "transcript",
+            };
+            return;
+          }
+          if (generating.value) {
+            readyNotification.value = {
+              sessionId: session.id,
+              title: session.title,
+              message: `《${session.title}》已导入，当前正忙于其他整理，可稍后手动整理`,
               tone: "warning",
               targetMode: "transcript",
             };
+            return;
           }
-        };
-        try {
-          await generateNote({
-            sessionId: session.id,
-            cookiesBrowser: params.cookiesBrowser ?? null,
-            visuals: params.visuals,
-            onCompleted: () => {
-              completed = true;
+          backgroundOrganizingSessionId.value = session.id;
+          let completed = false;
+          const finishUnfinished = (): void => {
+            if (backgroundOrganizingSessionId.value === session.id) {
+              backgroundOrganizingSessionId.value = null;
+            }
+            if (!completed) {
               readyNotification.value = {
                 sessionId: session.id,
                 title: session.title,
-                message: `《${session.title}》图文笔记已整理完成`,
-                tone: "success",
-                targetMode: "ai",
+                message: `《${session.title}》已导入，AI 整理未完成`,
+                tone: "warning",
+                targetMode: "transcript",
               };
-            },
-            onFinished: finishUnfinished,
-          });
-        } catch {
-          finishUnfinished();
+            }
+          };
+          try {
+            await generateNote({
+              sessionId: session.id,
+              cookiesBrowser: params.cookiesBrowser ?? null,
+              visuals: params.visuals,
+              onCompleted: () => {
+                completed = true;
+                readyNotification.value = {
+                  sessionId: session.id,
+                  title: session.title,
+                  message: `《${session.title}》图文笔记已整理完成`,
+                  tone: "success",
+                  targetMode: "ai",
+                };
+              },
+              onFinished: finishUnfinished,
+            });
+          } catch {
+            finishUnfinished();
+          }
+        } finally {
+          pendingAutoOrganize.value = false;
         }
       },
     });
@@ -1177,6 +1194,7 @@ export const useAiStore = defineStore("ai", () => {
     videoTools,
     importModalOpen,
     importingVideo,
+    pendingAutoOrganize,
     importProgressMessage,
     importProgressPercent,
     importError,
@@ -1196,6 +1214,7 @@ export const useAiStore = defineStore("ai", () => {
     clearNoteDraft,
     hasUnsavedDraft,
     dirtySourceDraftCount,
+    hasActiveWork,
     activeProfile,
     hasConfiguredProvider,
     hasImageGen,

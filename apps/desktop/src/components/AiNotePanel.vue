@@ -1,7 +1,37 @@
+<script lang="ts">
+type MermaidApi = typeof import("mermaid")["default"];
+
+let mermaidLoadPromise: Promise<MermaidApi> | null = null;
+
+function loadMermaid(): Promise<MermaidApi> {
+  if (!mermaidLoadPromise) {
+    mermaidLoadPromise = import("mermaid")
+      .then(({ default: mermaid }) => {
+        const dark =
+          typeof window !== "undefined" &&
+          typeof window.matchMedia === "function" &&
+          window.matchMedia("(prefers-color-scheme: dark)").matches;
+        mermaid.initialize({
+          startOnLoad: false,
+          theme: dark ? "dark" : "default",
+          securityLevel: "strict",
+          fontFamily:
+            '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif',
+        });
+        return mermaid;
+      })
+      .catch((error: unknown) => {
+        mermaidLoadPromise = null;
+        throw error;
+      });
+  }
+  return mermaidLoadPromise;
+}
+</script>
+
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { registerOverlayEscape } from "@/services/overlayEscape";
-import mermaid from "mermaid";
 import AppIcon from "@/components/AppIcon.vue";
 import { AI_TEMPLATE_OPTIONS, useAiStore } from "@/stores/ai";
 import { useAppStore } from "@/stores/app";
@@ -148,23 +178,6 @@ onUnmounted(() => {
   unregisterOverlay?.();
 });
 
-let mermaidInitialized = false;
-
-function initMermaid(): void {
-  if (mermaidInitialized || typeof window === "undefined") return;
-  const dark =
-    typeof window.matchMedia === "function" &&
-    window.matchMedia("(prefers-color-scheme: dark)").matches;
-  mermaid.initialize({
-    startOnLoad: false,
-    theme: dark ? "dark" : "default",
-    securityLevel: "strict",
-    fontFamily:
-      '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif',
-  });
-  mermaidInitialized = true;
-}
-
 function setMermaidState(el: HTMLElement, state: "loading" | "ready" | "error"): void {
   const card = el.closest<HTMLElement>(".md-mermaid-card");
   if (!card) return;
@@ -184,7 +197,6 @@ async function renderMermaidDiagrams(): Promise<void> {
   if (!root) return;
   const canvases = root.querySelectorAll<HTMLElement>(".md-mermaid-canvas[data-mermaid-code]");
   if (canvases.length === 0) return;
-  initMermaid();
   for (let idx = 0; idx < canvases.length; idx += 1) {
     const el = canvases[idx];
     if (el.dataset.rendered === "1" || el.dataset.rendered === "err") continue;
@@ -193,6 +205,7 @@ async function renderMermaidDiagrams(): Promise<void> {
       if (!rawCode) throw new Error("empty mermaid source");
       setMermaidState(el, "loading");
       const renderId = `mmd-${Date.now()}-${idx}`;
+      const mermaid = await loadMermaid();
       const { svg } = await mermaid.render(renderId, rawCode);
       const tpl = document.createElement("template");
       tpl.innerHTML = svg;

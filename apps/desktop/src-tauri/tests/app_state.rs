@@ -12,6 +12,8 @@ fn app_state_starts_with_missing_runtime_and_serves_history() {
         data_dir: temp.path().join("data"),
         models_dir: temp.path().join("models"),
         runtime_dir: missing_runtime.clone(),
+        webview2_dir: temp.path().join("webview2"),
+        portable: false,
     };
 
     let app = AppState::new(paths).expect("AppState must initialize without runtime files");

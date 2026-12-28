@@ -14,7 +14,7 @@ use localscribe_protocol::{
 };
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
-use tauri::{State, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::grant::{GrantPurpose, PathGrant};
@@ -318,19 +318,68 @@ pub struct AiJobReceipt {
 }
 
 #[tauri::command(async)]
-pub fn get_bootstrap(state: State<'_, Arc<AppState>>) -> AppResult<BootstrapPayload> {
+pub fn get_bootstrap(app: AppHandle, state: State<'_, Arc<AppState>>) -> AppResult<BootstrapPayload> {
     let payload = state.controller.bootstrap()?;
     state.frontend_ready.store(true, Ordering::SeqCst);
+    if let Some(exit_failed) = state.pending_exit_failed.lock().take() {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.emit("app:exit_failed", exit_failed);
+        }
+    }
     Ok(payload)
 }
 
 #[tauri::command(async)]
-pub fn confirm_window_close(
-    window: WebviewWindow,
-    state: State<'_, Arc<AppState>>,
-) -> AppResult<()> {
-    state.start_graceful_close(window.as_ref().window());
+pub fn release_window(app: AppHandle, state: State<'_, Arc<AppState>>) -> AppResult<()> {
+    let Some(window) = app.get_webview_window("main") else {
+        return Ok(());
+    };
+    let visible = match window.is_visible() {
+        Ok(visible) => visible,
+        Err(_) => return Ok(()),
+    };
+    if state.can_release_window(visible) {
+        let _ = window.destroy();
+    }
     Ok(())
+}
+
+#[tauri::command(async)]
+pub fn confirm_window_close(app: AppHandle, state: State<'_, Arc<AppState>>) -> AppResult<()> {
+    state.inner().start_graceful_exit(app);
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub fn get_autostart(state: State<'_, Arc<AppState>>) -> AppResult<bool> {
+    crate::autostart::get_autostart(state.paths.portable)
+}
+
+#[tauri::command(async)]
+pub fn set_autostart(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> AppResult<bool> {
+    apply_autostart(&app, state.inner(), enabled)
+}
+
+pub fn apply_autostart(app: &AppHandle, state: &AppState, enabled: bool) -> AppResult<bool> {
+    let exe = std::env::current_exe().map_err(|err| {
+        AppError::new(
+            ErrorCode::Internal,
+            Stage::Ipc,
+            format!("无法确定当前程序路径：{err}"),
+        )
+    })?;
+    let actual = crate::autostart::set_autostart(enabled, &exe, state.paths.portable)?;
+    if let Some(item) = state.tray_autostart.lock().as_ref() {
+        let _ = item.set_checked(actual);
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.emit("app:autostart_changed", actual);
+    }
+    Ok(actual)
 }
 
 #[tauri::command(async)]
@@ -726,9 +775,16 @@ pub fn install_model(
         }
         let _ = progress_channel.send(progress);
     })?;
-    let job = state.models.get_job(&job_id)?;
-    if !is_terminal_phase(job.phase) {
-        state.active_model_jobs.lock().insert(job_id);
+    state.active_model_jobs.lock().insert(job_id.clone());
+    let job = match state.models.get_job(&job_id) {
+        Ok(job) => job,
+        Err(err) => {
+            state.active_model_jobs.lock().remove(&job_id);
+            return Err(err);
+        }
+    };
+    if is_terminal_phase(job.phase) {
+        state.active_model_jobs.lock().remove(&job_id);
     }
     Ok(job)
 }
@@ -999,6 +1055,7 @@ pub fn capture_video_frame(
     state: State<'_, Arc<AppState>>,
     req: CaptureVideoFrameReq,
 ) -> AppResult<AssetCaptureResult> {
+    let _in_flight = InFlightGuard::new(&state.in_flight_ops);
     let session = state.storage.get_session(&req.session_id)?;
     let source_url = session
         .source_url
@@ -1042,6 +1099,7 @@ pub fn generate_note_image(
     state: State<'_, Arc<AppState>>,
     req: GenerateNoteImageReq,
 ) -> AppResult<AssetCaptureResult> {
+    let _in_flight = InFlightGuard::new(&state.in_flight_ops);
     let cfg = crate::ai::load_config(&state.paths.data_dir)?;
     let img_cfg = cfg
         .image_gen
@@ -1063,6 +1121,21 @@ pub fn generate_note_image(
         req.caption.as_deref().unwrap_or("AI 概念配图"),
         &cancel,
     )
+}
+
+struct InFlightGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> InFlightGuard<'a> {
+    fn new(counter: &'a std::sync::atomic::AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 fn is_terminal_phase(phase: ModelJobPhase) -> bool {

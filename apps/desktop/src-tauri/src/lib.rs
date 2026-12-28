@@ -1,6 +1,8 @@
 pub mod ai;
+pub mod autostart;
 pub mod commands;
 pub mod grant;
+pub mod instance;
 pub mod media;
 pub mod paths;
 pub mod probe;
@@ -10,8 +12,12 @@ pub mod video;
 use std::path::Component;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
-use tauri::{Emitter, Manager, WindowEvent};
+use localscribe_protocol::{AppError, ErrorCode, Stage};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 
 use crate::state::AppState;
 
@@ -126,7 +132,189 @@ fn serve_local_asset(data_dir: &std::path::Path, req_path: &str) -> tauri::http:
     }
 }
 
+pub fn open_main(app_handle: AppHandle) {
+    open_main_with_event(app_handle, None);
+}
+
+pub fn open_main_with_event(
+    app_handle: AppHandle,
+    notify: Option<(&'static str, serde_json::Value)>,
+) {
+    let state = app_handle.try_state::<Arc<AppState>>().map(|s| s.inner().clone());
+    if let Some(window) = app_handle.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        if let Some((event, payload)) = notify {
+            let ready = state
+                .as_ref()
+                .is_some_and(|s| s.frontend_ready.load(Ordering::SeqCst));
+            if ready {
+                let _ = window.emit(event, payload);
+            } else if event == "app:exit_failed" {
+                if let Some(state) = &state {
+                    *state.pending_exit_failed.lock() = Some(payload);
+                }
+            }
+        }
+        return;
+    }
+
+    let Some(state) = state else {
+        return;
+    };
+    if let Some((event, payload)) = notify {
+        if event == "app:exit_failed" {
+            *state.pending_exit_failed.lock() = Some(payload);
+        }
+    }
+    if state.window_creating.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    let handle = app_handle.clone();
+    tauri::async_runtime::spawn(async move {
+        let Some(config) = handle
+            .config()
+            .app
+            .windows
+            .iter()
+            .find(|window| window.label == "main")
+            .cloned()
+        else {
+            state.window_creating.store(false, Ordering::SeqCst);
+            state.broadcast_error(AppError::new(
+                ErrorCode::Internal,
+                Stage::Ipc,
+                "未找到主窗口配置，无法打开主窗口",
+            ));
+            return;
+        };
+        let builder = match tauri::WebviewWindowBuilder::from_config(&handle, &config) {
+            Ok(builder) => builder.data_directory(state.paths.webview2_dir.clone()),
+            Err(err) => {
+                state.window_creating.store(false, Ordering::SeqCst);
+                state.broadcast_error(AppError::new(
+                    ErrorCode::Internal,
+                    Stage::Ipc,
+                    format!("无法创建主窗口：{err}"),
+                ));
+                return;
+            }
+        };
+        let result = builder.build();
+        state.window_creating.store(false, Ordering::SeqCst);
+        match result {
+            Ok(window) => {
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+            Err(err) => {
+                state.broadcast_error(AppError::new(
+                    ErrorCode::Internal,
+                    Stage::Ipc,
+                    format!("无法打开主窗口：{err}"),
+                ));
+            }
+        }
+    });
+}
+
+pub fn request_app_exit(app_handle: AppHandle) {
+    let Some(state) = app_handle.try_state::<Arc<AppState>>() else {
+        app_handle.exit(0);
+        return;
+    };
+    let state = state.inner().clone();
+    if let Some(window) = app_handle.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        if state.frontend_ready.load(Ordering::SeqCst)
+            && window.emit("app:close_requested", ()).is_ok()
+        {
+            return;
+        }
+    }
+    state.start_graceful_exit(app_handle);
+}
+
+fn setup_tray(app: &tauri::App, state: &Arc<AppState>) -> Result<(), Box<dyn std::error::Error>> {
+    let checked = autostart::get_autostart(state.paths.portable).unwrap_or_else(|err| {
+        eprintln!("failed to read autostart state: {}", err.message);
+        false
+    });
+    let open_item = MenuItem::with_id(app, "open", "打开 LocalScribe", true, None::<&str>)?;
+    let autostart_item = CheckMenuItem::with_id(
+        app,
+        "autostart",
+        "开机静默启动",
+        true,
+        checked,
+        None::<&str>,
+    )?;
+    let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open_item, &autostart_item, &quit_item])?;
+
+    let mut builder = TrayIconBuilder::with_id("localscribe-tray")
+        .menu(&menu)
+        .tooltip("LocalScribe")
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "open" => open_main(app.clone()),
+            "autostart" => {
+                let Some(state) = app.try_state::<Arc<AppState>>() else {
+                    return;
+                };
+                let state = state.inner().clone();
+                // muda toggles CheckMenuItem state before emitting the menu event.
+                let desired = state
+                    .tray_autostart
+                    .lock()
+                    .as_ref()
+                    .and_then(|item| item.is_checked().ok())
+                    .unwrap_or(false);
+                if let Err(err) = commands::apply_autostart(app, &state, desired) {
+                    if let Some(item) = state.tray_autostart.lock().as_ref() {
+                        let _ = item.set_checked(!desired);
+                    }
+                    state.broadcast_error(err);
+                }
+            }
+            "quit" => request_app_exit(app.clone()),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            }
+            | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => open_main(tray.app_handle().clone()),
+            _ => {}
+        });
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    builder.build(app)?;
+    *state.tray_autostart.lock() = Some(autostart_item);
+    Ok(())
+}
+
 pub fn run() {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|parent| parent.to_path_buf()));
+    let cwd = std::env::current_dir().ok();
+    let (_, start_autostart) = paths::parse_startup_flags(std::env::args().skip(1));
+    let early_paths = paths::resolve_paths(None, exe_dir.as_deref(), cwd.as_deref());
+    if instance::notify_existing(&early_paths.data_dir, !start_autostart) {
+        return;
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .register_uri_scheme_protocol("localscribe-asset", |ctx, request| {
@@ -160,42 +348,65 @@ pub fn run() {
                 exe_dir.as_deref(),
                 cwd.as_deref(),
             );
-            let state = AppState::new(app_paths)
-                .map_err(|err| -> Box<dyn std::error::Error> { Box::new(err) })?;
-            app.manage(state);
+            let (_, start_autostart) =
+                paths::parse_startup_flags(std::env::args().skip(1));
+            let state = match AppState::new(app_paths.clone()) {
+                Ok(state) => state,
+                Err(err) if err.code == ErrorCode::StorageLocked => {
+                    for attempt in 0..3 {
+                        if instance::notify_existing(&app_paths.data_dir, !start_autostart) {
+                            std::process::exit(0);
+                        }
+                        if attempt < 2 {
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                    return Err(Box::new(err));
+                }
+                Err(err) => return Err(Box::new(err)),
+            };
+            app.manage(state.clone());
+            if let Err(err) = instance::create_wake_window(app.handle().clone(), &app_paths.data_dir) {
+                eprintln!("failed to create wake window: {}", err.message);
+            }
+            setup_tray(app, &state)?;
+            if !start_autostart {
+                open_main(app.handle().clone());
+            }
             Ok(())
         })
-        .on_window_event(|window, event| match event {
-            WindowEvent::CloseRequested { api, .. } => {
-                let Some(state) = window.try_state::<Arc<AppState>>() else {
-                    return;
-                };
-                let state = state.inner().clone();
-                if state.allow_close.load(Ordering::SeqCst) {
-                    return;
-                }
-                api.prevent_close();
-                let frontend_ready = state.frontend_ready.load(Ordering::SeqCst);
-                let closing = state.closing_in_progress.load(Ordering::SeqCst);
-                if frontend_ready && !closing {
-                    if window.emit("app:close_requested", ()).is_err() {
-                        state.start_graceful_close(window.clone());
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            let Some(state) = window.try_state::<Arc<AppState>>() else {
+                return;
+            };
+            let state = state.inner().clone();
+            match event {
+                WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    if state.frontend_ready.load(Ordering::SeqCst)
+                        && !state.closing_in_progress.load(Ordering::SeqCst)
+                    {
+                        let _ = window.emit("app:prepare_release", ());
                     }
-                } else {
-                    state.start_graceful_close(window.clone());
                 }
+                WindowEvent::Destroyed => {
+                    state.frontend_ready.store(false, Ordering::SeqCst);
+                    state.grants.revoke_window(window.label());
+                    state.clear_subscriptions();
+                }
+                _ => {}
             }
-            WindowEvent::Destroyed => {
-                let Some(state) = window.try_state::<Arc<AppState>>() else {
-                    return;
-                };
-                state.grants.revoke_window(window.label());
-            }
-            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_bootstrap,
+            commands::release_window,
             commands::confirm_window_close,
+            commands::get_autostart,
+            commands::set_autostart,
             commands::get_status,
             commands::list_devices,
             commands::check_runtime,
@@ -240,8 +451,17 @@ pub fn run() {
             commands::capture_video_frame,
             commands::generate_note_image,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running localscribe desktop");
+        .build(tauri::generate_context!())
+        .expect("error while building localscribe desktop")
+        .run(|app_handle, event| {
+            if let RunEvent::ExitRequested { api, .. } = event {
+                if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
+                    if !state.allow_exit.load(Ordering::SeqCst) {
+                        api.prevent_exit();
+                    }
+                }
+            }
+        });
 }
 
 #[cfg(test)]
