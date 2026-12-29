@@ -2003,7 +2003,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "localscribe-agent-ipc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "directories",
  "hex",
@@ -2018,7 +2018,7 @@ dependencies = [
 
 [[package]]
 name = "localscribe-asr"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hex",
  "libloading 0.8.9",
@@ -2033,7 +2033,7 @@ dependencies = [
 
 [[package]]
 name = "localscribe-audio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hound",
  "localscribe-protocol",
@@ -2042,7 +2042,7 @@ dependencies = [
 
 [[package]]
 name = "localscribe-bench"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "directories",
@@ -2063,7 +2063,7 @@ dependencies = [
 
 [[package]]
 name = "localscribe-capture"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hound",
  "localscribe-protocol",
@@ -2075,7 +2075,7 @@ dependencies = [
 
 [[package]]
 name = "localscribe-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "directories",
@@ -2090,7 +2090,7 @@ dependencies = [
 
 [[package]]
 name = "localscribe-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crossbeam-channel",
  "directories",
@@ -2123,7 +2123,7 @@ dependencies = [
 
 [[package]]
 name = "localscribe-models"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bzip2",
  "hex",
@@ -2141,7 +2141,7 @@ dependencies = [
 
 [[package]]
 name = "localscribe-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2150,7 +2150,7 @@ dependencies = [
 
 [[package]]
 name = "localscribe-session"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "crossbeam-channel",
@@ -2172,7 +2172,7 @@ dependencies = [
 
 [[package]]
 name = "localscribe-storage"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "crossbeam-channel",
