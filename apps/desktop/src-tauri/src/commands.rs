@@ -373,6 +373,7 @@ fn release_window_on_main(app: &AppHandle, state: &Arc<AppState>) -> AppResult<b
             {
                 let _admission = state.admission.lock();
                 state.window_releasing.store(false, Ordering::SeqCst);
+                state.reopen_after_release.store(false, Ordering::SeqCst);
             }
             state.notify_agent_changed("window_releasing_done", None, None);
             Err(AppError::new(
@@ -441,7 +442,7 @@ pub fn confirm_window_close(
         let _admission = state.admission.lock();
         *state.pending_agent_quit_id.lock() = None;
     }
-    state.start_graceful_exit(app);
+    state.start_graceful_exit_confirmed(app);
     Ok(())
 }
 

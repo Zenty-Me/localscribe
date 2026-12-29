@@ -659,6 +659,36 @@ fn discard_clears_unsaved_count_for_repeated_agent_stop_summary() {
 }
 
 #[test]
+fn delete_clears_unsaved_segments_and_unblocks_new_recordings() {
+    let mut setup = Setup::default();
+    setup.sources = vec![speech_source(20)];
+    setup.storage_fail_commit.store(true, Ordering::SeqCst);
+    let fail = setup.storage_fail_commit.clone();
+    let h = harness(setup);
+    let started = h.start();
+    let sid = started.session_id.clone();
+    let g = started.generation;
+    h.wait_state(SessionState::Error, Duration::from_secs(5));
+    assert_eq!(h.controller.get_status().unwrap().unsaved_count, 1);
+    let _ = h.controller.stop_session(&h.client_id, "req-stop", &sid, g);
+    assert!(h.controller.wait_until_stopped(&sid, 5000).is_err());
+
+    let row = h.controller.get_session(&sid).unwrap();
+    h.controller.delete_session(&sid, Some(row.last_seq)).unwrap();
+    assert_eq!(h.controller.get_status().unwrap().unsaved_count, 0);
+    assert_eq!(h.controller.get_session(&sid).unwrap_err().code, ErrorCode::NotFound);
+
+    fail.store(false, Ordering::SeqCst);
+    let second = h.start();
+    h.wait_state(SessionState::Live, Duration::from_secs(5));
+    h.controller
+        .stop_session(&h.client_id, "req-stop2", &second.session_id, second.generation)
+        .unwrap();
+    let summary = h.controller.wait_until_stopped(&second.session_id, 5000).unwrap();
+    assert_eq!(summary.unsaved_count, 0);
+}
+
+#[test]
 fn delete_rejects_active_and_broadcasts_session_deleted() {
     let mut setup = Setup::default();
     setup.sources = vec![speech_source(20)];

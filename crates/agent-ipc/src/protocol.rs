@@ -309,7 +309,7 @@ pub fn exit_code_for_error(code: &str) -> i32 {
         | "stale_generation"
         | "stale_client"
         | "export_target_exists"
-        | "edit_conflict"
+        | "conflict"
         | "storage_locked"
         | "model_missing" => 5,
         "timeout" => 6,

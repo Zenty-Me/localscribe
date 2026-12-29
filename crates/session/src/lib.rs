@@ -1019,6 +1019,7 @@ impl SessionController {
         {
             ctrl.last_stopped = None;
         }
+        ctrl.unsaved.retain(|u| u.session_id != session_id);
         for ev in &ack.events {
             ctrl.broadcast(
                 Some(session_id),

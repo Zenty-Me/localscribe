@@ -130,6 +130,7 @@ export const useSessionStore = defineStore("session", () => {
   const syncing = ref(false);
   const resyncing = ref(false);
   const retryingSave = ref(false);
+  const saveStatusRefreshing = ref(false);
   const discarding = ref(false);
   const exporting = ref(false);
   const pendingOverwrite = ref<PendingOverwrite | null>(null);
@@ -152,6 +153,7 @@ export const useSessionStore = defineStore("session", () => {
   let unsavedVersion = 0;
   let lastRecoveryVersion = 0;
   let attachStartUnsavedVersion = 0;
+  let replayingBuffered = false;
   let stateVersion = 0;
   let stateEventVersion = 0;
   let committedSegments = new Set<string>();
@@ -214,10 +216,11 @@ export const useSessionStore = defineStore("session", () => {
     editor.dismissConflict();
   }
 
-  function applySnapshotReplace(page: SnapshotPage): void {
+  function applySnapshotReplace(page: SnapshotPage): boolean {
     const snapshotSeq = BigInt(page.last_seq);
     if (session.value?.id === page.session.id && snapshotSeq < lastSeq.value) {
-      return;
+      if (page.session.id === sessionId.value) snapshotSyncPending.value = false;
+      return false;
     }
     if (page.session.id === sessionId.value) {
       snapshotSyncPending.value = false;
@@ -237,6 +240,7 @@ export const useSessionStore = defineStore("session", () => {
     gapCount.value = page.session.gap_count;
     committedSegments = new Set(segments.value.map((s) => s.segment_id));
     partial.value = null;
+    return true;
   }
 
   function mergeOlderSnapshot(page: SnapshotPage): void {
@@ -541,7 +545,7 @@ export const useSessionStore = defineStore("session", () => {
         metrics.value = ev.metrics;
         savedCount.value = ev.metrics.saved_segments;
         gapCount.value = ev.metrics.gap_count;
-        if (lastRecoveryVersion <= attachStartUnsavedVersion) {
+        if (!replayingBuffered || lastRecoveryVersion <= attachStartUnsavedVersion) {
           unsavedVersion += 1;
           unsavedCount.value = ev.metrics.unsaved_segments;
           if (ev.metrics.unsaved_segments === 0) saveError.value = null;
@@ -709,7 +713,12 @@ export const useSessionStore = defineStore("session", () => {
             if (ev.type === "stopped" || ev.type === "state") ingest(ev);
           }
         } else {
-          for (const ev of buffered) ingest(ev);
+          replayingBuffered = true;
+          try {
+            for (const ev of buffered) ingest(ev);
+          } finally {
+            replayingBuffered = false;
+          }
         }
         if (token === attachToken && sessionId.value === id) {
           let status = await refreshStatus(true);
@@ -858,7 +867,12 @@ export const useSessionStore = defineStore("session", () => {
         buffering = false;
         const buffered = buffer;
         buffer = [];
-        for (const ev of buffered) ingest(ev);
+        replayingBuffered = true;
+        try {
+          for (const ev of buffered) ingest(ev);
+        } finally {
+          replayingBuffered = false;
+        }
       } catch (e) {
         if (token === attachToken) {
           buffering = false;
@@ -964,7 +978,7 @@ export const useSessionStore = defineStore("session", () => {
 
   async function refreshStatus(quiet = false): Promise<StatusPayload | null> {
     const id = sessionId.value;
-    const epoch = statusEpoch;
+    const epoch = ++statusEpoch;
     const unsavedVer = ++unsavedVersion;
     try {
       const status = await ipc().getStatus();
@@ -1120,23 +1134,25 @@ export const useSessionStore = defineStore("session", () => {
           limit: SNAPSHOT_LIMIT,
         });
         if (token === attachToken && page.session.id === sessionId.value) {
-          applySnapshotReplace(page);
-          const nextUnsaved = status?.unsaved_count ?? unsavedCount.value;
-          if (stoppedSummary.value && stoppedSummary.value.session_id === page.session.id) {
-            stoppedSummary.value = {
-              ...stoppedSummary.value,
-              last_seq: page.last_seq,
-              saved_count: page.session.segment_count,
-              gap_count: page.session.gap_count,
-              unsaved_count: nextUnsaved,
-            };
-          } else {
-            maybeRestoreStoppedSummary(page.session.id, nextUnsaved);
+          const applied = applySnapshotReplace(page);
+          if (applied) {
+            const nextUnsaved = status?.unsaved_count ?? unsavedCount.value;
+            if (stoppedSummary.value && stoppedSummary.value.session_id === page.session.id) {
+              stoppedSummary.value = {
+                ...stoppedSummary.value,
+                last_seq: page.last_seq,
+                saved_count: page.session.segment_count,
+                gap_count: page.session.gap_count,
+                unsaved_count: nextUnsaved,
+              };
+            } else {
+              maybeRestoreStoppedSummary(page.session.id, nextUnsaved);
+            }
           }
         }
       } catch {
         snapshotSynced = false;
-        snapshotSyncPending.value = true;
+        if (isCurrent()) snapshotSyncPending.value = true;
       }
       if (!isCurrent()) return;
       if (!status) {
@@ -1171,46 +1187,59 @@ export const useSessionStore = defineStore("session", () => {
   async function refreshSaveStatus(): Promise<void> {
     const targetId = sessionId.value;
     const token = attachToken;
-    const status = await refreshStatus(true);
-    if (!status) {
-      saveError.value = null;
-      retrySaveNotice.value = "暂时无法确认保存结果";
-      return;
-    }
-    saveError.value = null;
-    if (snapshotSyncPending.value && targetId && token === attachToken && sessionId.value === targetId) {
-      try {
-        const page = await ipc().getSnapshot({
-          session_id: targetId,
-          limit: SNAPSHOT_LIMIT,
-        });
-        if (token === attachToken && page.session.id === sessionId.value) {
-          applySnapshotReplace(page);
-          if (stoppedSummary.value && stoppedSummary.value.session_id === page.session.id) {
-            stoppedSummary.value = {
-              ...stoppedSummary.value,
-              last_seq: page.last_seq,
-              saved_count: page.session.segment_count,
-              gap_count: page.session.gap_count,
-              unsaved_count: status.unsaved_count,
-            };
-          } else {
-            maybeRestoreStoppedSummary(page.session.id, status.unsaved_count);
-          }
-        }
-      } catch {
-        retrySaveNotice.value = "已保存，但界面尚未同步最新文字，请重试刷新后再导出";
+    const isCurrent = (): boolean =>
+      Boolean(targetId && token === attachToken && sessionId.value === targetId);
+    saveStatusRefreshing.value = true;
+    try {
+      const status = await refreshStatus(true);
+      if (!isCurrent()) return;
+      if (!status) {
+        saveError.value = null;
+        retrySaveNotice.value = "暂时无法确认保存结果";
         return;
       }
-    }
-    if (status.unsaved_count === 0) {
-      retrySaveNotice.value = null;
-      if (targetId && token === attachToken && sessionId.value === targetId) {
-        useAppStore().pushToast(`转写文字已保存，共 ${savedCount.value} 段`, "success");
+      saveError.value = null;
+      if (snapshotSyncPending.value && targetId) {
+        try {
+          const page = await ipc().getSnapshot({
+            session_id: targetId,
+            limit: SNAPSHOT_LIMIT,
+          });
+          if (!isCurrent()) return;
+          if (page.session.id === sessionId.value) {
+            const applied = applySnapshotReplace(page);
+            if (applied) {
+              if (stoppedSummary.value && stoppedSummary.value.session_id === page.session.id) {
+                stoppedSummary.value = {
+                  ...stoppedSummary.value,
+                  last_seq: page.last_seq,
+                  saved_count: page.session.segment_count,
+                  gap_count: page.session.gap_count,
+                  unsaved_count: status.unsaved_count,
+                };
+              } else {
+                maybeRestoreStoppedSummary(page.session.id, status.unsaved_count);
+              }
+            }
+          }
+        } catch {
+          if (isCurrent()) {
+            retrySaveNotice.value = "已保存，但界面尚未同步最新文字，请重试刷新后再导出";
+          }
+          return;
+        }
       }
-      return;
+      if (status.unsaved_count === 0) {
+        retrySaveNotice.value = null;
+        if (isCurrent()) {
+          useAppStore().pushToast(`转写文字已保存，共 ${savedCount.value} 段`, "success");
+        }
+        return;
+      }
+      retrySaveNotice.value = `仍有 ${status.unsaved_count} 段未保存`;
+    } finally {
+      saveStatusRefreshing.value = false;
     }
-    retrySaveNotice.value = `仍有 ${status.unsaved_count} 段未保存`;
   }
 
   async function discardUnsaved(): Promise<void> {
@@ -1555,6 +1584,7 @@ export const useSessionStore = defineStore("session", () => {
     syncing,
     resyncing,
     retryingSave,
+    saveStatusRefreshing,
     discarding,
     exporting,
     pendingOverwrite,

@@ -212,7 +212,7 @@ const saveErrorSummary = computed(() =>
 );
 
 async function refreshSaveStatus(): Promise<void> {
-  if (session.syncing) return;
+  if (session.saveStatusRefreshing) return;
   await session.refreshSaveStatus();
 }
 
@@ -941,10 +941,10 @@ function dismissConflict(): void {
           v-if="session.retrySaveNotice"
           class="btn btn-ghost btn-small"
           type="button"
-          :disabled="session.syncing"
+          :disabled="session.saveStatusRefreshing"
           @click="refreshSaveStatus"
         >
-          {{ session.syncing ? "正在刷新…" : "刷新状态" }}
+          {{ session.saveStatusRefreshing ? "正在刷新…" : "刷新状态" }}
         </button>
         <button
           class="btn btn-ghost btn-small"
@@ -999,10 +999,10 @@ function dismissConflict(): void {
         <button
           class="btn btn-primary btn-small"
           type="button"
-          :disabled="session.syncing"
+          :disabled="session.saveStatusRefreshing"
           @click="refreshSaveStatus"
         >
-          {{ session.syncing ? "正在刷新…" : "刷新状态" }}
+          {{ session.saveStatusRefreshing ? "正在刷新…" : "刷新状态" }}
         </button>
       </div>
     </div>

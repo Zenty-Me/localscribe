@@ -9,9 +9,9 @@ use localscribe_agent_ipc::{
     OpenResponse, VideoImportResult,
 };
 use localscribe_protocol::{
-    AiNoteStreamEvent, AiNoteTemplate, AppError, DeviceChoice, ModelManager, NoteVisualOptions,
-    SessionEvent, SessionState, SnapshotQuery, StartSessionConfig, WireEvent,
-    DEFAULT_SILENCE_TIMEOUT_MS,
+    AiNoteStreamEvent, AiNoteTemplate, AppError, DeviceChoice, ErrorCode, ModelManager,
+    NoteVisualOptions, SessionEvent, SessionState, SnapshotQuery, Stage, StartSessionConfig,
+    WireEvent, DEFAULT_SILENCE_TIMEOUT_MS,
 };
 use localscribe_session::SessionController;
 use serde::Serialize;
@@ -215,7 +215,11 @@ fn handle_daemon_quit(
         return Err(busy_payload("已有退出确认正在等待处理"));
     }
     if let Some(handle) = app {
-        if let Some(window) = handle.get_webview_window("main") {
+        if !state
+            .window_releasing
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && let Some(window) = handle.get_webview_window("main")
+        {
             let request_id = uuid::Uuid::new_v4().to_string();
             ensure_quit_ready(state)?;
             if !state
@@ -337,6 +341,13 @@ fn handle_record_watch(
             Ok(SessionEvent::Meter { .. }) | Ok(SessionEvent::Metrics { .. }) => continue,
             Ok(SessionEvent::Stopped(summary)) => {
                 if summary.session_id == session_id {
+                    if summary.unsaved_count > 0 {
+                        return Err(map_app_error(AppError::new(
+                            ErrorCode::StorageIoFailed,
+                            Stage::Session,
+                            format!("{} unsaved segments remain", summary.unsaved_count),
+                        )));
+                    }
                     return to_value(summary);
                 }
             }
@@ -573,6 +584,11 @@ fn validate_url(raw: &str) -> Result<String, String> {
     {
         return Err("视频地址主机名不合法".to_string());
     }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| "视频地址格式不合法".to_string())?;
+    if parsed.host_str() != Some(host.as_str()) {
+        return Err("视频地址主机名不合法".to_string());
+    }
     Ok(trimmed.to_string())
 }
 
@@ -617,6 +633,8 @@ mod tests {
         assert!(validate_url("https://localhost/video").is_err());
         assert!(validate_url("https://printer.local/video").is_err());
         assert!(validate_url("https://127.0.0.1/video").is_err());
+        assert!(validate_url("https://0x7f.0.0.1/video").is_err());
+        assert!(validate_url("https://0x7f.1/video").is_err());
         assert!(validate_url("https://[::1]/video").is_err());
         assert!(validate_url("https://www.youtube.com:8443/video").is_err());
         assert!(validate_url("https://www.youtube.com:+443/video").is_err());

@@ -148,6 +148,11 @@ pub fn open_main_with_event(
             let _admission = state.admission.lock();
             if state.window_releasing.load(Ordering::SeqCst) {
                 state.reopen_after_release.store(true, Ordering::SeqCst);
+                if let Some((event, payload)) = notify {
+                    if event == "app:exit_failed" {
+                        *state.pending_exit_failed.lock() = Some(payload);
+                    }
+                }
                 return;
             }
         }

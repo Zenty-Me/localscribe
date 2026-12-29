@@ -173,6 +173,7 @@ fn protocol_validation_and_exit_codes() {
     assert_eq!(exit_code_for_error("export_target_exists"), 5);
     assert_eq!(exit_code_for_error("timeout"), 6);
     assert_eq!(exit_code_for_error("cancelled"), 7);
+    assert_eq!(exit_code_for_error("conflict"), 5);
     assert_eq!(exit_code_for_error("something_else"), 1);
 }
 
@@ -615,6 +616,46 @@ fn call_pipe_with_deadline_times_out_and_cancels_handler() {
     }
     assert!(cancelled.load(Ordering::SeqCst), "handler was not cancelled");
     server.shutdown();
+}
+
+#[cfg(windows)]
+#[test]
+fn pipe_server_shutdown_cancels_in_flight_handler() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicBool::new(false));
+    let cancelled_in_handler = cancelled.clone();
+    let started_in_handler = started.clone();
+    let handler: AgentHandler = Arc::new(move |_envelope, responder| {
+        started_in_handler.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !responder.is_cancelled() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if responder.is_cancelled() {
+            cancelled_in_handler.store(true, Ordering::SeqCst);
+        }
+        Ok(json!({"late": true}))
+    });
+    let mut server = test_server(&dir, handler);
+    let dir_for_client = dir.clone();
+    let client = thread::spawn(move || {
+        let envelope = AgentRequestEnvelope::new("shutdown-1", AgentRequest::Status);
+        localscribe_agent_ipc::call_pipe(&dir_for_client, &envelope, &expected_self(), |_| {})
+    });
+    let wait_started = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < wait_started && !started.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(started.load(Ordering::SeqCst), "handler did not start");
+    server.shutdown();
+    let wait_until = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < wait_until && !cancelled.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(cancelled.load(Ordering::SeqCst), "handler was not cancelled on shutdown");
+    let _ = client.join();
 }
 
 #[cfg(windows)]

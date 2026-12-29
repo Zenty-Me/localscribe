@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use localscribe_protocol::{AppError, AppResult, ErrorCode, Stage};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot, Notify, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Notify, Semaphore};
 
 use crate::paths::data_dir_hash;
 use crate::protocol::{
@@ -887,6 +887,7 @@ async fn serve_windows(
     ready_tx: std::sync::mpsc::Sender<AppResult<()>>,
 ) {
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
+    let (shutdown_tx, shutdown_rx_conn) = watch::channel(false);
     let mut current = match create_server_instance(&pipe_name, &sid, true) {
         Ok(server) => server,
         Err(e) => {
@@ -910,8 +911,9 @@ async fn serve_windows(
                                 let connected = std::mem::replace(&mut current, next);
                                 let sem = semaphore.clone();
                                 let h = handler.clone();
+                                let shutdown = shutdown_rx_conn.clone();
                                 tokio::spawn(async move {
-                                    handle_connection(connected, sem, h).await;
+                                    handle_connection(connected, sem, h, shutdown).await;
                                 });
                             }
                             Err(e) => {
@@ -931,6 +933,7 @@ async fn serve_windows(
             }
         }
     }
+    let _ = shutdown_tx.send(true);
 }
 
 #[cfg(windows)]
@@ -1067,6 +1070,7 @@ async fn handle_connection(
     server: NamedPipeServer,
     semaphore: Arc<Semaphore>,
     handler: AgentHandler,
+    mut server_shutdown: watch::Receiver<bool>,
 ) {
     let server = Arc::new(server);
     let permit = match semaphore.try_acquire_owned() {
@@ -1169,13 +1173,29 @@ async fn handle_connection(
     let watcher_task = tokio::spawn(async move {
         let mut buf = [0u8; 1024];
         loop {
-            match read_pipe_some(&watcher_pipe, &mut buf).await {
-                Ok(0) | Err(_) => {
-                    watcher_cancel.store(true, Ordering::Release);
-                    watcher_notify.notify_one();
-                    break;
+            if *server_shutdown.borrow() {
+                watcher_cancel.store(true, Ordering::Release);
+                watcher_notify.notify_one();
+                break;
+            }
+            tokio::select! {
+                changed = server_shutdown.changed() => {
+                    if changed.is_err() || *server_shutdown.borrow() {
+                        watcher_cancel.store(true, Ordering::Release);
+                        watcher_notify.notify_one();
+                        break;
+                    }
                 }
-                Ok(_) => {}
+                result = read_pipe_some(&watcher_pipe, &mut buf) => {
+                    match result {
+                        Ok(0) | Err(_) => {
+                            watcher_cancel.store(true, Ordering::Release);
+                            watcher_notify.notify_one();
+                            break;
+                        }
+                        Ok(_) => {}
+                    }
+                }
             }
         }
     });

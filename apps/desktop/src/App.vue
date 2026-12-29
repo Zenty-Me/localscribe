@@ -409,6 +409,7 @@ async function syncExternalRecordingStatus(
     externalSyncQueued = true;
     return;
   }
+  externalSyncQueued = true;
   app.pushToast("后台已开始录音，请先处理当前未保存内容", "warning");
 }
 
@@ -634,10 +635,12 @@ watch(
       session.attaching,
       session.syncing,
       session.resyncing,
+      hasUnsavedDrafts.value,
+      session.unsavedCount,
     ] as const,
-  ([state, subscriptionId, attaching, syncing, resyncing]) => {
+  ([state, subscriptionId, attaching, syncing, resyncing, drafts, unsaved]) => {
     if (!externalSyncQueued || attaching || syncing || resyncing || !bootComplete) return;
-    if (state !== "idle" || subscriptionId !== null) return;
+    if (state !== "idle" || subscriptionId !== null || drafts || unsaved > 0) return;
     externalSyncQueued = false;
     void refreshExternalState();
   },

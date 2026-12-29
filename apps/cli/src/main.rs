@@ -524,11 +524,7 @@ fn call_request_with_deadline(
         expected_server_exe: Some(expected_server_exe),
     };
     #[cfg(windows)]
-    let monitor = if streaming {
-        start_stdout_close_monitor()
-    } else {
-        None
-    };
+    let monitor = start_stdout_close_monitor();
     #[cfg(windows)]
     let cancel = monitor.as_ref().map(|monitor| monitor.cancel.clone());
     #[cfg(not(windows))]

@@ -719,7 +719,22 @@ impl AppState {
             }
             self.closing_in_progress.store(true, Ordering::SeqCst);
         }
-        self.spawn_graceful_exit(Some(app_handle), Duration::ZERO);
+        self.spawn_graceful_exit(Some(app_handle), Duration::ZERO, false);
+    }
+
+    pub fn start_graceful_exit_confirmed(self: &Arc<Self>, app_handle: AppHandle) {
+        if self.allow_exit.load(Ordering::SeqCst) {
+            return;
+        }
+        {
+            let _admission = self.admission.lock();
+            if self.closing_in_progress.load(Ordering::SeqCst) {
+                return;
+            }
+            self.closing_in_progress.store(true, Ordering::SeqCst);
+        }
+        self.cancel_active_tasks();
+        self.spawn_graceful_exit(Some(app_handle), Duration::ZERO, true);
     }
 
     /// Reserve shutdown while the caller already holds the admission lock.
@@ -767,10 +782,15 @@ impl AppState {
     }
 
     pub fn spawn_agent_graceful_exit(self: &Arc<Self>, app_handle: Option<AppHandle>) {
-        self.spawn_graceful_exit(app_handle, Duration::from_millis(80));
+        self.spawn_graceful_exit(app_handle, Duration::from_millis(80), false);
     }
 
-    fn spawn_graceful_exit(self: &Arc<Self>, app_handle: Option<AppHandle>, delay: Duration) {
+    fn spawn_graceful_exit(
+        self: &Arc<Self>,
+        app_handle: Option<AppHandle>,
+        delay: Duration,
+        force: bool,
+    ) {
         let state = self.clone();
         let app_fail = app_handle.clone();
         let spawned = std::thread::Builder::new()
@@ -802,15 +822,17 @@ impl AppState {
                                 .unwrap_or(0)
                                 .max(status.unsaved_count);
                             if unsaved == 0 {
-                                if let Some(reason) = state.exit_block_reason() {
-                                    state.release_closing_and_fail(
-                                        app_handle.as_ref(),
-                                        format!(
-                                            "还有后台任务正在运行，已取消退出：{reason}。请先等待任务完成或取消任务后再退出。"
-                                        ),
-                                        unsaved,
-                                    );
-                                    return;
+                                if !force {
+                                    if let Some(reason) = state.exit_block_reason() {
+                                        state.release_closing_and_fail(
+                                            app_handle.as_ref(),
+                                            format!(
+                                                "还有后台任务正在运行，已取消退出：{reason}。请先等待任务完成或取消任务后再退出。"
+                                            ),
+                                            unsaved,
+                                        );
+                                        return;
+                                    }
                                 }
                                 if let Some(mut server) = state.agent_server.lock().take() {
                                     server.shutdown();

@@ -1071,6 +1071,90 @@ describe("external agent sync and exit protection", () => {
     expect(transport.exportSessionRequests.at(-1)?.overwrite_confirmed).toBe(true);
   });
 
+  it("queues an external recording while unsaved content exists and attaches once cleared", async () => {
+    const { transport, app, session } = await mountApp();
+    const external = makeActive({ session_id: "sess-ext" });
+    transport.statusPayload = makeStatus({
+      state: "live",
+      active: external,
+      unsaved_count: 1,
+    });
+    transport.subscriptionAck = makeSubscriptionAck({
+      subscription_id: "sub-ext",
+      state: "live",
+      active: external,
+    });
+    transport.snapshotQueue.push(
+      makeSnapshot({
+        session: makeSession({ id: "sess-ext" }),
+        last_seq: "10",
+        segments: [],
+      }),
+    );
+    transport.emitAgentChanged({ kind: "recording_started", session_id: "sess-ext" });
+    await flushPromises();
+    await nextTick();
+    expect(session.sessionId).toBeNull();
+    expect(transport.subscribeRequests).toHaveLength(0);
+    expect(app.toasts.some((toast) => toast.message.includes("后台已开始录音"))).toBe(true);
+
+    transport.statusPayload = makeStatus({ state: "live", active: external, unsaved_count: 0 });
+    session.unsavedCount = 0;
+    await flushPromises();
+    await nextTick();
+    await flushPromises();
+    expect(transport.subscribeRequests).toHaveLength(1);
+    expect(session.sessionId).toBe("sess-ext");
+  });
+
+  it("applies live metrics again after a recovery within the same attach", async () => {
+    const { transport, session } = await mountApp();
+    const live = makeActive({ session_id: SESSION_ID });
+    transport.statusPayload = makeStatus({ state: "live", active: live, unsaved_count: 1 });
+    transport.subscriptionAck = makeSubscriptionAck({
+      subscription_id: "sub-live",
+      state: "live",
+      active: live,
+    });
+    transport.snapshotQueue.push(makeSnapshot({ last_seq: "10", segments: [] }));
+    await session.attach(SESSION_ID, { state: "live", active: live });
+    const emit = transport.subscribeCallbacks.at(-1)!;
+    emit({
+      type: "metrics",
+      session_id: SESSION_ID,
+      generation: 1,
+      metrics: makeMetrics({ unsaved_segments: 1 }),
+    });
+    await nextTick();
+    expect(session.unsavedCount).toBe(1);
+
+    await session.discardUnsaved();
+    expect(session.unsavedCount).toBe(0);
+    emit({
+      type: "metrics",
+      session_id: SESSION_ID,
+      generation: 1,
+      metrics: makeMetrics({ unsaved_segments: 2 }),
+    });
+    await nextTick();
+    expect(session.unsavedCount).toBe(2);
+  });
+
+  it("tracks save status refresh busy state until the request resolves", async () => {
+    const { transport, session } = await mountApp();
+    let resolveStatus!: (status: StatusPayload) => void;
+    transport.statusImpl = () =>
+      new Promise<StatusPayload>((resolve) => {
+        resolveStatus = resolve;
+      });
+    const pending = session.refreshSaveStatus();
+    await nextTick();
+    expect(session.saveStatusRefreshing).toBe(true);
+    resolveStatus(makeStatus({ state: "idle", active: null, unsaved_count: 0 }));
+    await pending;
+    expect(session.saveStatusRefreshing).toBe(false);
+  });
+
   it("restores the complete bridge for an errored-ended session after retrySave", async () => {
     const { transport, session } = await mountApp();
     const errored = makeActive({ session_id: SESSION_ID, state: "error", last_seq: "5" });
