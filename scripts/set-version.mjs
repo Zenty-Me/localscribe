@@ -1,8 +1,9 @@
 import fs from "node:fs";
 
-const version = process.argv[2];
-if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version ?? "")) {
-  throw new Error(`Invalid version: ${version}`);
+const raw = process.argv[2];
+const version = raw?.startsWith("v") ? raw.slice(1) : raw;
+if (!/^\d+\.\d+\.\d+$/.test(version ?? "")) {
+  throw new Error(`Invalid stable version: ${raw}`);
 }
 
 const confPath = "apps/desktop/src-tauri/tauri.conf.json";
@@ -16,7 +17,9 @@ pkg.version = version;
 fs.writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`);
 
 const cargoPath = "Cargo.toml";
-const cargo = fs
-  .readFileSync(cargoPath, "utf8")
-  .replace(/(\[workspace\.package\][\s\S]*?version\s*=\s*")[^"]+(")/, `$1${version}$2`);
-fs.writeFileSync(cargoPath, cargo);
+const cargo = fs.readFileSync(cargoPath, "utf8");
+const pattern = /(\[workspace\.package\][\s\S]*?version\s*=\s*")[^"]+(")/;
+if (!pattern.test(cargo)) {
+  throw new Error(`Could not find [workspace.package] version in ${cargoPath}`);
+}
+fs.writeFileSync(cargoPath, cargo.replace(pattern, `$1${version}$2`));

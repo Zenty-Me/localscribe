@@ -33,6 +33,7 @@
       "endpoints": [
         "https://github.com/Zenty-Me/localscribe/releases/latest/download/latest.json"
       ],
+      "requireSignedVersion": true,
       "windows": {
         "installMode": "quiet"
       }

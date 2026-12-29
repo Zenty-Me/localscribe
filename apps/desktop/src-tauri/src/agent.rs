@@ -263,6 +263,12 @@ fn ensure_quit_ready(state: &Arc<AppState>) -> Result<(), AgentErrorPayload> {
     {
         return Err(invalid_state_payload("应用正在退出"));
     }
+    if state
+        .update_operation_active
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return Err(busy_payload("正在下载或安装更新，请稍后再退出"));
+    }
     if state.in_flight_ops.load(std::sync::atomic::Ordering::SeqCst) != 0 {
         return Err(busy_payload("正在处理媒体或图片操作"));
     }

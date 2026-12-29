@@ -7,6 +7,7 @@ import { useSessionStore } from "@/stores/session";
 import { useModelsStore } from "@/stores/models";
 import { useAiStore } from "@/stores/ai";
 import { useHistoryStore } from "@/stores/history";
+import { useUpdateStore } from "@/stores/update";
 import { ipc } from "@/services/ipc";
 import type { ExitFailedPayload } from "@/services/ipc";
 import type { AgentChangedPayload, CloseRequestedPayload, StatusPayload } from "@/types/protocol";
@@ -26,6 +27,7 @@ const session = useSessionStore();
 const models = useModelsStore();
 const ai = useAiStore();
 const history = useHistoryStore();
+const update = useUpdateStore();
 
 const booting = ref(true);
 const sidebarCollapsed = ref(false);
@@ -105,7 +107,7 @@ const closeConfirmMessage = computed(() => {
 });
 
 async function handleCloseRequested(payload?: CloseRequestedPayload): Promise<void> {
-  if (unmounted) return;
+  if (unmounted || update.busy) return;
   if (closeConfirmOpen.value || closeCheckInFlight) {
     if (closeCheckInFlight && !closeConfirmOpen.value && payload?.source === "agent" && payload.request_id) {
       void ipc().cancelWindowClose({ request_id: payload.request_id });
@@ -151,6 +153,7 @@ async function handleCloseRequested(payload?: CloseRequestedPayload): Promise<vo
 }
 
 async function handlePrepareRelease(): Promise<void> {
+  if (update.busy) return;
   pendingWindowRelease.value = true;
   if (windowReleaseRequested || prepareReleaseInFlight) {
     releaseRetryPending = true;
@@ -175,7 +178,8 @@ async function handlePrepareRelease(): Promise<void> {
       !app.hasExternalBackgroundJobs &&
       !ai.configModalOpen &&
       !ai.importModalOpen &&
-      !closeConfirmOpen.value;
+      !closeConfirmOpen.value &&
+      !update.busy;
     if (canReleaseWindow) {
       if (windowReleaseRequested) {
         releaseRetryPending = true;
@@ -591,6 +595,7 @@ async function boot(): Promise<void> {
 }
 
 function handleGlobalKeydown(event: KeyboardEvent): void {
+  if (update.busy) return;
   if (event.key === "Escape") {
     if (closeTopOverlay()) return;
     if (ai.configModalOpen) {
@@ -705,7 +710,12 @@ onUnmounted(() => {
     </div>
   </div>
 
-  <div v-else class="app-shell" :class="{ 'sidebar-collapsed': sidebarCollapsed }">
+  <div
+    v-else
+    class="app-shell"
+    :class="{ 'sidebar-collapsed': sidebarCollapsed }"
+    :inert="update.busy ? true : undefined"
+  >
     <aside class="sidebar" aria-label="侧边栏">
       <div class="sidebar-top">
         <div class="brand">
@@ -931,4 +941,43 @@ onUnmounted(() => {
     @cancel="cancelCloseConfirm"
     @confirm="confirmCloseDiscard"
   />
+  <div
+    v-if="update.busy"
+    class="modal-backdrop"
+    role="presentation"
+  >
+    <div
+      class="modal update-progress-modal"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="update-progress-title"
+    >
+      <h3 id="update-progress-title" class="modal-title">正在更新 LocalScribe</h3>
+      <p class="modal-message" role="status">{{ update.installMessage || "正在准备更新…" }}</p>
+      <div
+        class="update-progress-track"
+        role="progressbar"
+        aria-label="更新下载进度"
+        aria-valuemin="0"
+        :aria-valuemax="update.progressPercent !== null ? 100 : undefined"
+        :aria-valuenow="update.progressPercent ?? undefined"
+        :aria-valuetext="
+          update.progressPercent !== null ? `已下载 ${update.progressPercent}%` : '正在连接更新服务器'
+        "
+      >
+        <div
+          class="update-progress-bar"
+          :class="{ indeterminate: update.progressPercent === null }"
+          :style="update.progressPercent !== null ? { width: `${update.progressPercent}%` } : undefined"
+          aria-hidden="true"
+        ></div>
+      </div>
+      <p v-if="update.progressPercent !== null" class="modal-hint num">
+        {{ update.progressPercent }}% · 请勿关闭窗口，安装完成后会自动重启，本地数据不受影响。
+      </p>
+      <p v-else class="modal-hint">
+        正在连接更新服务器，请勿关闭窗口，安装完成后会自动重启，本地数据不受影响。
+      </p>
+    </div>
+  </div>
 </template>

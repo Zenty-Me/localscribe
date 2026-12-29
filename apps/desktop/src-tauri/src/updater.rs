@@ -72,6 +72,17 @@ pub async fn download_and_install_update(
     on_progress: Channel<UpdateProgress>,
 ) -> AppResult<()> {
     let state = state.inner().clone();
+    state.begin_update_operation()?;
+    let result = run_download_and_install(app, state.clone(), on_progress).await;
+    state.finish_update_operation();
+    result
+}
+
+async fn run_download_and_install(
+    app: AppHandle,
+    state: Arc<AppState>,
+    on_progress: Channel<UpdateProgress>,
+) -> AppResult<()> {
     let Some(update) = checked_update(&app).await? else {
         return Err(AppError::new(
             ErrorCode::InvalidState,
@@ -110,7 +121,10 @@ pub async fn download_and_install_update(
     let install_result =
         tauri::async_runtime::spawn_blocking(move || update.install(&bytes)).await;
     match install_result {
-        Ok(Ok(())) => Ok(()),
+        Ok(Ok(())) => {
+            state.cancel_update_exit();
+            Ok(())
+        }
         Ok(Err(err)) => {
             state.cancel_update_exit();
             Err(update_error("启动安装程序失败", err))

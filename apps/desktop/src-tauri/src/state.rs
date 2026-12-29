@@ -126,6 +126,7 @@ pub struct AppState {
     pub active_video_jobs: Arc<Mutex<HashMap<String, JobRecord>>>,
     pub allow_exit: AtomicBool,
     pub closing_in_progress: AtomicBool,
+    pub update_operation_active: AtomicBool,
     pub frontend_ready: AtomicBool,
     pub in_flight_ops: AtomicUsize,
     pub starting_model_jobs: AtomicUsize,
@@ -205,6 +206,7 @@ impl AppState {
             active_video_jobs: Arc::new(Mutex::new(HashMap::new())),
             allow_exit: AtomicBool::new(false),
             closing_in_progress: AtomicBool::new(false),
+            update_operation_active: AtomicBool::new(false),
             frontend_ready: AtomicBool::new(false),
             in_flight_ops: AtomicUsize::new(0),
             starting_model_jobs: AtomicUsize::new(0),
@@ -232,6 +234,13 @@ impl AppState {
                 ErrorCode::InvalidState,
                 Stage::Session,
                 "应用正在退出，无法开始新任务",
+            ));
+        }
+        if self.update_operation_active.load(Ordering::SeqCst) {
+            return Err(AppError::new(
+                ErrorCode::InvalidState,
+                Stage::Session,
+                "正在下载或安装更新，请稍后再试",
             ));
         }
         if self.window_releasing.load(Ordering::SeqCst) {
@@ -579,6 +588,10 @@ impl AppState {
     }
 
     pub fn can_release_window(&self, visible: bool) -> bool {
+        !self.update_operation_active.load(Ordering::SeqCst) && self.release_ready(visible)
+    }
+
+    fn release_ready(&self, visible: bool) -> bool {
         if visible {
             return false;
         }
@@ -704,6 +717,20 @@ impl AppState {
             if self.closing_in_progress.load(Ordering::SeqCst) {
                 return;
             }
+            if self.update_operation_active.load(Ordering::SeqCst) {
+                let unsaved = self
+                    .controller
+                    .get_status()
+                    .map(|status| status.unsaved_count)
+                    .unwrap_or(0);
+                drop(_admission);
+                self.notify_exit_failed(
+                    Some(&app_handle),
+                    "正在下载或安装更新，已取消退出。请等待更新完成后再退出。".to_string(),
+                    unsaved,
+                );
+                return;
+            }
             if let Some(reason) = self.exit_block_reason() {
                 let unsaved = self
                     .controller
@@ -731,6 +758,20 @@ impl AppState {
             if self.closing_in_progress.load(Ordering::SeqCst) {
                 return;
             }
+            if self.update_operation_active.load(Ordering::SeqCst) {
+                let unsaved = self
+                    .controller
+                    .get_status()
+                    .map(|status| status.unsaved_count)
+                    .unwrap_or(0);
+                drop(_admission);
+                self.notify_exit_failed(
+                    Some(&app_handle),
+                    "正在下载或安装更新，已取消退出。请等待更新完成后再退出。".to_string(),
+                    unsaved,
+                );
+                return;
+            }
             self.closing_in_progress.store(true, Ordering::SeqCst);
         }
         self.cancel_active_tasks();
@@ -749,7 +790,7 @@ impl AppState {
                     "应用正在退出或准备更新，请稍后再试",
                 ));
             }
-            if !self.can_release_window(false) {
+            if !self.release_ready(false) {
                 let message = if let Some(reason) = self.exit_block_reason() {
                     format!("无法安装更新：{reason}，请等待完成后再试")
                 } else if let Ok(status) = self.controller.get_status() {
@@ -800,6 +841,36 @@ impl AppState {
         self.closing_in_progress.store(false, Ordering::SeqCst);
     }
 
+    pub fn begin_update_operation(&self) -> AppResult<()> {
+        if self
+            .update_operation_active
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(AppError::new(
+                ErrorCode::InvalidState,
+                Stage::Bootstrap,
+                "已有更新操作正在进行，请稍后再试",
+            ));
+        }
+        if self.closing_in_progress.load(Ordering::SeqCst)
+            || self.window_releasing.load(Ordering::SeqCst)
+            || self.pending_agent_quit_id.lock().is_some()
+        {
+            self.update_operation_active.store(false, Ordering::SeqCst);
+            return Err(AppError::new(
+                ErrorCode::InvalidState,
+                Stage::Bootstrap,
+                "应用正在退出或切换窗口，请稍后再试",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn finish_update_operation(&self) {
+        self.update_operation_active.store(false, Ordering::SeqCst);
+    }
+
     /// Reserve shutdown while the caller already holds the admission lock.
     pub fn reserve_agent_quit_locked(&self) -> AppResult<()> {
         if self.closing_in_progress.load(Ordering::SeqCst) {
@@ -808,6 +879,9 @@ impl AppState {
                 Stage::Session,
                 "应用正在退出",
             ));
+        }
+        if self.update_operation_active.load(Ordering::SeqCst) {
+            return Err(Self::busy("正在下载或安装更新，请稍后再退出"));
         }
         if self.in_flight_ops.load(Ordering::SeqCst) != 0 {
             return Err(Self::busy("正在处理媒体或图片操作"));
@@ -1063,6 +1137,24 @@ mod tests {
         assert!(!state.can_release_window(false));
         state.closing_in_progress.store(false, Ordering::SeqCst);
         assert!(state.can_release_window(false));
+
+        state.begin_update_operation().unwrap();
+        assert!(!state.can_release_window(false));
+        state.finish_update_operation();
+        assert!(state.can_release_window(false));
+    }
+
+    #[test]
+    fn update_operation_rejects_concurrent_downloads_until_finished() {
+        let (_temp, state) = test_state();
+        state.begin_update_operation().expect("first update starts");
+        let err = state
+            .begin_update_operation()
+            .expect_err("second update must be rejected");
+        assert!(err.message.contains("已有更新操作正在进行"));
+        state.finish_update_operation();
+        state.begin_update_operation().expect("update can retry");
+        state.finish_update_operation();
     }
 
     #[test]
