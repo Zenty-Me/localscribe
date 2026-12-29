@@ -2507,3 +2507,66 @@ fn export_note_validates_all_assets_before_touching_disk() {
     assert!(!out.path().join("note_assets_2").exists());
     assert!(!md_path.exists());
 }
+
+#[test]
+fn snapshot_and_export_preview_use_historical_text_as_of_seq() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = open_storage(&dir);
+    create_session(&storage, "s-preview");
+    assert_eq!(open_epoch(&storage, "s-preview", 1000), 2);
+    assert_eq!(commit_segment(&storage, "s-preview", "seg-1", 1000, 2000, "原始文本"), 3);
+    let edit = storage
+        .edit_segment(&EditSegmentRequest {
+            session_id: "s-preview".into(),
+            segment_id: "seg-1".into(),
+            base_rev: 1,
+            expected_selection_seq: 3,
+            text: "修改后文本".into(),
+            op_id: "preview-edit".into(),
+        })
+        .unwrap();
+    assert!(matches!(edit, EditSegmentOutcome::Updated { .. }));
+
+    let before_first = storage
+        .snapshot(&SnapshotQuery {
+            session_id: "s-preview".into(),
+            before_cursor: None,
+            limit: 10,
+            as_of_seq: Some(2),
+        })
+        .unwrap();
+    assert!(before_first.session.preview_text.is_none());
+
+    let before = storage
+        .snapshot(&SnapshotQuery {
+            session_id: "s-preview".into(),
+            before_cursor: None,
+            limit: 10,
+            as_of_seq: Some(3),
+        })
+        .unwrap();
+    assert_eq!(before.session.preview_text.as_deref(), Some("原始文本"));
+
+    let after = storage
+        .snapshot(&SnapshotQuery {
+            session_id: "s-preview".into(),
+            before_cursor: None,
+            limit: 10,
+            as_of_seq: None,
+        })
+        .unwrap();
+    assert_eq!(after.session.preview_text.as_deref(), Some("修改后文本"));
+
+    let (content, last_seq, _) = storage
+        .render_export("s-preview", ExportFormat::Json, Some(3))
+        .unwrap();
+    assert_eq!(last_seq, 3);
+    let historical: Value = serde_json::from_str(&content).unwrap();
+    assert_eq!(historical["session"]["preview_text"], "原始文本");
+
+    let (content_now, _, _) = storage
+        .render_export("s-preview", ExportFormat::Json, None)
+        .unwrap();
+    let current: Value = serde_json::from_str(&content_now).unwrap();
+    assert_eq!(current["session"]["preview_text"], "修改后文本");
+}

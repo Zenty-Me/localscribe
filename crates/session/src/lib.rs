@@ -234,8 +234,18 @@ impl SessionController {
     }
 
     pub fn subscribe(&self, client_id: &str, session_id: Option<&str>) -> AppResult<Subscription> {
+        self.subscribe_inner(Caller::Gui(client_id), session_id)
+    }
+
+    pub fn subscribe_agent(&self, session_id: Option<&str>) -> AppResult<Subscription> {
+        self.subscribe_inner(Caller::Agent, session_id)
+    }
+
+    fn subscribe_inner(&self, caller: Caller<'_>, session_id: Option<&str>) -> AppResult<Subscription> {
         let mut ctrl = self.inner.control.lock();
-        validate_client(&mut ctrl, client_id)?;
+        if let Caller::Gui(client_id) = caller {
+            validate_client(&mut ctrl, client_id)?;
+        }
         let subscription_id = Uuid::new_v4().to_string();
         let (tx, receiver) = bounded(SUB_QUEUE_CAPACITY);
         let ack = SubscriptionAck {
@@ -275,14 +285,32 @@ impl SessionController {
         request_id: &str,
         config: StartSessionConfig,
     ) -> AppResult<OpReceipt> {
+        self.start_session_inner(Caller::Gui(client_id), request_id, config)
+    }
+
+    pub fn start_session_agent(&self, request_id: &str, config: StartSessionConfig) -> AppResult<OpReceipt> {
+        self.start_session_inner(Caller::Agent, request_id, config)
+    }
+
+    fn start_session_inner(
+        &self,
+        caller: Caller<'_>,
+        request_id: &str,
+        config: StartSessionConfig,
+    ) -> AppResult<OpReceipt> {
         let mut ctrl = self.inner.control.lock();
-        validate_client(&mut ctrl, client_id)?;
+        if let Caller::Gui(client_id) = caller {
+            validate_client(&mut ctrl, client_id)?;
+        }
         if ctrl.active.is_some() || ctrl.state != SessionState::Idle {
             return Err(AppError::new(
                 ErrorCode::InvalidState,
                 Stage::Session,
                 "cannot start a session while another is active",
             ));
+        }
+        if !ctrl.unsaved.is_empty() {
+            return Err(unsaved_error(ctrl.unsaved.len() as u64));
         }
         ctrl.generation_counter += 1;
         let generation = ctrl.generation_counter;
@@ -338,8 +366,29 @@ impl SessionController {
         session_id: &str,
         generation: u64,
     ) -> AppResult<OpReceipt> {
+        self.pause_session_inner(Caller::Gui(client_id), request_id, session_id, generation)
+    }
+
+    pub fn pause_session_agent(
+        &self,
+        request_id: &str,
+        session_id: &str,
+        generation: u64,
+    ) -> AppResult<OpReceipt> {
+        self.pause_session_inner(Caller::Agent, request_id, session_id, generation)
+    }
+
+    fn pause_session_inner(
+        &self,
+        caller: Caller<'_>,
+        request_id: &str,
+        session_id: &str,
+        generation: u64,
+    ) -> AppResult<OpReceipt> {
         let mut ctrl = self.inner.control.lock();
-        validate_client(&mut ctrl, client_id)?;
+        if let Caller::Gui(client_id) = caller {
+            validate_client(&mut ctrl, client_id)?;
+        }
         let state_before = ctrl.state;
         let active = require_active_mut(&mut ctrl, session_id, generation)?;
         if state_before != SessionState::Live {
@@ -377,8 +426,31 @@ impl SessionController {
         generation: u64,
         device: Option<DeviceChoice>,
     ) -> AppResult<OpReceipt> {
+        self.resume_session_inner(Caller::Gui(client_id), request_id, session_id, generation, device)
+    }
+
+    pub fn resume_session_agent(
+        &self,
+        request_id: &str,
+        session_id: &str,
+        generation: u64,
+        device: Option<DeviceChoice>,
+    ) -> AppResult<OpReceipt> {
+        self.resume_session_inner(Caller::Agent, request_id, session_id, generation, device)
+    }
+
+    fn resume_session_inner(
+        &self,
+        caller: Caller<'_>,
+        request_id: &str,
+        session_id: &str,
+        generation: u64,
+        device: Option<DeviceChoice>,
+    ) -> AppResult<OpReceipt> {
         let mut ctrl = self.inner.control.lock();
-        validate_client(&mut ctrl, client_id)?;
+        if let Caller::Gui(client_id) = caller {
+            validate_client(&mut ctrl, client_id)?;
+        }
         let state = ctrl.state;
         let active = require_active_mut(&mut ctrl, session_id, generation)?;
         if state != SessionState::Paused {
@@ -425,8 +497,29 @@ impl SessionController {
         session_id: &str,
         generation: u64,
     ) -> AppResult<OpReceipt> {
+        self.stop_session_inner(Caller::Gui(client_id), request_id, session_id, generation)
+    }
+
+    pub fn stop_session_agent(
+        &self,
+        request_id: &str,
+        session_id: &str,
+        generation: u64,
+    ) -> AppResult<OpReceipt> {
+        self.stop_session_inner(Caller::Agent, request_id, session_id, generation)
+    }
+
+    fn stop_session_inner(
+        &self,
+        caller: Caller<'_>,
+        request_id: &str,
+        session_id: &str,
+        generation: u64,
+    ) -> AppResult<OpReceipt> {
         let mut ctrl = self.inner.control.lock();
-        validate_client(&mut ctrl, client_id)?;
+        if let Caller::Gui(client_id) = caller {
+            validate_client(&mut ctrl, client_id)?;
+        }
         if ctrl.active.is_none() {
             if let Some(summary) = ctrl
                 .last_stopped
@@ -787,6 +880,9 @@ impl SessionController {
         let mut ctrl = self.inner.control.lock();
         let count = ctrl.unsaved.len() as u64;
         ctrl.unsaved.clear();
+        if let Some(summary) = ctrl.last_stopped.as_mut() {
+            summary.unsaved_count = 0;
+        }
         Ok(count)
     }
 
@@ -976,6 +1072,11 @@ impl SessionController {
     ) -> AppResult<SessionRow> {
         self.inner.deps.storage.import_video_session(req)
     }
+}
+
+enum Caller<'a> {
+    Gui(&'a str),
+    Agent,
 }
 
 fn validate_client(ctrl: &mut Control, client_id: &str) -> AppResult<()> {

@@ -1,3 +1,4 @@
+pub mod agent;
 pub mod ai;
 pub mod autostart;
 pub mod commands;
@@ -141,83 +142,96 @@ pub fn open_main_with_event(
     notify: Option<(&'static str, serde_json::Value)>,
 ) {
     let state = app_handle.try_state::<Arc<AppState>>().map(|s| s.inner().clone());
-    if let Some(window) = app_handle.get_webview_window("main") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-        if let Some((event, payload)) = notify {
-            let ready = state
-                .as_ref()
-                .is_some_and(|s| s.frontend_ready.load(Ordering::SeqCst));
-            if ready {
-                let _ = window.emit(event, payload);
-            } else if event == "app:exit_failed" {
-                if let Some(state) = &state {
-                    *state.pending_exit_failed.lock() = Some(payload);
-                }
+    let dispatch = app_handle.clone();
+    let result = dispatch.run_on_main_thread(move || {
+        if let Some(state) = &state {
+            let _admission = state.admission.lock();
+            if state.window_releasing.load(Ordering::SeqCst) {
+                state.reopen_after_release.store(true, Ordering::SeqCst);
+                return;
             }
         }
-        return;
-    }
-
-    let Some(state) = state else {
-        return;
-    };
-    if let Some((event, payload)) = notify {
-        if event == "app:exit_failed" {
-            *state.pending_exit_failed.lock() = Some(payload);
+        if let Some(window) = app_handle.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+            if let Some((event, payload)) = notify {
+                let ready = state
+                    .as_ref()
+                    .is_some_and(|s| s.frontend_ready.load(Ordering::SeqCst));
+                if ready {
+                    let _ = window.emit(event, payload);
+                } else if event == "app:exit_failed" {
+                    if let Some(state) = &state {
+                        *state.pending_exit_failed.lock() = Some(payload);
+                    }
+                }
+            }
+            return;
         }
-    }
-    if state.window_creating.swap(true, Ordering::SeqCst) {
-        return;
-    }
 
-    let handle = app_handle.clone();
-    tauri::async_runtime::spawn(async move {
-        let Some(config) = handle
-            .config()
-            .app
-            .windows
-            .iter()
-            .find(|window| window.label == "main")
-            .cloned()
-        else {
-            state.window_creating.store(false, Ordering::SeqCst);
-            state.broadcast_error(AppError::new(
-                ErrorCode::Internal,
-                Stage::Ipc,
-                "未找到主窗口配置，无法打开主窗口",
-            ));
+        let Some(state) = state else {
             return;
         };
-        let builder = match tauri::WebviewWindowBuilder::from_config(&handle, &config) {
-            Ok(builder) => builder.data_directory(state.paths.webview2_dir.clone()),
-            Err(err) => {
+        if let Some((event, payload)) = notify {
+            if event == "app:exit_failed" {
+                *state.pending_exit_failed.lock() = Some(payload);
+            }
+        }
+        if state.window_creating.swap(true, Ordering::SeqCst) {
+            return;
+        }
+
+        let handle = app_handle.clone();
+        tauri::async_runtime::spawn(async move {
+            let Some(config) = handle
+                .config()
+                .app
+                .windows
+                .iter()
+                .find(|window| window.label == "main")
+                .cloned()
+            else {
                 state.window_creating.store(false, Ordering::SeqCst);
                 state.broadcast_error(AppError::new(
                     ErrorCode::Internal,
                     Stage::Ipc,
-                    format!("无法创建主窗口：{err}"),
+                    "未找到主窗口配置，无法打开主窗口",
                 ));
                 return;
+            };
+            let builder = match tauri::WebviewWindowBuilder::from_config(&handle, &config) {
+                Ok(builder) => builder.data_directory(state.paths.webview2_dir.clone()),
+                Err(err) => {
+                    state.window_creating.store(false, Ordering::SeqCst);
+                    state.broadcast_error(AppError::new(
+                        ErrorCode::Internal,
+                        Stage::Ipc,
+                        format!("无法创建主窗口：{err}"),
+                    ));
+                    return;
+                }
+            };
+            let result = builder.build();
+            state.window_creating.store(false, Ordering::SeqCst);
+            match result {
+                Ok(window) => {
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+                Err(err) => {
+                    state.broadcast_error(AppError::new(
+                        ErrorCode::Internal,
+                        Stage::Ipc,
+                        format!("无法打开主窗口：{err}"),
+                    ));
+                }
             }
-        };
-        let result = builder.build();
-        state.window_creating.store(false, Ordering::SeqCst);
-        match result {
-            Ok(window) => {
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
-            Err(err) => {
-                state.broadcast_error(AppError::new(
-                    ErrorCode::Internal,
-                    Stage::Ipc,
-                    format!("无法打开主窗口：{err}"),
-                ));
-            }
-        }
+        });
     });
+    if let Err(err) = result {
+        tracing::warn!("failed to schedule main window open: {err}");
+    }
 }
 
 pub fn request_app_exit(app_handle: AppHandle) {
@@ -231,10 +245,19 @@ pub fn request_app_exit(app_handle: AppHandle) {
         let _ = window.show();
         let _ = window.set_focus();
         if state.frontend_ready.load(Ordering::SeqCst)
-            && window.emit("app:close_requested", ()).is_ok()
+            && window
+                .emit(
+                    "app:close_requested",
+                    serde_json::json!({ "source": "gui" }),
+                )
+                .is_ok()
         {
             return;
         }
+    }
+    {
+        let _admission = state.admission.lock();
+        *state.pending_agent_quit_id.lock() = None;
     }
     state.start_graceful_exit(app_handle);
 }
@@ -370,6 +393,21 @@ pub fn run() {
                 eprintln!("failed to create wake window: {}", err.message);
             }
             setup_tray(app, &state)?;
+            state.set_app_handle(app.handle().clone());
+            match localscribe_agent_ipc::start_server(
+                &app_paths.data_dir,
+                agent::make_handler(app.handle().clone(), state.clone()),
+            ) {
+                Ok(server) => {
+                    *state.agent_server.lock() = Some(server);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "agent pipe server failed to start: [{:?}:{:?}] {}",
+                        err.stage, err.code, err.message
+                    );
+                }
+            }
             if !start_autostart {
                 open_main(app.handle().clone());
             }
@@ -395,8 +433,17 @@ pub fn run() {
                 }
                 WindowEvent::Destroyed => {
                     state.frontend_ready.store(false, Ordering::SeqCst);
+                    *state.pending_agent_quit_id.lock() = None;
+                    let reopen = {
+                        let _admission = state.admission.lock();
+                        state.window_releasing.store(false, Ordering::SeqCst);
+                        state.reopen_after_release.swap(false, Ordering::SeqCst)
+                    };
                     state.grants.revoke_window(window.label());
                     state.clear_subscriptions();
+                    if reopen {
+                        open_main(window.app_handle().clone());
+                    }
                 }
                 _ => {}
             }
@@ -405,9 +452,11 @@ pub fn run() {
             commands::get_bootstrap,
             commands::release_window,
             commands::confirm_window_close,
+            commands::cancel_window_close,
             commands::get_autostart,
             commands::set_autostart,
             commands::get_status,
+            commands::get_background_jobs,
             commands::list_devices,
             commands::check_runtime,
             commands::subscribe,

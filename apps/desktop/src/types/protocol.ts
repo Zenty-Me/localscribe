@@ -826,3 +826,32 @@ export interface AckRenderReq {
   segment_id: string;
   update: number;
 }
+
+export interface AgentJobSummary {
+  job_id: string;
+  kind: string;
+  source: string;
+  session_id?: string | null;
+}
+
+export type BackgroundJobSummary = AgentJobSummary;
+
+export interface AgentChangedPayload {
+  kind: string;
+  session_id?: string | null;
+  job_id?: string | null;
+}
+
+export interface CloseRequestedPayload {
+  source?: "gui" | "agent" | string;
+  request_id?: string | null;
+}
+
+export interface ConfirmWindowCloseReq {
+  source?: string | null;
+  request_id?: string | null;
+}
+
+export interface CancelWindowCloseReq {
+  request_id?: string | null;
+}

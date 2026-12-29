@@ -407,6 +407,64 @@ fn repeated_stop_is_idempotent_and_commits_once() {
 }
 
 #[test]
+fn agent_and_gui_clients_can_alternate_control() {
+    let mut setup = Setup::default();
+    setup.sources = vec![speech_source(10)];
+    let h = harness(setup);
+    let old_client = h.client_id.clone();
+    let new_client = h.controller.bootstrap().unwrap().client_id;
+
+    let started = h
+        .controller
+        .start_session_agent(
+            "agent-start",
+            StartSessionConfig {
+                device: DeviceChoice::DefaultMultimedia,
+                model_id: MODEL_ID.into(),
+                precision: Precision::Int8,
+                asr_threads: 1,
+                playback_speed_x100: 100,
+                silence_timeout_ms: localscribe_protocol::DEFAULT_SILENCE_TIMEOUT_MS,
+                title: None,
+            },
+        )
+        .unwrap();
+    h.wait_state(SessionState::Live, Duration::from_secs(5));
+
+    let stale = h
+        .controller
+        .pause_session(&old_client, "req-old", &started.session_id, started.generation)
+        .unwrap_err();
+    assert_eq!(stale.code, ErrorCode::StaleClient);
+
+    h.controller
+        .pause_session_agent("agent-pause", &started.session_id, started.generation)
+        .unwrap();
+    h.wait_state(SessionState::Paused, Duration::from_secs(5));
+
+    h.controller
+        .resume_session(
+            &new_client,
+            "gui-resume",
+            &started.session_id,
+            started.generation,
+            None,
+        )
+        .unwrap();
+    h.wait_state(SessionState::Live, Duration::from_secs(5));
+
+    h.controller
+        .stop_session_agent("agent-stop", &started.session_id, started.generation)
+        .unwrap();
+    let summary = h
+        .controller
+        .wait_until_stopped(&started.session_id, 5000)
+        .unwrap();
+    assert_eq!(summary.session_id, started.session_id);
+    assert_eq!(summary.unsaved_count, 0);
+}
+
+#[test]
 fn stale_client_and_generation_are_rejected() {
     let mut setup = Setup::default();
     setup.sources = vec![speech_source(10)];
@@ -574,6 +632,33 @@ fn storage_failure_keeps_unsaved_export_discard_and_retry() {
 }
 
 #[test]
+fn discard_clears_unsaved_count_for_repeated_agent_stop_summary() {
+    let mut setup = Setup::default();
+    setup.sources = vec![speech_source(20)];
+    setup.storage_fail_commit.store(true, Ordering::SeqCst);
+    let h = harness(setup);
+    let started = h.start();
+    let sid = started.session_id.clone();
+    let g = started.generation;
+    h.wait_state(SessionState::Error, Duration::from_secs(5));
+    assert_eq!(h.controller.get_status().unwrap().unsaved_count, 1);
+
+    h.controller
+        .stop_session_agent("agent-stop-1", &sid, g)
+        .unwrap();
+    assert!(h.controller.wait_until_stopped(&sid, 5000).is_err());
+
+    assert_eq!(h.controller.discard_unsaved().unwrap(), 1);
+    assert_eq!(h.controller.get_status().unwrap().unsaved_count, 0);
+
+    h.controller
+        .stop_session_agent("agent-stop-2", &sid, g)
+        .unwrap();
+    let summary = h.controller.wait_until_stopped(&sid, 5000).unwrap();
+    assert_eq!(summary.unsaved_count, 0);
+}
+
+#[test]
 fn delete_rejects_active_and_broadcasts_session_deleted() {
     let mut setup = Setup::default();
     setup.sources = vec![speech_source(20)];
@@ -682,4 +767,53 @@ fn silence_timeout_resets_on_speech_then_auto_stops_and_saves_segments() {
         .unwrap();
     assert_eq!(page.session.status, SessionStatus::Completed);
     assert_eq!(page.segments.len(), 1);
+}
+
+#[test]
+fn start_rejected_while_unsaved_segments_exist_until_retry_or_discard() {
+    let mut setup = Setup::default();
+    setup.sources = vec![speech_source(20)];
+    setup.storage_fail_commit.store(true, Ordering::SeqCst);
+    let fail = setup.storage_fail_commit.clone();
+    let h = harness(setup);
+    let started = h.start();
+    let sid = started.session_id.clone();
+    let g = started.generation;
+    h.wait_state(SessionState::Error, Duration::from_secs(5));
+    assert_eq!(h.controller.get_status().unwrap().unsaved_count, 1);
+    let _ = h.controller.stop_session(&h.client_id, "req-stop", &sid, g);
+    let _ = h.controller.wait_until_stopped(&sid, 5000);
+
+    let config = || StartSessionConfig {
+        device: DeviceChoice::DefaultMultimedia,
+        model_id: MODEL_ID.into(),
+        precision: Precision::Int8,
+        asr_threads: 2,
+        playback_speed_x100: 100,
+        silence_timeout_ms: localscribe_protocol::DEFAULT_SILENCE_TIMEOUT_MS,
+        title: Some("测试".into()),
+    };
+    let gui_err = h
+        .controller
+        .start_session(&h.client_id, "req-start-2", config())
+        .unwrap_err();
+    assert_eq!(gui_err.code, ErrorCode::StorageIoFailed);
+    let agent_err = h
+        .controller
+        .start_session_agent("req-agent-2", config())
+        .unwrap_err();
+    assert_eq!(agent_err.code, ErrorCode::StorageIoFailed);
+
+    fail.store(false, Ordering::SeqCst);
+    assert_eq!(h.controller.retry_save().unwrap(), 1);
+    assert_eq!(h.controller.get_status().unwrap().unsaved_count, 0);
+
+    let second = h.start();
+    let sid2 = second.session_id.clone();
+    h.wait_state(SessionState::Live, Duration::from_secs(5));
+    h.controller
+        .stop_session(&h.client_id, "req-stop2", &sid2, second.generation)
+        .unwrap();
+    let summary = h.controller.wait_until_stopped(&sid2, 5000).unwrap();
+    assert_eq!(summary.unsaved_count, 0);
 }

@@ -5,6 +5,7 @@ import {
 } from "@/services/ipc";
 import { toAppError } from "@/services/errors";
 import type {
+  AgentJobSummary,
   AppError,
   BootstrapPayload,
   DeviceInfo,
@@ -114,8 +115,16 @@ export const useAppStore = defineStore("app", () => {
   const firstRun = ref(false);
   const autostartEnabled = ref(false);
   const autostartLoading = ref(false);
+  const backgroundJobs = ref<AgentJobSummary[]>([]);
+
+  const externalBackgroundJobs = computed(() =>
+    backgroundJobs.value.filter((job) => job.source === "agent"),
+  );
+  const hasExternalBackgroundJobs = computed(() => externalBackgroundJobs.value.length > 0);
 
   let toastSeq = 0;
+  let jobsRefreshSeq = 0;
+  let inFlightJobsRefresh: { promise: Promise<void> } | null = null;
 
   const hasInstalledModel = computed(() =>
     models.value.some((m) => m.variants.some((v) => v.installed)),
@@ -296,6 +305,32 @@ export const useAppStore = defineStore("app", () => {
     }
   }
 
+  function refreshBackgroundJobs(): Promise<void> {
+    const seq = ++jobsRefreshSeq;
+    const refresh: { promise: Promise<void> } = { promise: Promise.resolve() };
+    const run = (async () => {
+      try {
+        const snapshot = await ipc().getBackgroundJobs();
+        if (seq !== jobsRefreshSeq) return;
+        backgroundJobs.value = snapshot;
+      } catch {
+        // Background job refresh is advisory; keep the last known snapshot.
+      }
+    })().finally(() => {
+      if (inFlightJobsRefresh === refresh) inFlightJobsRefresh = null;
+    });
+    refresh.promise = run;
+    inFlightJobsRefresh = refresh;
+    return run;
+  }
+
+  async function refreshBackgroundJobsLatest(): Promise<void> {
+    await refreshBackgroundJobs();
+    while (inFlightJobsRefresh) {
+      await inFlightJobsRefresh.promise;
+    }
+  }
+
   function clearError(): void {
     error.value = null;
   }
@@ -320,6 +355,11 @@ export const useAppStore = defineStore("app", () => {
     firstRun,
     autostartEnabled,
     autostartLoading,
+    backgroundJobs,
+    externalBackgroundJobs,
+    hasExternalBackgroundJobs,
+    refreshBackgroundJobs,
+    refreshBackgroundJobsLatest,
     hasInstalledModel,
     runtimeReady,
     preferredPrecision,

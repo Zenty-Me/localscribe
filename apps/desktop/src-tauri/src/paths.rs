@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
 
+use localscribe_agent_ipc::{default_data_root, portable_root, resolve_data_dir_with};
+
 const DEV_RUNTIME_REL: &str = "apps/desktop/src-tauri/resources/native/win-x64";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,9 +18,7 @@ pub fn resolve_paths(
     exe_dir: Option<&Path>,
     cwd: Option<&Path>,
 ) -> AppPaths {
-    let default_root = directories::BaseDirs::new()
-        .map(|b| b.data_local_dir().join("LocalScribe"))
-        .unwrap_or_else(|| PathBuf::from(".").join("LocalScribe"));
+    let default_root = default_data_root();
     let (cli_portable, _) = parse_startup_flags(std::env::args().skip(1));
     resolve_paths_with(
         &default_root,
@@ -43,17 +43,25 @@ where
 {
     let portable_root = portable_root(exe_dir, cli_portable);
     let portable = portable_root.is_some();
-    let data_dir = env("LOCALSCRIBE_DATA_DIR")
-        .or_else(|| portable_root.as_ref().map(|root| root.join("data")))
-        .unwrap_or_else(|| default_root.join("data"));
+    let (data_dir, _) = resolve_data_dir_with(
+        default_root,
+        exe_dir,
+        cwd,
+        cli_portable,
+        &env,
+    );
     let models_dir = env("LOCALSCRIBE_MODELS_DIR")
+        .filter(|p| !p.as_os_str().is_empty())
         .or_else(|| portable_root.as_ref().map(|root| root.join("models")))
         .unwrap_or_else(|| default_root.join("models"));
     let webview2_dir = env("WEBVIEW2_USER_DATA_FOLDER")
+        .filter(|p| !p.as_os_str().is_empty())
         .or_else(|| portable_root.as_ref().map(|root| root.join("webview2")))
         .unwrap_or_else(|| default_root.join("webview2"));
     let runtime_dir = resolve_runtime_dir(
-        env("LOCALSCRIBE_RUNTIME_DIR").as_deref(),
+        env("LOCALSCRIBE_RUNTIME_DIR")
+            .filter(|p| !p.as_os_str().is_empty())
+            .as_deref(),
         resource_dir,
         exe_dir,
         cwd,
@@ -86,28 +94,6 @@ where
         }
     }
     (portable, autostart)
-}
-
-fn portable_root(exe_dir: Option<&Path>, forced: bool) -> Option<PathBuf> {
-    let exe_dir = exe_dir?;
-    let in_app_dir = exe_dir
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.eq_ignore_ascii_case("app"));
-    let root = if in_app_dir {
-        exe_dir.parent().unwrap_or(exe_dir)
-    } else {
-        exe_dir
-    };
-    if forced {
-        return Some(root.to_path_buf());
-    }
-    if !in_app_dir {
-        return None;
-    }
-    let has_launcher = root.join("LocalScribe.vbs").is_file();
-    let has_dirs = root.join("data").is_dir() && root.join("models").is_dir();
-    (has_launcher || has_dirs).then(|| root.to_path_buf())
 }
 
 fn env_override(key: &str) -> Option<PathBuf> {

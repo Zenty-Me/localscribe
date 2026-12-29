@@ -1,6 +1,8 @@
 import type { ExitFailedPayload, IpcTransport } from "@/services/ipc";
 import type {
   AckRenderReq,
+  AgentChangedPayload,
+  AgentJobSummary,
   ActivateModelReq,
   AiConfig,
   AiConnectionTestResult,
@@ -11,6 +13,9 @@ import type {
   BootstrapPayload,
   CancelAiNoteReq,
   CancelVideoImportReq,
+  CancelWindowCloseReq,
+  CloseRequestedPayload,
+  ConfirmWindowCloseReq,
   CaptureVideoFrameReq,
   DeleteNoteReq,
   DeleteSessionReq,
@@ -143,19 +148,22 @@ export class MockTransport implements IpcTransport {
   exportNoteImpl: ((req: ExportNoteReq) => Promise<ExportReceipt>) | null = null;
   exportNoteRequests: ExportNoteReq[] = [];
   confirmWindowCloseCalls = 0;
+  confirmWindowCloseRequests: ConfirmWindowCloseReq[] = [];
+  cancelWindowCloseRequests: CancelWindowCloseReq[] = [];
   releaseWindowCalls = 0;
+  releaseWindowResult = true;
   autostartEnabled = false;
   autostartGetCalls = 0;
   autostartSetRequests: boolean[] = [];
   autostartGetImpl: (() => Promise<boolean>) | null = null;
   autostartSetImpl: ((enabled: boolean) => Promise<boolean>) | null = null;
-  closeRequestHandlers = new Set<() => void>();
+  closeRequestHandlers = new Set<(payload: CloseRequestedPayload) => void>();
   prepareReleaseHandlers = new Set<() => void>();
   exitFailedHandlers = new Set<(payload: ExitFailedPayload) => void>();
   autostartChangedHandlers = new Set<(enabled: boolean) => void>();
 
-  emitCloseRequested(): void {
-    for (const handler of [...this.closeRequestHandlers]) handler();
+  emitCloseRequested(payload: CloseRequestedPayload = { source: "gui" }): void {
+    for (const handler of [...this.closeRequestHandlers]) handler(payload);
   }
 
   emitPrepareRelease(): void {
@@ -173,12 +181,41 @@ export class MockTransport implements IpcTransport {
 
   subscribePendingSnapshots?: () => void;
 
+  bootstrapImpl: (() => Promise<BootstrapPayload>) | null = null;
+  statusImpl: (() => Promise<StatusPayload>) | null = null;
+
   async getBootstrap(): Promise<BootstrapPayload> {
+    if (this.bootstrapImpl) return this.bootstrapImpl();
     return this.bootstrapPayload;
   }
 
   async getStatus(): Promise<StatusPayload> {
+    if (this.statusImpl) return this.statusImpl();
     return this.statusPayload;
+  }
+
+  backgroundJobs: AgentJobSummary[] = [];
+  backgroundJobsImpl: (() => Promise<AgentJobSummary[]>) | null = null;
+  getBackgroundJobsCalls = 0;
+  agentChangedHandlers = new Set<(payload: AgentChangedPayload) => void>();
+
+  emitAgentChanged(payload: AgentChangedPayload): void {
+    for (const handler of [...this.agentChangedHandlers]) handler(payload);
+  }
+
+  async getBackgroundJobs(): Promise<AgentJobSummary[]> {
+    this.getBackgroundJobsCalls += 1;
+    if (this.backgroundJobsImpl) return this.backgroundJobsImpl();
+    return [...this.backgroundJobs];
+  }
+
+  async onAgentChanged(
+    handler: (payload: AgentChangedPayload) => void,
+  ): Promise<() => void> {
+    this.agentChangedHandlers.add(handler);
+    return () => {
+      this.agentChangedHandlers.delete(handler);
+    };
   }
 
   async listDevices(): Promise<DeviceInfo[]> {
@@ -510,12 +547,18 @@ export class MockTransport implements IpcTransport {
     };
   }
 
-  async confirmWindowClose(): Promise<void> {
+  async confirmWindowClose(req?: ConfirmWindowCloseReq): Promise<void> {
     this.confirmWindowCloseCalls += 1;
+    this.confirmWindowCloseRequests.push(req ?? {});
   }
 
-  async releaseWindow(): Promise<void> {
+  async cancelWindowClose(req?: CancelWindowCloseReq): Promise<void> {
+    this.cancelWindowCloseRequests.push(req ?? {});
+  }
+
+  async releaseWindow(): Promise<boolean> {
     this.releaseWindowCalls += 1;
+    return this.releaseWindowResult;
   }
 
   async getAutostart(): Promise<boolean> {
@@ -531,7 +574,9 @@ export class MockTransport implements IpcTransport {
     return enabled;
   }
 
-  async onCloseRequested(handler: () => void): Promise<() => void> {
+  async onCloseRequested(
+    handler: (payload: CloseRequestedPayload) => void,
+  ): Promise<() => void> {
     this.closeRequestHandlers.add(handler);
     return () => {
       this.closeRequestHandlers.delete(handler);

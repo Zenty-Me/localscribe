@@ -133,6 +133,13 @@ describe("round 5 polish regressions", () => {
       unsaved_count: 1,
       metrics: makeMetrics({ saved_segments: 2, unsaved_segments: 1, gap_count: 0 }),
     });
+    transport.snapshotQueue.push(
+      makeSnapshot({
+        session: makeSession({ last_seq: "11", segment_count: 2 }),
+        last_seq: "11",
+        segments: [makeSegment(), makeSegment({ segment_id: "seg-2", created_seq: "3", text: "第二段字幕" })],
+      }),
+    );
     await wrapper
       .findAll("button")
       .find((button) => button.text().includes("重试保存"))!
@@ -147,6 +154,17 @@ describe("round 5 polish regressions", () => {
       unsaved_count: 0,
       metrics: makeMetrics({ saved_segments: 3, unsaved_segments: 0, gap_count: 0 }),
     });
+    transport.snapshotQueue.push(
+      makeSnapshot({
+        session: makeSession({ last_seq: "12", segment_count: 3 }),
+        last_seq: "12",
+        segments: [
+          makeSegment(),
+          makeSegment({ segment_id: "seg-2", created_seq: "3", text: "第二段字幕" }),
+          makeSegment({ segment_id: "seg-3", created_seq: "4", text: "第三段字幕" }),
+        ],
+      }),
+    );
     await wrapper
       .findAll("button")
       .find((button) => button.text().includes("重试保存"))!
@@ -160,6 +178,78 @@ describe("round 5 polish regressions", () => {
         "disabled",
       ),
     ).toBeUndefined();
+  });
+
+  it("R8-02 keeps export locked until a failed post-save snapshot is refreshed", async () => {
+    const { pinia, transport } = await setupApp();
+    const session = useSessionStore();
+    transport.snapshotQueue.push(
+      makeSnapshot({
+        session: makeSession({ last_seq: "10", segment_count: 1 }),
+        last_seq: "10",
+        segments: [makeSegment()],
+      }),
+    );
+    await session.attach(SESSION_ID);
+    const emit = transport.subscribeCallbacks[0];
+    emit({
+      type: "stopped",
+      summary: {
+        session_id: SESSION_ID,
+        generation: 1,
+        last_seq: "10",
+        saved_count: 1,
+        gap_count: 0,
+        gap_ms: 0,
+        unsaved_count: 1,
+      },
+    });
+    const wrapper = mount(LiveView, { global: { plugins: [pinia] } });
+    mounted = wrapper;
+    await flushPromises();
+
+    transport.statusPayload = makeStatus({
+      state: "idle",
+      unsaved_count: 0,
+      metrics: makeMetrics({ saved_segments: 2, unsaved_segments: 0, gap_count: 0 }),
+    });
+    const originalGetSnapshot = transport.getSnapshot.bind(transport);
+    transport.getSnapshot = async () => {
+      throw new Error("snapshot unavailable");
+    };
+    await wrapper
+      .findAll("button")
+      .find((button) => button.text().includes("重试保存"))!
+      .trigger("click");
+    await flushPromises();
+
+    expect(session.snapshotSyncPending).toBe(true);
+    expect(wrapper.find(".snapshot-sync-bar").exists()).toBe(true);
+    const exportButton = wrapper.findAll("button").find((button) => button.text().includes("导出"))!;
+    expect(exportButton.attributes("disabled")).toBeDefined();
+
+    transport.getSnapshot = originalGetSnapshot;
+    transport.snapshotQueue.push(
+      makeSnapshot({
+        session: makeSession({ last_seq: "12", segment_count: 2 }),
+        last_seq: "12",
+        segments: [
+          makeSegment(),
+          makeSegment({ segment_id: "seg-2", created_seq: "3", text: "第二段字幕" }),
+        ],
+      }),
+    );
+    await wrapper
+      .findAll("button")
+      .find((button) => button.text().includes("刷新状态"))!
+      .trigger("click");
+    await flushPromises();
+
+    expect(session.snapshotSyncPending).toBe(false);
+    expect(wrapper.find(".snapshot-sync-bar").exists()).toBe(false);
+    expect(wrapper.find(".complete-bridge").text()).toContain("转写文字已保存，共 2 段");
+    const exportAfter = wrapper.findAll("button").find((button) => button.text().includes("导出"))!;
+    expect(exportAfter.attributes("disabled")).toBeUndefined();
   });
 
   it("R5-02 keeps live editing drafts across remounts and protects dirty drafts from row switching", async () => {

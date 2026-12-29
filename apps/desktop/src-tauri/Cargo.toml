@@ -19,6 +19,7 @@ localscribe-asr.workspace = true
 localscribe-storage.workspace = true
 localscribe-models.workspace = true
 localscribe-session.workspace = true
+localscribe-agent-ipc.workspace = true
 tauri.workspace = true
 tauri-plugin-dialog.workspace = true
 tokio.workspace = true

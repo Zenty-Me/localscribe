@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use localscribe_agent_ipc::AgentJobSummary;
 use localscribe_protocol::{
     AiConfig, AiConnectionTestResult, AiNoteStreamEvent, AiNoteTemplate, AiProviderProfile,
     AppError, AppResult, AssetCaptureResult, BootstrapPayload, CommittedEvent, DeviceChoice,
@@ -9,8 +10,8 @@ use localscribe_protocol::{
     ModelJobPhase, ModelJobState, ModelManager, ModelProgress, ModelSet, NoteStructuredMeta,
     NoteVisualOptions, OpReceipt, Precision, RevisionRow, RuntimeStatus, SelectRevisionRequest,
     SessionListPage, SessionNoteRow, SnapshotPage, SnapshotQuery, Stage, StartSessionConfig,
-    StatusPayload, SubscriptionAck, UpdateNoteRequest, VideoImportEvent, VideoToolsStatus,
-    WireEvent,
+    SessionRow, StatusPayload, StorageHandle, SubscriptionAck, UpdateNoteRequest,
+    VideoImportEvent, VideoToolsStatus, WireEvent,
 };
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
@@ -330,23 +331,135 @@ pub fn get_bootstrap(app: AppHandle, state: State<'_, Arc<AppState>>) -> AppResu
 }
 
 #[tauri::command(async)]
-pub fn release_window(app: AppHandle, state: State<'_, Arc<AppState>>) -> AppResult<()> {
+pub async fn release_window(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> AppResult<bool> {
+    let state = state.inner().clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        let result = release_window_on_main(&handle, &state);
+        let _ = tx.send(result);
+    })
+    .map_err(|err| {
+        AppError::new(
+            ErrorCode::Internal,
+            Stage::Ipc,
+            format!("无法调度窗口释放：{err}"),
+        )
+    })?;
+    rx.await.map_err(|_| {
+        AppError::new(ErrorCode::Internal, Stage::Ipc, "窗口释放未返回结果")
+    })?
+}
+
+fn release_window_on_main(app: &AppHandle, state: &Arc<AppState>) -> AppResult<bool> {
     let Some(window) = app.get_webview_window("main") else {
-        return Ok(());
+        return Ok(true);
     };
-    let visible = match window.is_visible() {
-        Ok(visible) => visible,
-        Err(_) => return Ok(()),
-    };
-    if state.can_release_window(visible) {
-        let _ = window.destroy();
+    if window.is_visible().unwrap_or(true) {
+        return Ok(false);
     }
+    if !state.try_begin_window_release() {
+        return Ok(false);
+    }
+    match window.destroy() {
+        Ok(()) => {
+            // Keep window_releasing set until the Destroyed event clears it.
+            Ok(true)
+        }
+        Err(err) => {
+            {
+                let _admission = state.admission.lock();
+                state.window_releasing.store(false, Ordering::SeqCst);
+            }
+            state.notify_agent_changed("window_releasing_done", None, None);
+            Err(AppError::new(
+                ErrorCode::Internal,
+                Stage::Ipc,
+                format!("无法释放窗口：{err}"),
+            ))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ConfirmWindowCloseReq {
+    pub source: Option<String>,
+    pub request_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct CancelWindowCloseReq {
+    pub request_id: Option<String>,
+}
+
+#[tauri::command(async)]
+pub fn confirm_window_close(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    req: Option<ConfirmWindowCloseReq>,
+) -> AppResult<()> {
+    let state = state.inner();
+    let source = req
+        .as_ref()
+        .and_then(|req| req.source.as_deref())
+        .unwrap_or("gui");
+    if source == "agent" {
+        let request_id = req.and_then(|req| req.request_id);
+        let reservation = {
+            let _admission = state.admission.lock();
+            let mut pending = state.pending_agent_quit_id.lock();
+            if request_id.is_none() || *pending != request_id {
+                return Ok(());
+            }
+            *pending = None;
+            drop(pending);
+            state.reserve_agent_quit_locked()
+        };
+        match reservation {
+            Ok(()) => state.spawn_agent_graceful_exit(Some(app)),
+            Err(err) => {
+                let unsaved = state
+                    .controller
+                    .get_status()
+                    .map(|status| status.unsaved_count)
+                    .unwrap_or(0);
+                state.notify_exit_failed(
+                    Some(&app),
+                    format!("已取消退出：{}", err.message),
+                    unsaved,
+                );
+            }
+        }
+        return Ok(());
+    }
+    {
+        let _admission = state.admission.lock();
+        *state.pending_agent_quit_id.lock() = None;
+    }
+    state.start_graceful_exit(app);
     Ok(())
 }
 
 #[tauri::command(async)]
-pub fn confirm_window_close(app: AppHandle, state: State<'_, Arc<AppState>>) -> AppResult<()> {
-    state.inner().start_graceful_exit(app);
+pub fn cancel_window_close(
+    state: State<'_, Arc<AppState>>,
+    req: Option<CancelWindowCloseReq>,
+) -> AppResult<()> {
+    let _admission = state.admission.lock();
+    let mut pending = state.pending_agent_quit_id.lock();
+    match req.and_then(|req| req.request_id) {
+        Some(request_id) => {
+            if pending.as_deref() == Some(request_id.as_str()) {
+                *pending = None;
+            }
+        }
+        None => *pending = None,
+    }
     Ok(())
 }
 
@@ -388,6 +501,11 @@ pub fn get_status(state: State<'_, Arc<AppState>>) -> AppResult<StatusPayload> {
 }
 
 #[tauri::command(async)]
+pub fn get_background_jobs(state: State<'_, Arc<AppState>>) -> AppResult<Vec<AgentJobSummary>> {
+    Ok(state.background_jobs_summary())
+}
+
+#[tauri::command(async)]
 pub fn list_devices(state: State<'_, Arc<AppState>>) -> AppResult<Vec<DeviceInfo>> {
     state.controller.list_devices()
 }
@@ -416,6 +534,7 @@ pub fn start_session(
     state: State<'_, Arc<AppState>>,
     req: StartSessionReq,
 ) -> AppResult<OpReceipt> {
+    let _start_guard = state.begin_session_start()?;
     let config = StartSessionConfig {
         device: req.device,
         model_id: req.model_id,
@@ -595,6 +714,7 @@ pub fn select_revision(
 
 #[tauri::command(async)]
 pub fn delete_session(state: State<'_, Arc<AppState>>, req: DeleteSessionReq) -> AppResult<()> {
+    let _delete_guard = state.begin_delete_session(&req.session_id)?;
     state
         .controller
         .delete_session(&req.session_id, req.expected_last_seq)
@@ -768,15 +888,21 @@ pub fn install_model(
         precision: req.precision,
         source,
     };
+    let model_install_guard = state.inner().begin_model_install()?;
     let active_jobs = state.active_model_jobs.clone();
     let progress_channel = on_progress;
+    let state_weak = Arc::downgrade(state.inner());
     let job_id = state.models.start_install(install_req, move |progress| {
         if is_terminal_phase(progress.phase) {
             active_jobs.lock().remove(&progress.job_id);
+            if let Some(state) = state_weak.upgrade() {
+                state.notify_agent_changed("jobs_changed", None, Some(&progress.job_id));
+            }
         }
         let _ = progress_channel.send(progress);
     })?;
     state.active_model_jobs.lock().insert(job_id.clone());
+    drop(model_install_guard);
     let job = match state.models.get_job(&job_id) {
         Ok(job) => job,
         Err(err) => {
@@ -853,38 +979,42 @@ pub fn generate_ai_note(
             "尚未配置 AI 模型，请先点击「配置 AI 模型」完成设置",
         ));
     }
+    state.ensure_ai_note_target(&req.session_id)?;
     let job_id = format!("ai-{}", uuid::Uuid::new_v4());
     let cancel = Arc::new(AtomicBool::new(false));
-    state
-        .active_ai_jobs
-        .lock()
-        .insert(job_id.clone(), cancel.clone());
+    let guard = state.register_ai_job(
+        job_id.clone(),
+        "gui",
+        Some(req.session_id.clone()),
+        cancel.clone(),
+    )?;
 
-    let controller = state.controller.clone();
-    let data_dir = state.paths.data_dir.clone();
-    let jobs = state.active_ai_jobs.clone();
+    let state_arc = state.inner().clone();
     let jid = job_id.clone();
-
+    let session_id = req.session_id.clone();
     std::thread::Builder::new()
         .name(format!("ai-note-{jid}"))
         .spawn(move || {
+            let _guard = guard;
             let mut emit = |ev: AiNoteStreamEvent| {
                 let _ = on_event.send(ev);
             };
-            let result = crate::ai::generate_session_note(
-                &controller,
-                &data_dir,
+            let result = run_ai_note_task(
+                &state_arc,
                 &jid,
-                &req.session_id,
+                &session_id,
                 req.profile_id.as_deref(),
                 req.template,
                 req.custom_instruction.as_deref(),
                 &req.visuals,
                 req.cookies_browser.as_deref(),
+                true,
                 &cancel,
                 &mut emit,
             );
-            jobs.lock().remove(&jid);
+            if result.is_ok() {
+                state_arc.notify_agent_changed("note_changed", Some(&session_id), Some(&jid));
+            }
             if let Err(err) = result
                 && err.code != ErrorCode::Cancelled
             {
@@ -895,7 +1025,6 @@ pub fn generate_ai_note(
             }
         })
         .map_err(|e| {
-            state.active_ai_jobs.lock().remove(&job_id);
             AppError::new(
                 ErrorCode::Internal,
                 Stage::Ipc,
@@ -906,10 +1035,40 @@ pub fn generate_ai_note(
     Ok(AiJobReceipt { job_id })
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_ai_note_task(
+    state: &Arc<AppState>,
+    job_id: &str,
+    session_id: &str,
+    profile_id: Option<&str>,
+    template: AiNoteTemplate,
+    custom_instruction: Option<&str>,
+    visuals: &NoteVisualOptions,
+    cookies_browser: Option<&str>,
+    auto_rename_unnamed: bool,
+    cancel: &Arc<AtomicBool>,
+    emit: &mut dyn FnMut(AiNoteStreamEvent),
+) -> AppResult<SessionNoteRow> {
+    crate::ai::generate_session_note_with_options(
+        &state.controller,
+        &state.paths.data_dir,
+        job_id,
+        session_id,
+        profile_id,
+        template,
+        custom_instruction,
+        visuals,
+        cookies_browser,
+        auto_rename_unnamed,
+        cancel,
+        emit,
+    )
+}
+
 #[tauri::command(async)]
 pub fn cancel_ai_note(state: State<'_, Arc<AppState>>, req: CancelAiNoteReq) -> AppResult<()> {
-    if let Some(flag) = state.active_ai_jobs.lock().get(&req.job_id) {
-        flag.store(true, Ordering::Release);
+    if let Some(record) = state.active_ai_jobs.lock().get(&req.job_id) {
+        record.cancel.store(true, Ordering::Release);
     }
     Ok(())
 }
@@ -972,30 +1131,21 @@ pub fn import_video(
     let url = crate::video::validate_video_url(&req.url)?;
     let job_id = format!("vidjob-{}", uuid::Uuid::new_v4());
     let cancel = Arc::new(AtomicBool::new(false));
-    state
-        .active_video_jobs
-        .lock()
-        .insert(job_id.clone(), cancel.clone());
+    let guard = state.register_video_job(job_id.clone(), "gui", cancel.clone())?;
 
-    let data_dir = state.paths.data_dir.clone();
-    let runtime_dir = state.paths.runtime_dir.clone();
-    let models = state.models.clone();
-    let controller = state.controller.clone();
-    let jobs = state.active_video_jobs.clone();
+    let state_arc = state.inner().clone();
     let jid = job_id.clone();
 
     std::thread::Builder::new()
         .name(format!("video-import-{jid}"))
         .spawn(move || {
+            let _guard = guard;
             let _ = on_event.send(VideoImportEvent::Started {
                 job_id: jid.clone(),
                 url: url.clone(),
             });
-            let result = crate::video::run_video_import(
-                &data_dir,
-                &runtime_dir,
-                &models,
-                &controller,
+            let result = run_video_import_task(
+                &state_arc,
                 &url,
                 req.cookies_browser.as_deref(),
                 cancel.clone(),
@@ -1008,9 +1158,13 @@ pub fn import_video(
                     });
                 },
             );
-            jobs.lock().remove(&jid);
             match result {
                 Ok((session, used_subtitles)) => {
+                    state_arc.notify_agent_changed(
+                        "video_imported",
+                        Some(&session.id),
+                        Some(&jid),
+                    );
                     let _ = on_event.send(VideoImportEvent::Completed {
                         job_id: jid,
                         session,
@@ -1029,7 +1183,6 @@ pub fn import_video(
             }
         })
         .map_err(|e| {
-            state.active_video_jobs.lock().remove(&job_id);
             AppError::new(
                 ErrorCode::Internal,
                 Stage::Ipc,
@@ -1040,13 +1193,32 @@ pub fn import_video(
     Ok(AiJobReceipt { job_id })
 }
 
+pub(crate) fn run_video_import_task(
+    state: &Arc<AppState>,
+    url: &str,
+    cookies_browser: Option<&str>,
+    cancel: Arc<AtomicBool>,
+    on_progress: impl FnMut(&str, &str, Option<u8>),
+) -> AppResult<(SessionRow, bool)> {
+    crate::video::run_video_import(
+        &state.paths.data_dir,
+        &state.paths.runtime_dir,
+        &state.models,
+        &state.controller,
+        url,
+        cookies_browser,
+        cancel,
+        on_progress,
+    )
+}
+
 #[tauri::command(async)]
 pub fn cancel_video_import(
     state: State<'_, Arc<AppState>>,
     req: CancelVideoImportReq,
 ) -> AppResult<()> {
-    if let Some(flag) = state.active_video_jobs.lock().get(&req.job_id) {
-        flag.store(true, Ordering::SeqCst);
+    if let Some(record) = state.active_video_jobs.lock().get(&req.job_id) {
+        record.cancel.store(true, Ordering::SeqCst);
     }
     Ok(())
 }
@@ -1056,7 +1228,7 @@ pub fn capture_video_frame(
     state: State<'_, Arc<AppState>>,
     req: CaptureVideoFrameReq,
 ) -> AppResult<AssetCaptureResult> {
-    let _in_flight = InFlightGuard::new(&state.in_flight_ops);
+    let _in_flight = state.inner().begin_in_flight_op()?;
     let session = state.storage.get_session(&req.session_id)?;
     let source_url = session
         .source_url
@@ -1100,7 +1272,7 @@ pub fn generate_note_image(
     state: State<'_, Arc<AppState>>,
     req: GenerateNoteImageReq,
 ) -> AppResult<AssetCaptureResult> {
-    let _in_flight = InFlightGuard::new(&state.in_flight_ops);
+    let _in_flight = state.inner().begin_in_flight_op()?;
     let cfg = crate::ai::load_config(&state.paths.data_dir)?;
     let img_cfg = cfg
         .image_gen
@@ -1122,21 +1294,6 @@ pub fn generate_note_image(
         req.caption.as_deref().unwrap_or("AI 概念配图"),
         &cancel,
     )
-}
-
-struct InFlightGuard<'a>(&'a std::sync::atomic::AtomicUsize);
-
-impl<'a> InFlightGuard<'a> {
-    fn new(counter: &'a std::sync::atomic::AtomicUsize) -> Self {
-        counter.fetch_add(1, Ordering::SeqCst);
-        Self(counter)
-    }
-}
-
-impl Drop for InFlightGuard<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
 }
 
 fn is_terminal_phase(phase: ModelJobPhase) -> bool {

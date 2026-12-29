@@ -1962,6 +1962,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
+name = "localscribe-agent-ipc"
+version = "0.1.0"
+dependencies = [
+ "directories",
+ "hex",
+ "localscribe-protocol",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "windows",
+]
+
+[[package]]
 name = "localscribe-asr"
 version = "0.1.0"
 dependencies = [
@@ -2019,6 +2034,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "localscribe-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "directories",
+ "localscribe-agent-ipc",
+ "localscribe-protocol",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "localscribe-desktop"
 version = "0.1.0"
 dependencies = [
@@ -2026,6 +2056,7 @@ dependencies = [
  "directories",
  "hex",
  "hound",
+ "localscribe-agent-ipc",
  "localscribe-asr",
  "localscribe-audio",
  "localscribe-capture",

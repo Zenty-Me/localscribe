@@ -1,31 +1,11 @@
 use std::path::Path;
 
 use localscribe_protocol::{AppError, AppResult, ErrorCode, Stage};
-use sha2::{Digest, Sha256};
+
+pub use localscribe_agent_ipc::{normalize_data_dir, wake_window_name};
 
 pub const WAKE_CLASS: &str = "LocalScribeWakeClass";
 pub const WM_APP_WAKE: u32 = 0x8000;
-
-pub fn normalize_data_dir(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('/', "\\");
-    let trimmed = raw.trim_end_matches('\\');
-    let key = if trimmed.is_empty() { &raw } else { trimmed };
-    #[cfg(windows)]
-    {
-        key.to_lowercase()
-    }
-    #[cfg(not(windows))]
-    {
-        key.to_string()
-    }
-}
-
-pub fn wake_window_name(data_dir: &Path) -> String {
-    let normalized = normalize_data_dir(data_dir);
-    let digest = Sha256::digest(normalized.as_bytes());
-    let hash = hex::encode(&digest[..8]);
-    format!("LocalScribe.Wake.{hash}")
-}
 
 #[cfg(windows)]
 mod win {

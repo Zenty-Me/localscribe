@@ -8,7 +8,9 @@ members = [
   "crates/storage",
   "crates/models",
   "crates/session",
+  "crates/agent-ipc",
   "apps/bench",
+  "apps/cli",
   "apps/desktop/src-tauri",
 ]
 
@@ -25,6 +27,7 @@ localscribe-asr = { path = "crates/asr" }
 localscribe-storage = { path = "crates/storage" }
 localscribe-models = { path = "crates/models" }
 localscribe-session = { path = "crates/session" }
+localscribe-agent-ipc = { path = "crates/agent-ipc" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -49,7 +52,7 @@ tar = "0.4"
 directories = "6"
 tempfile = "3"
 clap = { version = "4", features = ["derive"] }
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "net", "io-util"] }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-build = { version = "2", features = [] }
 tauri-plugin-dialog = "=2.9.0"
@@ -59,9 +62,12 @@ windows = { version = "=0.62.2", features = [
   "Win32_Media_Audio",
   "Win32_Media_KernelStreaming",
   "Win32_Media_Multimedia",
+  "Win32_Security",
+  "Win32_Security_Authorization",
   "Win32_System_Com",
   "Win32_System_Com_StructuredStorage",
   "Win32_System_LibraryLoader",
+  "Win32_System_Pipes",
   "Win32_UI_WindowsAndMessaging",
   "Win32_Graphics_Gdi",
   "Win32_System_Performance",

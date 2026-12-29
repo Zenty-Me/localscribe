@@ -124,9 +124,11 @@ export const useSessionStore = defineStore("session", () => {
   const lastError = ref<AppError | null>(null);
   const stoppedSummary = ref<StoppedSummary | null>(null);
   const subscriptionId = ref<string | null>(null);
+  const attaching = ref(false);
   const currentGeneration = ref<number | null>(null);
   const loadingOlder = ref(false);
   const syncing = ref(false);
+  const resyncing = ref(false);
   const retryingSave = ref(false);
   const discarding = ref(false);
   const exporting = ref(false);
@@ -134,6 +136,7 @@ export const useSessionStore = defineStore("session", () => {
   const exportFailure = ref<PendingOverwrite | null>(null);
   const exportFailureError = ref<AppError | null>(null);
   const retrySaveNotice = ref<string | null>(null);
+  const snapshotSyncPending = ref(false);
   const editingDraft = ref<LiveEditingDraft | null>(null);
   const editError = ref<string | null>(null);
 
@@ -143,7 +146,12 @@ export const useSessionStore = defineStore("session", () => {
   let pendingDurable: DurableEvent[] = [];
   let syncRunning = false;
   let resyncInFlight: Promise<void> | null = null;
+  let resyncQueued = false;
   let dataEpoch = 0;
+  let statusEpoch = 0;
+  let unsavedVersion = 0;
+  let lastRecoveryVersion = 0;
+  let attachStartUnsavedVersion = 0;
   let stateVersion = 0;
   let stateEventVersion = 0;
   let committedSegments = new Set<string>();
@@ -185,8 +193,6 @@ export const useSessionStore = defineStore("session", () => {
     historyHighWater.value = null;
     savedCount.value = 0;
     gapCount.value = 0;
-    unsavedCount.value = 0;
-    saveError.value = null;
     lastError.value = null;
     stoppedSummary.value = null;
     currentGeneration.value = null;
@@ -194,6 +200,8 @@ export const useSessionStore = defineStore("session", () => {
     exportFailure.value = null;
     exportFailureError.value = null;
     retrySaveNotice.value = null;
+    snapshotSyncPending.value = false;
+    resyncQueued = false;
     stateVersion = 0;
     stateEventVersion = 0;
     editedSelectionSeq.value = 0n;
@@ -207,8 +215,14 @@ export const useSessionStore = defineStore("session", () => {
   }
 
   function applySnapshotReplace(page: SnapshotPage): void {
-    dataEpoch += 1;
     const snapshotSeq = BigInt(page.last_seq);
+    if (session.value?.id === page.session.id && snapshotSeq < lastSeq.value) {
+      return;
+    }
+    if (page.session.id === sessionId.value) {
+      snapshotSyncPending.value = false;
+    }
+    dataEpoch += 1;
     segments.value = [...page.segments].sort(compareSegments);
     const seqMap: Record<string, bigint> = {};
     for (const seg of segments.value) seqMap[seg.segment_id] = snapshotSeq;
@@ -392,6 +406,7 @@ export const useSessionStore = defineStore("session", () => {
   function applyStateEvent(ev: Extract<WireEvent, { type: "state" }>): void {
     if (ev.version < stateVersion) return;
     stateVersion = ev.version;
+    statusEpoch += 1;
     stateEventVersion += 1;
     const isCurrentSession =
       ev.session_id === null || sessionId.value === null || ev.session_id === sessionId.value;
@@ -418,26 +433,53 @@ export const useSessionStore = defineStore("session", () => {
   }
 
   function handleStopped(summary: StoppedSummary): void {
+    statusEpoch += 1;
     if (sessionId.value !== null && summary.session_id !== sessionId.value) return;
     stateEventVersion += 1;
-    stoppedSummary.value = summary;
-    savedCount.value = summary.saved_count;
-    gapCount.value = summary.gap_count;
-    unsavedCount.value = summary.unsaved_count;
+    const recoveredAfterAttach = lastRecoveryVersion > attachStartUnsavedVersion;
     const finalSeq = BigInt(summary.last_seq);
-    if (finalSeq > lastSeq.value) lastSeq.value = finalSeq;
+    if (recoveredAfterAttach && lastSeq.value > finalSeq) {
+      if (stoppedSummary.value && stoppedSummary.value.session_id === summary.session_id) {
+        stoppedSummary.value = {
+          ...stoppedSummary.value,
+          unsaved_count: unsavedCount.value,
+        };
+      } else {
+        stoppedSummary.value = {
+          ...summary,
+          last_seq: lastSeq.value.toString(),
+          saved_count: savedCount.value,
+          gap_count: gapCount.value,
+          unsaved_count: unsavedCount.value,
+        };
+      }
+      void syncUnsavedCount();
+    } else {
+      stoppedSummary.value = recoveredAfterAttach
+        ? { ...summary, unsaved_count: unsavedCount.value }
+        : summary;
+      savedCount.value = summary.saved_count;
+      gapCount.value = summary.gap_count;
+      if (recoveredAfterAttach) {
+        void syncUnsavedCount();
+      } else {
+        unsavedVersion += 1;
+        unsavedCount.value = summary.unsaved_count;
+      }
+      if (finalSeq > lastSeq.value) lastSeq.value = finalSeq;
+      if (session.value) {
+        session.value = {
+          ...session.value,
+          last_seq: summary.last_seq,
+          segment_count: summary.saved_count,
+          gap_count: summary.gap_count,
+        };
+      }
+    }
     active.value = null;
     state.value = "idle";
     partial.value = null;
     level.value = null;
-    if (session.value) {
-      session.value = {
-        ...session.value,
-        last_seq: summary.last_seq,
-        segment_count: summary.saved_count,
-        gap_count: summary.gap_count,
-      };
-    }
     if (summary.end_reason === "silence_timeout") {
       useAppStore().pushToast(
         summary.saved_count > 0
@@ -499,8 +541,11 @@ export const useSessionStore = defineStore("session", () => {
         metrics.value = ev.metrics;
         savedCount.value = ev.metrics.saved_segments;
         gapCount.value = ev.metrics.gap_count;
-        unsavedCount.value = ev.metrics.unsaved_segments;
-        if (ev.metrics.unsaved_segments === 0) saveError.value = null;
+        if (lastRecoveryVersion <= attachStartUnsavedVersion) {
+          unsavedVersion += 1;
+          unsavedCount.value = ev.metrics.unsaved_segments;
+          if (ev.metrics.unsaved_segments === 0) saveError.value = null;
+        }
         break;
       }
       case "session_deleted": {
@@ -611,35 +656,93 @@ export const useSessionStore = defineStore("session", () => {
     }
   }
 
+  function maybeRestoreStoppedSummary(id: string, unsaved: number): void {
+    if (
+      state.value === "idle" &&
+      !stoppedSummary.value &&
+      session.value?.id === id &&
+      session.value.segment_count > 0 &&
+      unsaved === 0 &&
+      (session.value.status === "completed" || session.value.status === "error")
+    ) {
+      stoppedSummary.value = {
+        session_id: id,
+        generation: currentGeneration.value ?? 0,
+        last_seq: session.value.last_seq,
+        saved_count: session.value.segment_count,
+        gap_count: session.value.gap_count,
+        gap_ms: 0,
+        unsaved_count: unsaved,
+      };
+    }
+  }
+
   async function resync(): Promise<void> {
     const id = sessionId.value;
     if (!id) return;
-    if (resyncInFlight) return resyncInFlight;
+    if (resyncInFlight) {
+      resyncQueued = true;
+      return resyncInFlight;
+    }
     const token = attachToken;
+    resyncing.value = true;
     const run = (async () => {
-      buffering = true;
-      buffer = [];
-      pendingDurable = [];
-      try {
-        const page = await ipc().getSnapshot({ session_id: id, limit: SNAPSHOT_LIMIT });
-        if (token !== attachToken || sessionId.value !== id) return;
-        applySnapshotReplace(page);
-      } catch (e) {
-        if (token === attachToken) lastError.value = toAppError(e);
-        buffering = false;
+      do {
+        resyncQueued = false;
+        buffering = true;
         buffer = [];
-        return;
-      }
-      buffering = false;
-      const buffered = buffer;
-      buffer = [];
-      for (const ev of buffered) ingest(ev);
+        pendingDurable = [];
+        let snapshotFailed = false;
+        try {
+          const page = await ipc().getSnapshot({ session_id: id, limit: SNAPSHOT_LIMIT });
+          if (token !== attachToken || sessionId.value !== id) return;
+          applySnapshotReplace(page);
+        } catch (e) {
+          snapshotFailed = true;
+          if (token === attachToken) lastError.value = toAppError(e);
+        }
+        buffering = false;
+        const buffered = buffer;
+        buffer = [];
+        if (snapshotFailed) {
+          for (const ev of buffered) {
+            if (ev.type === "stopped" || ev.type === "state") ingest(ev);
+          }
+        } else {
+          for (const ev of buffered) ingest(ev);
+        }
+        if (token === attachToken && sessionId.value === id) {
+          let status = await refreshStatus(true);
+          if (token === attachToken && sessionId.value === id && status === null) {
+            status = await refreshStatus(true);
+          }
+          if (
+            token === attachToken &&
+            status &&
+            (!status.active || status.active.session_id !== id)
+          ) {
+            await unsubscribeQuietly();
+            if (token === attachToken && sessionId.value === id) {
+              state.value = "idle";
+              active.value = null;
+              stateEventVersion += 1;
+              maybeRestoreStoppedSummary(id, status.unsaved_count);
+            }
+          }
+        }
+      } while (resyncQueued && token === attachToken && sessionId.value === id);
     })();
     resyncInFlight = run;
     try {
       await run;
     } finally {
-      if (resyncInFlight === run) resyncInFlight = null;
+      if (resyncInFlight === run) {
+        resyncInFlight = null;
+        resyncing.value = false;
+        const shouldRerun = resyncQueued && token === attachToken && sessionId.value === id;
+        resyncQueued = false;
+        if (shouldRerun) void resync();
+      }
     }
   }
 
@@ -656,6 +759,7 @@ export const useSessionStore = defineStore("session", () => {
 
   async function detach(): Promise<void> {
     attachToken += 1;
+    attaching.value = false;
     buffering = false;
     buffer = [];
     pendingDurable = [];
@@ -669,75 +773,107 @@ export const useSessionStore = defineStore("session", () => {
     initial?: { active?: ActiveSessionInfo | null; state?: SessionState; generation?: number | null },
   ): Promise<void> {
     const token = ++attachToken;
-    await unsubscribeQuietly();
-    if (token !== attachToken) return;
-    resetSessionData();
-    sessionId.value = id;
-    if (initial?.active) {
-      active.value = initial.active;
-      currentGeneration.value = initial.active.generation;
-      state.value = initial.state ?? initial.active.state;
-    } else {
-      if (initial?.state) state.value = initial.state;
-      if (initial?.generation !== undefined && initial.generation !== null) {
-        currentGeneration.value = initial.generation;
-      }
-    }
-    buffering = true;
-    buffer = [];
-    const app = useAppStore();
+    statusEpoch += 1;
+    attachStartUnsavedVersion = unsavedVersion;
+    attaching.value = true;
     try {
-      const ack = await ipc().subscribe(
-        { client_id: app.clientId, session_id: id },
-        (ev) => {
-          if (token !== attachToken) return;
-          ingest(ev);
-        },
-      );
-      if (token !== attachToken) {
-        void ipc().unsubscribe({ subscription_id: ack.subscription_id }).catch(() => {});
-        return;
+      await unsubscribeQuietly();
+      if (token !== attachToken) return;
+      resetSessionData();
+      sessionId.value = id;
+      if (initial?.active) {
+        active.value = initial.active;
+        currentGeneration.value = initial.active.generation;
+        state.value = initial.state ?? initial.active.state;
+      } else {
+        if (initial?.state) state.value = initial.state;
+        if (initial?.generation !== undefined && initial.generation !== null) {
+          currentGeneration.value = initial.generation;
+        }
       }
-      subscriptionId.value = ack.subscription_id;
-      state.value = ack.state;
-      if (ack.active) {
-        active.value = ack.active;
-        currentGeneration.value = ack.active.generation;
-      } else if (ack.state === "idle") {
-        active.value = null;
-      }
-      // A brand-new session in `loading` with `last_seq === "0"` has not yet
-      // written its SQLite `sessions` row (that happens after model warmup &
-      // device open). Skip or tolerate `not_found` so live events flow in from seq=1.
-      const needsSnapshot = ack.state !== "loading" || BigInt(ack.last_seq) > 0n;
-      if (needsSnapshot) {
-        try {
-          const page = await ipc().getSnapshot({ session_id: id, limit: SNAPSHOT_LIMIT });
+      buffering = true;
+      buffer = [];
+      const app = useAppStore();
+      try {
+        const ack = await ipc().subscribe(
+          { client_id: app.clientId, session_id: id },
+          (ev) => {
+            if (token !== attachToken) return;
+            ingest(ev);
+          },
+        );
+        if (token !== attachToken) {
+          void ipc().unsubscribe({ subscription_id: ack.subscription_id }).catch(() => {});
+          return;
+        }
+        subscriptionId.value = ack.subscription_id;
+        if (ack.state === "idle" || (ack.active && ack.active.session_id !== id)) {
+          await unsubscribeQuietly();
           if (token !== attachToken) return;
-          applySnapshotReplace(page);
-        } catch (snapshotErr) {
-          const parsed = toAppError(snapshotErr);
-          if (!(parsed.code === "not_found" && (ack.state === "loading" || state.value === "loading"))) {
-            throw snapshotErr;
+          buffering = false;
+          buffer = [];
+          sessionId.value = null;
+          resetSessionData();
+          return;
+        }
+        state.value = ack.state;
+        if (ack.active) {
+          active.value = ack.active;
+          currentGeneration.value = ack.active.generation;
+          if (ack.state === "error" && ack.active.unsaved_count > unsavedCount.value) {
+            unsavedVersion += 1;
+            unsavedCount.value = ack.active.unsaved_count;
           }
+        } else {
+          active.value = null;
+        }
+        // A brand-new session in `loading` with `last_seq === "0"` has not yet
+        // written its SQLite `sessions` row (that happens after model warmup &
+        // device open). Skip or tolerate `not_found` so live events flow in from seq=1.
+        const needsSnapshot =
+          BigInt(ack.last_seq) > 0n || (ack.state !== "loading" && ack.state !== "error");
+        if (needsSnapshot) {
+          try {
+            const page = await ipc().getSnapshot({ session_id: id, limit: SNAPSHOT_LIMIT });
+            if (token !== attachToken) return;
+            applySnapshotReplace(page);
+          } catch (snapshotErr) {
+            const parsed = toAppError(snapshotErr);
+            const tolerable =
+              parsed.code === "not_found" &&
+              (ack.state === "loading" ||
+                ack.state === "error" ||
+                state.value === "loading" ||
+                state.value === "error") &&
+              BigInt(ack.last_seq) === 0n;
+            if (!tolerable) {
+              throw snapshotErr;
+            }
+            lastSeq.value = 0n;
+          }
+        } else {
           lastSeq.value = 0n;
         }
-      } else {
-        lastSeq.value = 0n;
-      }
-      if (ack.current_partial) acceptPartial(ack.current_partial);
-      buffering = false;
-      const buffered = buffer;
-      buffer = [];
-      for (const ev of buffered) ingest(ev);
-    } catch (e) {
-      if (token === attachToken) {
+        if (ack.current_partial) acceptPartial(ack.current_partial);
         buffering = false;
+        const buffered = buffer;
         buffer = [];
-        lastError.value = toAppError(e);
-        await unsubscribeQuietly();
+        for (const ev of buffered) ingest(ev);
+      } catch (e) {
+        if (token === attachToken) {
+          buffering = false;
+          buffer = [];
+          await unsubscribeQuietly();
+          if (token === attachToken) {
+            sessionId.value = null;
+            resetSessionData();
+            lastError.value = toAppError(e);
+          }
+        }
+        throw e;
       }
-      throw e;
+    } finally {
+      if (token === attachToken) attaching.value = false;
     }
   }
 
@@ -751,6 +887,7 @@ export const useSessionStore = defineStore("session", () => {
     }
     if (sessionId.value === null) {
       state.value = bootstrap.state;
+      await refreshStatus(true);
     }
   }
 
@@ -778,46 +915,97 @@ export const useSessionStore = defineStore("session", () => {
     }
   }
 
-  async function refreshStatus(quiet = false): Promise<StatusPayload | null> {
-    const id = sessionId.value;
-    if (!id) return null;
-    try {
-      const status = await ipc().getStatus();
-      if (sessionId.value !== id) return null;
-      state.value = status.state;
-      active.value = status.active;
-      if (status.active) currentGeneration.value = status.active.generation;
-      if (status.current_partial) acceptPartial(status.current_partial);
-      if (status.state !== "live" && status.current_partial === null) partial.value = null;
-      if (status.metrics) {
-        metrics.value = status.metrics;
-        savedCount.value = status.metrics.saved_segments;
-        gapCount.value = status.metrics.gap_count;
-      }
-      unsavedCount.value = status.unsaved_count;
-      if (status.unsaved_count === 0) saveError.value = null;
-      if (stoppedSummary.value) {
-        const nextSaved = status.metrics?.saved_segments ?? stoppedSummary.value.saved_count;
-        const nextGap = status.metrics?.gap_count ?? stoppedSummary.value.gap_count;
+  function applyGlobalUnsaved(count: number, version?: number): void {
+    if (version === undefined || version === unsavedVersion) {
+      unsavedCount.value = count;
+      if (count === 0) saveError.value = null;
+      if (stoppedSummary.value && sessionId.value === stoppedSummary.value.session_id) {
         stoppedSummary.value = {
           ...stoppedSummary.value,
-          saved_count: nextSaved,
-          gap_count: nextGap,
-          unsaved_count: status.unsaved_count,
+          unsaved_count: count,
         };
-        if (session.value) {
-          session.value = {
-            ...session.value,
-            segment_count: nextSaved,
-            gap_count: nextGap,
-          };
-        }
       }
+    }
+  }
+
+  function applyStatus(status: StatusPayload, unsavedVer?: number): void {
+    applyGlobalUnsaved(status.unsaved_count, unsavedVer);
+    const id = sessionId.value;
+    if (!id) return;
+    if (status.active && status.active.session_id !== id) return;
+    state.value = status.state;
+    active.value = status.active;
+    if (status.active) currentGeneration.value = status.active.generation;
+    if (status.current_partial) acceptPartial(status.current_partial);
+    if (status.state !== "live" && status.current_partial === null) partial.value = null;
+    if (status.metrics) {
+      metrics.value = status.metrics;
+      savedCount.value = status.metrics.saved_segments;
+      gapCount.value = status.metrics.gap_count;
+    }
+    if (stoppedSummary.value) {
+      const nextSaved = status.metrics?.saved_segments ?? stoppedSummary.value.saved_count;
+      const nextGap = status.metrics?.gap_count ?? stoppedSummary.value.gap_count;
+      stoppedSummary.value = {
+        ...stoppedSummary.value,
+        saved_count: nextSaved,
+        gap_count: nextGap,
+        unsaved_count: unsavedCount.value,
+      };
+      if (session.value) {
+        session.value = {
+          ...session.value,
+          segment_count: nextSaved,
+          gap_count: nextGap,
+        };
+      }
+    }
+  }
+
+  async function refreshStatus(quiet = false): Promise<StatusPayload | null> {
+    const id = sessionId.value;
+    const epoch = statusEpoch;
+    const unsavedVer = ++unsavedVersion;
+    try {
+      const status = await ipc().getStatus();
+      if (unsavedVer === unsavedVersion) {
+        unsavedCount.value = status.unsaved_count;
+        if (status.unsaved_count === 0) saveError.value = null;
+      }
+      if (epoch !== statusEpoch) return null;
+      if (sessionId.value !== id) return null;
+      applyStatus(status, unsavedVer);
       return status;
     } catch (e) {
       if (!quiet) lastError.value = toAppError(e);
       return null;
     }
+  }
+
+  async function syncUnsavedCount(): Promise<void> {
+    const unsavedVer = ++unsavedVersion;
+    try {
+      const status = await ipc().getStatus();
+      if (unsavedVer !== unsavedVersion) return;
+      unsavedCount.value = status.unsaved_count;
+      if (status.unsaved_count === 0) saveError.value = null;
+      if (stoppedSummary.value) {
+        stoppedSummary.value = {
+          ...stoppedSummary.value,
+          unsaved_count: status.unsaved_count,
+        };
+      }
+    } catch {
+      // Advisory refresh; keep the last known count.
+    }
+  }
+
+  function getStatusEpoch(): number {
+    return statusEpoch;
+  }
+
+  function captureUnsavedVersion(): number {
+    return ++unsavedVersion;
   }
 
   async function startSession(options: StartSessionOptions): Promise<OpReceipt> {
@@ -861,6 +1049,7 @@ export const useSessionStore = defineStore("session", () => {
     if (sessionId.value !== beforeSessionId || stateEventVersion !== beforeStateEventVersion) {
       return;
     }
+    statusEpoch += 1;
     state.value = receipt.state;
     stateEventVersion += 1;
   }
@@ -910,13 +1099,53 @@ export const useSessionStore = defineStore("session", () => {
     retryingSave.value = true;
     retrySaveNotice.value = null;
     const before = unsavedCount.value;
+    const targetId = sessionId.value;
+    const token = attachToken;
+    const isCurrent = (): boolean =>
+      Boolean(targetId && token === attachToken && sessionId.value === targetId);
     try {
       await ipc().retrySave();
+      unsavedVersion += 1;
+      lastRecoveryVersion = unsavedVersion;
       saveError.value = null;
-      const status = await refreshStatus(true);
+      let status = await refreshStatus(true);
+      if (!status) {
+        status = await refreshStatus(true);
+      }
+      if (!isCurrent()) return;
+      let snapshotSynced = true;
+      try {
+        const page = await ipc().getSnapshot({
+          session_id: targetId!,
+          limit: SNAPSHOT_LIMIT,
+        });
+        if (token === attachToken && page.session.id === sessionId.value) {
+          applySnapshotReplace(page);
+          const nextUnsaved = status?.unsaved_count ?? unsavedCount.value;
+          if (stoppedSummary.value && stoppedSummary.value.session_id === page.session.id) {
+            stoppedSummary.value = {
+              ...stoppedSummary.value,
+              last_seq: page.last_seq,
+              saved_count: page.session.segment_count,
+              gap_count: page.session.gap_count,
+              unsaved_count: nextUnsaved,
+            };
+          } else {
+            maybeRestoreStoppedSummary(page.session.id, nextUnsaved);
+          }
+        }
+      } catch {
+        snapshotSynced = false;
+        snapshotSyncPending.value = true;
+      }
+      if (!isCurrent()) return;
       if (!status) {
         saveError.value = null;
         retrySaveNotice.value = "暂时无法确认保存结果";
+        return;
+      }
+      if (!snapshotSynced) {
+        retrySaveNotice.value = "已保存，但界面尚未同步最新文字，请重试刷新后再导出";
         return;
       }
       if (status.unsaved_count === 0) {
@@ -930,14 +1159,18 @@ export const useSessionStore = defineStore("session", () => {
           : `仍有 ${status.unsaved_count} 段未保存`;
     } catch (e) {
       const err = toAppError(e);
-      saveError.value = err;
-      useAppStore().pushToast(`重试保存失败：${summarizeError(err).title}`, "error");
+      if (isCurrent()) {
+        saveError.value = err;
+        useAppStore().pushToast(`重试保存失败：${summarizeError(err).title}`, "error");
+      }
     } finally {
       retryingSave.value = false;
     }
   }
 
   async function refreshSaveStatus(): Promise<void> {
+    const targetId = sessionId.value;
+    const token = attachToken;
     const status = await refreshStatus(true);
     if (!status) {
       saveError.value = null;
@@ -945,9 +1178,36 @@ export const useSessionStore = defineStore("session", () => {
       return;
     }
     saveError.value = null;
+    if (snapshotSyncPending.value && targetId && token === attachToken && sessionId.value === targetId) {
+      try {
+        const page = await ipc().getSnapshot({
+          session_id: targetId,
+          limit: SNAPSHOT_LIMIT,
+        });
+        if (token === attachToken && page.session.id === sessionId.value) {
+          applySnapshotReplace(page);
+          if (stoppedSummary.value && stoppedSummary.value.session_id === page.session.id) {
+            stoppedSummary.value = {
+              ...stoppedSummary.value,
+              last_seq: page.last_seq,
+              saved_count: page.session.segment_count,
+              gap_count: page.session.gap_count,
+              unsaved_count: status.unsaved_count,
+            };
+          } else {
+            maybeRestoreStoppedSummary(page.session.id, status.unsaved_count);
+          }
+        }
+      } catch {
+        retrySaveNotice.value = "已保存，但界面尚未同步最新文字，请重试刷新后再导出";
+        return;
+      }
+    }
     if (status.unsaved_count === 0) {
       retrySaveNotice.value = null;
-      useAppStore().pushToast(`转写文字已保存，共 ${savedCount.value} 段`, "success");
+      if (targetId && token === attachToken && sessionId.value === targetId) {
+        useAppStore().pushToast(`转写文字已保存，共 ${savedCount.value} 段`, "success");
+      }
       return;
     }
     retrySaveNotice.value = `仍有 ${status.unsaved_count} 段未保存`;
@@ -957,9 +1217,12 @@ export const useSessionStore = defineStore("session", () => {
     discarding.value = true;
     try {
       await ipc().discardUnsaved();
+      unsavedVersion += 1;
+      lastRecoveryVersion = unsavedVersion;
       unsavedCount.value = 0;
       saveError.value = null;
       retrySaveNotice.value = null;
+      snapshotSyncPending.value = false;
       if (metrics.value) {
         metrics.value = { ...metrics.value, unsaved_segments: 0 };
       }
@@ -1061,6 +1324,7 @@ export const useSessionStore = defineStore("session", () => {
     options?: {
       title?: string | null;
       expectedLastSeq?: string | null;
+      followLiveSeq?: boolean;
       preserveFailure?: PendingOverwrite;
     },
   ): Promise<ExportOutcome> {
@@ -1099,12 +1363,20 @@ export const useSessionStore = defineStore("session", () => {
         exportFailureError.value = null;
         return { status: "cancelled" };
       }
+      const effectiveExpectedLastSeq =
+        options?.followLiveSeq &&
+        sessionId.value === targetSessionId &&
+        expectedLastSeq !== null
+          ? BigInt(lastAppliedSeq.value) > BigInt(expectedLastSeq)
+            ? lastAppliedSeq.value
+            : expectedLastSeq
+          : expectedLastSeq;
       try {
         const receipt = await ipc().exportSession({
           session_id: targetSessionId,
           format,
           grant_id: grant.grant_id,
-          expected_last_seq: expectedLastSeq,
+          expected_last_seq: effectiveExpectedLastSeq,
           overwrite_confirmed: false,
         });
         exportFailure.value = null;
@@ -1121,7 +1393,7 @@ export const useSessionStore = defineStore("session", () => {
             format,
             grant,
             sessionId: targetSessionId,
-            expectedLastSeq,
+            expectedLastSeq: effectiveExpectedLastSeq,
             title,
             fileName: fileNameOf(grant.display_name),
           };
@@ -1133,7 +1405,7 @@ export const useSessionStore = defineStore("session", () => {
             format,
             grant,
             sessionId: targetSessionId,
-            expectedLastSeq,
+            expectedLastSeq: effectiveExpectedLastSeq,
             title,
             fileName: fileNameOf(grant.display_name),
           };
@@ -1277,9 +1549,11 @@ export const useSessionStore = defineStore("session", () => {
     lastError,
     stoppedSummary,
     subscriptionId,
+    attaching,
     currentGeneration,
     loadingOlder,
     syncing,
+    resyncing,
     retryingSave,
     discarding,
     exporting,
@@ -1287,6 +1561,7 @@ export const useSessionStore = defineStore("session", () => {
     exportFailure,
     exportFailureError,
     retrySaveNotice,
+    snapshotSyncPending,
     editingDraft,
     editError,
     isLive,
@@ -1296,9 +1571,15 @@ export const useSessionStore = defineStore("session", () => {
     editSaving: editor.saving,
     attach,
     detach,
+    unsubscribeQuietly,
     hydrate,
     loadOlderHistory,
+    applyStatus,
+    applyGlobalUnsaved,
     refreshStatus,
+    syncUnsavedCount,
+    getStatusEpoch,
+    captureUnsavedVersion,
     refreshSaveStatus,
     retryChooseExportLocation,
     startSession,

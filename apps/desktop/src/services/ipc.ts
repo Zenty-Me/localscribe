@@ -2,6 +2,8 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
   AckRenderReq,
+  AgentChangedPayload,
+  AgentJobSummary,
   ActivateModelReq,
   AiConfig,
   AiConnectionTestResult,
@@ -12,6 +14,9 @@ import type {
   BootstrapPayload,
   CancelAiNoteReq,
   CancelVideoImportReq,
+  CancelWindowCloseReq,
+  CloseRequestedPayload,
+  ConfirmWindowCloseReq,
   CaptureVideoFrameReq,
   DeleteNoteReq,
   DeleteSessionReq,
@@ -63,6 +68,7 @@ import type {
 export interface IpcTransport {
   getBootstrap(): Promise<BootstrapPayload>;
   getStatus(): Promise<StatusPayload>;
+  getBackgroundJobs(): Promise<AgentJobSummary[]>;
   listDevices(): Promise<DeviceInfo[]>;
   checkRuntime(): Promise<RuntimeStatus>;
   subscribe(req: SubscribeReq, onEvent: (ev: WireEvent) => void): Promise<SubscriptionAck>;
@@ -111,16 +117,18 @@ export interface IpcTransport {
   cancelVideoImport(req: CancelVideoImportReq): Promise<void>;
   captureVideoFrame(req: CaptureVideoFrameReq): Promise<AssetCaptureResult>;
   generateNoteImage(req: GenerateNoteImageReq): Promise<AssetCaptureResult>;
-  confirmWindowClose(): Promise<void>;
-  releaseWindow(): Promise<void>;
+  confirmWindowClose(req?: ConfirmWindowCloseReq): Promise<void>;
+  cancelWindowClose(req?: CancelWindowCloseReq): Promise<void>;
+  releaseWindow(): Promise<boolean>;
   getAutostart(): Promise<boolean>;
   setAutostart(enabled: boolean): Promise<boolean>;
-  onCloseRequested?(handler: () => void): Promise<() => void>;
+  onCloseRequested?(handler: (payload: CloseRequestedPayload) => void): Promise<() => void>;
   onPrepareRelease?(handler: () => void): Promise<() => void>;
   onExitFailed?(
     handler: (payload: ExitFailedPayload) => void,
   ): Promise<() => void>;
   onAutostartChanged?(handler: (enabled: boolean) => void): Promise<() => void>;
+  onAgentChanged?(handler: (payload: AgentChangedPayload) => void): Promise<() => void>;
 }
 
 export interface ExitFailedPayload {
@@ -201,6 +209,10 @@ class TauriIpcTransport implements IpcTransport {
 
   getStatus(): Promise<StatusPayload> {
     return invoke<StatusPayload>("get_status");
+  }
+
+  getBackgroundJobs(): Promise<AgentJobSummary[]> {
+    return invoke<AgentJobSummary[]>("get_background_jobs");
   }
 
   listDevices(): Promise<DeviceInfo[]> {
@@ -389,12 +401,16 @@ class TauriIpcTransport implements IpcTransport {
     return invoke<AssetCaptureResult>("generate_note_image", { req });
   }
 
-  confirmWindowClose(): Promise<void> {
-    return invoke<void>("confirm_window_close");
+  confirmWindowClose(req?: ConfirmWindowCloseReq): Promise<void> {
+    return invoke<void>("confirm_window_close", { req: req ?? null });
   }
 
-  releaseWindow(): Promise<void> {
-    return invoke<void>("release_window");
+  cancelWindowClose(req?: CancelWindowCloseReq): Promise<void> {
+    return invoke<void>("cancel_window_close", { req: req ?? null });
+  }
+
+  releaseWindow(): Promise<boolean> {
+    return invoke<boolean>("release_window");
   }
 
   getAutostart(): Promise<boolean> {
@@ -405,8 +421,10 @@ class TauriIpcTransport implements IpcTransport {
     return invoke<boolean>("set_autostart", { enabled });
   }
 
-  onCloseRequested(handler: () => void): Promise<() => void> {
-    return listen("app:close_requested", () => handler());
+  onCloseRequested(handler: (payload: CloseRequestedPayload) => void): Promise<() => void> {
+    return listen<CloseRequestedPayload>("app:close_requested", (event) =>
+      handler(event.payload ?? {}),
+    );
   }
 
   onPrepareRelease(handler: () => void): Promise<() => void> {
@@ -421,6 +439,10 @@ class TauriIpcTransport implements IpcTransport {
 
   onAutostartChanged(handler: (enabled: boolean) => void): Promise<() => void> {
     return listen<boolean>("app:autostart_changed", (event) => handler(event.payload));
+  }
+
+  onAgentChanged(handler: (payload: AgentChangedPayload) => void): Promise<() => void> {
+    return listen<AgentChangedPayload>("app:agent_changed", (event) => handler(event.payload));
   }
 }
 

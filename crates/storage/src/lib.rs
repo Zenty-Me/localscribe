@@ -12,7 +12,7 @@ use std::{
 use crossbeam_channel::{Receiver, Sender, bounded};
 use localscribe_protocol::{
     AppError, AppResult, CommitAck, CommittedEvent, DurableEvent, EditConflict,
-    EditSegmentOutcome, EditSegmentRequest, EpochRow, ErrorCode, ExportReceipt, ExportRequest,
+    EditSegmentOutcome, EditSegmentRequest, EpochRow, ErrorCode, ExportFormat, ExportReceipt, ExportRequest,
     GapEvent, RevisionChange, RevisionKind, RevisionRow, SelectRevisionRequest, SegmentRow,
     SessionListPage, SessionRow, SessionStatus, SnapshotPage, SnapshotQuery, Stage, StorageHandle,
     TimelineEntry, TimelineEventKind, WriteOp,
@@ -187,6 +187,54 @@ impl SqliteStorage {
             storage_error(ErrorCode::Internal, "storage reader mutex poisoned")
         })?;
         f(&mut conn)
+    }
+
+    pub fn render_export(
+        &self,
+        session_id: &str,
+        format: ExportFormat,
+        expected_last_seq: Option<u64>,
+    ) -> AppResult<(String, u64, u64)> {
+        let (session_snapshot, high_water, segments_with_revisions, timeline, gaps) =
+            self.with_reader(|conn| {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Deferred)
+                    .map_err(sql_err)?;
+                let session = load_session_row(&tx, session_id)?;
+                let high_water = expected_last_seq
+                    .map(|expected| expected.min(session.last_seq))
+                    .unwrap_or(session.last_seq);
+                let session_snapshot = load_session_row_as_of(&tx, session_id, high_water)?;
+                let segments = load_all_segments_as_of(&tx, session_id, high_water)?;
+                let mut segments_with_revisions = Vec::with_capacity(segments.len());
+                for segment in segments {
+                    let revisions =
+                        load_revision_rows(&tx, session_id, &segment.segment_id, Some(high_water))?;
+                    segments_with_revisions.push((segment, revisions));
+                }
+                let timeline = load_timeline_entries(&tx, session_id, Some(high_water))?;
+                let gaps = load_gaps(&tx, session_id, high_water)?;
+                tx.commit().map_err(sql_err)?;
+                Ok((
+                    session_snapshot,
+                    high_water,
+                    segments_with_revisions,
+                    timeline,
+                    gaps,
+                ))
+            })?;
+        let bytes = export::render(
+            format,
+            &session_snapshot,
+            high_water,
+            &segments_with_revisions,
+            &timeline,
+            &gaps,
+        )?;
+        let content = String::from_utf8(bytes).map_err(|e| {
+            storage_error(ErrorCode::Internal, format!("export output is not utf-8: {e}"))
+        })?;
+        Ok((content, high_water, segments_with_revisions.len() as u64))
     }
 }
 
@@ -493,6 +541,19 @@ fn raw_session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawSession>
     ))
 }
 
+fn preview_from_text(s: String) -> Option<String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        let mut preview: String = trimmed.chars().take(80).collect();
+        if trimmed.chars().count() > 80 {
+            preview.push('…');
+        }
+        Some(preview)
+    }
+}
+
 fn load_session_preview(conn: &Connection, session_id: &str) -> AppResult<Option<String>> {
     let text: Option<String> = conn
         .query_row(
@@ -506,18 +567,31 @@ fn load_session_preview(conn: &Connection, session_id: &str) -> AppResult<Option
         )
         .optional()
         .map_err(sql_err)?;
-    Ok(text.and_then(|s| {
-        let trimmed = s.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            let mut preview: String = trimmed.chars().take(80).collect();
-            if trimmed.chars().count() > 80 {
-                preview.push('…');
-            }
-            Some(preview)
-        }
-    }))
+    Ok(text.and_then(preview_from_text))
+}
+
+fn load_session_preview_as_of(
+    conn: &Connection,
+    session_id: &str,
+    as_of: u64,
+) -> AppResult<Option<String>> {
+    let raw = conn
+        .query_row(
+            "SELECT session_id, segment_id, epoch, start_ms, end_ms, created_seq, \
+             cut_reason, estimated FROM segments \
+             WHERE session_id = ?1 AND created_seq <= ?2 \
+             ORDER BY start_ms ASC, created_seq ASC, segment_id ASC \
+             LIMIT 1",
+            params![session_id, u64_sql(as_of)?],
+            raw_segment_lite_from_row,
+        )
+        .optional()
+        .map_err(sql_err)?;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let segment = reconstruct_segment_as_of(conn, raw, as_of)?;
+    Ok(preview_from_text(segment.text))
 }
 
 fn session_from_raw(
@@ -602,7 +676,7 @@ fn load_session_row_as_of(conn: &Connection, session_id: &str, as_of: u64) -> Ap
         "SELECT COUNT(*) FROM timeline_events WHERE session_id = ?1 AND kind = 'gap' AND seq <= ?2",
         params![session_id, as_of_sql],
     )?;
-    let preview_text = load_session_preview(conn, session_id)?;
+    let preview_text = load_session_preview_as_of(conn, session_id, as_of)?;
     let mut session = session_from_raw(raw, segment_count, gap_count, preview_text)?;
     session.last_seq = as_of;
     Ok(session)
@@ -2889,56 +2963,18 @@ impl StorageHandle for SqliteStorage {
                 ),
             ));
         }
-
-        let (session_snapshot, high_water, segments_with_revisions, timeline, gaps) =
-            self.with_reader(|conn| {
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Deferred)
-                    .map_err(sql_err)?;
-                let session = load_session_row(&tx, &req.session_id)?;
-                let high_water = req
-                    .expected_last_seq
-                    .map(|expected| expected.min(session.last_seq))
-                    .unwrap_or(session.last_seq);
-                let session_snapshot =
-                    load_session_row_as_of(&tx, &req.session_id, high_water)?;
-                let segments = load_all_segments_as_of(&tx, &req.session_id, high_water)?;
-                let mut segments_with_revisions = Vec::with_capacity(segments.len());
-                for segment in segments {
-                    let revisions = load_revision_rows(
-                        &tx,
-                        &req.session_id,
-                        &segment.segment_id,
-                        Some(high_water),
-                    )?;
-                    segments_with_revisions.push((segment, revisions));
-                }
-                let timeline = load_timeline_entries(&tx, &req.session_id, Some(high_water))?;
-                let gaps = load_gaps(&tx, &req.session_id, high_water)?;
-                tx.commit().map_err(sql_err)?;
-                Ok((
-                    session_snapshot,
-                    high_water,
-                    segments_with_revisions,
-                    timeline,
-                    gaps,
-                ))
-            })?;
-
-        let bytes = export::render(
-            req.format,
-            &session_snapshot,
-            high_water,
-            &segments_with_revisions,
-            &timeline,
-            &gaps,
+        let (content, high_water, segment_count) =
+            self.render_export(&req.session_id, req.format, req.expected_last_seq)?;
+        export::write_atomic(
+            &req.target_path,
+            content.as_bytes(),
+            req.overwrite_confirmed,
         )?;
-        export::write_atomic(&req.target_path, &bytes, req.overwrite_confirmed)?;
         Ok(ExportReceipt {
             path: req.target_path.to_string_lossy().into_owned(),
             format: req.format,
             last_seq: high_water,
-            segment_count: segments_with_revisions.len() as u64,
+            segment_count,
         })
     }
 

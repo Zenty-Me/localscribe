@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import type { Component } from "vue";
 import { useAppStore } from "@/stores/app";
 import type { ViewId } from "@/stores/app";
@@ -9,6 +9,7 @@ import { useAiStore } from "@/stores/ai";
 import { useHistoryStore } from "@/stores/history";
 import { ipc } from "@/services/ipc";
 import type { ExitFailedPayload } from "@/services/ipc";
+import type { AgentChangedPayload, CloseRequestedPayload, StatusPayload } from "@/types/protocol";
 import ConfirmDialog from "@/components/ConfirmDialog.vue";
 import LiveView from "@/views/LiveView.vue";
 import HistoryView from "@/views/HistoryView.vue";
@@ -30,11 +31,22 @@ const booting = ref(true);
 const sidebarCollapsed = ref(false);
 const sidebarToggle = ref<HTMLButtonElement | null>(null);
 const closeConfirmOpen = ref(false);
+const pendingWindowRelease = ref(false);
+let closeCheckInFlight = false;
+let prepareReleaseInFlight = false;
+let windowReleaseRequested = false;
+let releaseRetryPending = false;
+let externalSyncQueued = false;
+let pendingCloseSource: "gui" | "agent" = "gui";
+let pendingCloseRequestId: string | null = null;
 let unlistenCloseRequested: (() => void) | null = null;
 let unlistenPrepareRelease: (() => void) | null = null;
 let unlistenExitFailed: (() => void) | null = null;
 let unlistenAutostartChanged: (() => void) | null = null;
+let unlistenAgentChanged: (() => void) | null = null;
 let unmounted = false;
+let bootComplete = false;
+let pendingExternalSync = false;
 
 const closeDirtyNoteCount = computed(() => ai.dirtySourceDraftCount);
 const closeDirtySourceCount = computed(
@@ -65,7 +77,16 @@ const closeTaskDetails = computed<string[]>(() => {
   }
   return details;
 });
-const hasCloseBackgroundTasks = computed(() => closeTaskDetails.value.length > 0);
+const externalJobLabels = computed(() =>
+  app.externalBackgroundJobs
+    .map((job) => {
+      if (job.kind === "video_import") return "视频导入";
+      if (job.kind === "ai_note") return "AI 笔记整理";
+      if (job.kind === "model_install") return "模型安装";
+      return "后台任务";
+    })
+    .join("、"),
+);
 const closeConfirmTitle = computed(() =>
   hasUnsavedDrafts.value ? "有未保存的修改" : "后台任务仍在进行",
 );
@@ -75,40 +96,123 @@ const closeConfirmMessage = computed(() => {
   if (closeDirtySourceCount.value > 0) parts.push(`${closeDirtySourceCount.value} 处原文修改`);
   const draftMessage =
     parts.length > 0 ? `有 ${parts.join("、")}尚未保存，退出将丢失这些修改。` : "";
-  const taskMessage =
-    closeTaskDetails.value.length > 0
-      ? `${closeTaskDetails.value.join("、")}，退出将中断当前操作。`
-      : "";
+  const taskParts = [...closeTaskDetails.value];
+  if (app.hasExternalBackgroundJobs) {
+    taskParts.push(`外部 Agent 任务（${externalJobLabels.value}）正在运行，请先等待完成或取消`);
+  }
+  const taskMessage = taskParts.length > 0 ? `${taskParts.join("；")}。` : "";
   return `${draftMessage}${taskMessage}`;
 });
 
-function handleCloseRequested(): void {
-  if (closeConfirmOpen.value) return;
-  if (!hasUnsavedDrafts.value && !hasCloseBackgroundTasks.value) {
-    void ipc().confirmWindowClose();
+async function handleCloseRequested(payload?: CloseRequestedPayload): Promise<void> {
+  if (unmounted) return;
+  if (closeConfirmOpen.value || closeCheckInFlight) {
+    if (closeCheckInFlight && !closeConfirmOpen.value && payload?.source === "agent" && payload.request_id) {
+      void ipc().cancelWindowClose({ request_id: payload.request_id });
+    }
     return;
   }
-  closeConfirmOpen.value = true;
+  closeCheckInFlight = true;
+  pendingCloseSource = payload?.source === "agent" ? "agent" : "gui";
+  pendingCloseRequestId = payload?.request_id ?? null;
+  try {
+    if (!hasUnsavedDrafts.value && closeTaskDetails.value.length === 0) {
+      if (app.hasExternalBackgroundJobs) {
+        await app.refreshBackgroundJobs();
+        if (unmounted || closeConfirmOpen.value) return;
+        if (hasUnsavedDrafts.value || closeTaskDetails.value.length > 0) {
+          pendingWindowRelease.value = false;
+          windowReleaseRequested = false;
+          closeConfirmOpen.value = true;
+          return;
+        }
+        if (app.hasExternalBackgroundJobs) {
+          app.pushToast("后台 Agent 任务正在运行，请等待任务完成或先取消任务后再退出", "warning");
+          if (pendingCloseSource === "agent" && pendingCloseRequestId) {
+            void ipc().cancelWindowClose({ request_id: pendingCloseRequestId });
+            pendingCloseSource = "gui";
+            pendingCloseRequestId = null;
+          }
+          return;
+        }
+      }
+      void ipc().confirmWindowClose({
+        source: pendingCloseSource,
+        request_id: pendingCloseRequestId,
+      });
+      return;
+    }
+    pendingWindowRelease.value = false;
+    windowReleaseRequested = false;
+    closeConfirmOpen.value = true;
+  } finally {
+    closeCheckInFlight = false;
+  }
 }
 
 async function handlePrepareRelease(): Promise<void> {
-  await nextTick();
-  if (unmounted) return;
-  const canReleaseWindow =
-    !hasUnsavedDrafts.value &&
-    session.state === "idle" &&
-    session.unsavedCount === 0 &&
-    !session.editSaving &&
-    !ai.hasActiveWork &&
-    !models.installing &&
-    !models.submitting &&
-    models.cancellingJobId === null &&
-    models.activatingKey === null &&
-    !ai.configModalOpen &&
-    !ai.importModalOpen &&
-    !closeConfirmOpen.value;
-  if (canReleaseWindow) {
-    void ipc().releaseWindow();
+  pendingWindowRelease.value = true;
+  if (windowReleaseRequested || prepareReleaseInFlight) {
+    releaseRetryPending = true;
+    return;
+  }
+  prepareReleaseInFlight = true;
+  try {
+    await nextTick();
+    if (unmounted) return;
+    await app.refreshBackgroundJobsLatest();
+    if (unmounted) return;
+    const canReleaseWindow =
+      !hasUnsavedDrafts.value &&
+      session.state === "idle" &&
+      session.unsavedCount === 0 &&
+      !session.editSaving &&
+      !ai.hasActiveWork &&
+      !models.installing &&
+      !models.submitting &&
+      models.cancellingJobId === null &&
+      models.activatingKey === null &&
+      !app.hasExternalBackgroundJobs &&
+      !ai.configModalOpen &&
+      !ai.importModalOpen &&
+      !closeConfirmOpen.value;
+    if (canReleaseWindow) {
+      if (windowReleaseRequested) {
+        releaseRetryPending = true;
+        return;
+      }
+      windowReleaseRequested = true;
+      releaseRetryPending = false;
+      void ipc()
+        .releaseWindow()
+        .then((released) => {
+          if (released) {
+            pendingWindowRelease.value = false;
+            releaseRetryPending = false;
+          } else {
+            pendingWindowRelease.value = true;
+            windowReleaseRequested = false;
+            if (releaseRetryPending && !unmounted && document.visibilityState !== "visible") {
+              releaseRetryPending = false;
+              void handlePrepareRelease();
+            }
+          }
+        })
+        .catch(() => {
+          pendingWindowRelease.value = true;
+          windowReleaseRequested = false;
+          if (releaseRetryPending && !unmounted && document.visibilityState !== "visible") {
+            releaseRetryPending = false;
+            void handlePrepareRelease();
+          }
+        });
+    }
+  } finally {
+    prepareReleaseInFlight = false;
+    if (releaseRetryPending && !windowReleaseRequested && !unmounted && document.visibilityState !== "visible") {
+      releaseRetryPending = false;
+      void handlePrepareRelease();
+    }
   }
 }
 
@@ -125,11 +229,21 @@ function handleExitFailed(payload: ExitFailedPayload): void {
 
 function cancelCloseConfirm(): void {
   closeConfirmOpen.value = false;
+  const requestId = pendingCloseRequestId;
+  pendingCloseSource = "gui";
+  pendingCloseRequestId = null;
+  void ipc().cancelWindowClose(requestId ? { request_id: requestId } : undefined);
 }
 
 function confirmCloseDiscard(): void {
   closeConfirmOpen.value = false;
-  void ipc().confirmWindowClose();
+  const req = {
+    source: pendingCloseSource,
+    request_id: pendingCloseRequestId,
+  };
+  pendingCloseSource = "gui";
+  pendingCloseRequestId = null;
+  void ipc().confirmWindowClose(req);
 }
 
 const PRIMARY_NAV: ReadonlyArray<{
@@ -245,11 +359,135 @@ function openSettingsFromSidebar(): void {
   app.openSettings(settingsTarget.value);
 }
 
+async function syncExternalRecordingStatus(
+  status: StatusPayload,
+  unsavedVer: number,
+): Promise<void> {
+  session.applyGlobalUnsaved(status.unsaved_count, unsavedVer);
+  const active = status.active;
+  if (!active) return;
+  if (session.sessionId === active.session_id && !session.attaching) {
+    await session.refreshStatus(true);
+    return;
+  }
+  const canAttach =
+    !hasUnsavedDrafts.value &&
+    session.state === "idle" &&
+    !session.subscriptionId &&
+    !session.attaching &&
+    (status.unsaved_count === 0 || status.state === "error");
+  if (canAttach) {
+    try {
+      await session.attach(active.session_id, {
+        active,
+        state: status.state,
+      });
+    } catch {
+      // attach records the error; the next external sync event retries.
+    }
+    return;
+  }
+  if (
+    !hasUnsavedDrafts.value &&
+    (session.attaching ||
+      session.syncing ||
+      session.resyncing ||
+      session.subscriptionId !== null ||
+      session.state !== "idle")
+  ) {
+    if (
+      session.state === "idle" &&
+      session.subscriptionId !== null &&
+      !session.attaching &&
+      !session.resyncing &&
+      session.sessionId !== active.session_id
+    ) {
+      await session.detach();
+      await syncExternalRecordingStatus(status, unsavedVer);
+      return;
+    }
+    externalSyncQueued = true;
+    return;
+  }
+  app.pushToast("后台已开始录音，请先处理当前未保存内容", "warning");
+}
+
+async function handleAgentChanged(payload: AgentChangedPayload): Promise<void> {
+  if (!bootComplete) {
+    pendingExternalSync = true;
+    return;
+  }
+  if (
+    payload.kind === "note_changed" &&
+    payload.session_id &&
+    (history.selectedSessionId === payload.session_id || session.sessionId === payload.session_id)
+  ) {
+    void ai.loadNotes(payload.session_id).catch(() => {});
+  }
+  if (payload.kind === "recording_stopped") {
+    if (session.sessionId && session.sessionId === payload.session_id) {
+      await session.refreshStatus(true);
+    } else {
+      await session.syncUnsavedCount();
+    }
+    await history.loadSessions(true);
+  }
+  if (payload.kind === "video_imported") {
+    await history.loadSessions(true);
+  }
+  await app.refreshBackgroundJobs();
+  if (payload.kind === "recording_started") {
+    const unsavedVer = session.captureUnsavedVersion();
+    let status: StatusPayload | null = null;
+    try {
+      status = await ipc().getStatus();
+    } catch {
+      status = null;
+    }
+    if (!status) return;
+    await syncExternalRecordingStatus(status, unsavedVer);
+  }
+}
+
+async function refreshExternalState(): Promise<void> {
+  if (!bootComplete) {
+    pendingExternalSync = true;
+    return;
+  }
+  await app.refreshBackgroundJobs();
+  if (!app.clientId) return;
+  const epoch = session.getStatusEpoch();
+  const unsavedVer = session.captureUnsavedVersion();
+  let status: StatusPayload | null = null;
+  try {
+    status = await ipc().getStatus();
+  } catch {
+    status = null;
+  }
+  if (!status) return;
+  session.applyGlobalUnsaved(status.unsaved_count, unsavedVer);
+  if (session.getStatusEpoch() !== epoch) return;
+  await syncExternalRecordingStatus(status, unsavedVer);
+}
+
+function handleVisibilityChange(): void {
+  if (document.visibilityState !== "visible") return;
+  pendingWindowRelease.value = false;
+  windowReleaseRequested = false;
+  if (!bootComplete) {
+    pendingExternalSync = true;
+    return;
+  }
+  void refreshExternalState();
+}
+
 async function registerLifecycleListeners(): Promise<void> {
   if (unmounted) return;
   const tasks: Promise<void>[] = [];
   if (!unlistenCloseRequested) {
-    const pending = ipc().onCloseRequested?.(handleCloseRequested);
+    const pending = ipc().onCloseRequested?.((payload) => {
+      void handleCloseRequested(payload);
+    });
     if (pending) {
       tasks.push(
         pending
@@ -304,18 +542,46 @@ async function registerLifecycleListeners(): Promise<void> {
       );
     }
   }
+  if (!unlistenAgentChanged) {
+    const pending = ipc().onAgentChanged?.((payload) => {
+      void handleAgentChanged(payload);
+    });
+    if (pending) {
+      tasks.push(
+        pending
+          .then((dispose) => {
+            if (unmounted || unlistenAgentChanged) dispose();
+            else unlistenAgentChanged = dispose;
+          })
+          .catch(() => {}),
+      );
+    }
+  }
   await Promise.all(tasks);
 }
 
 async function boot(): Promise<void> {
   booting.value = true;
+  bootComplete = false;
   try {
     await registerLifecycleListeners();
     if (unmounted) return;
     await app.initialize();
-    if (app.initialized && app.bootstrap) {
-      session.hydrate(app.bootstrap);
-      await models.restorePendingJob();
+    if (app.initialized && app.clientId) {
+      if (app.bootstrap) {
+        try {
+          await session.hydrate(app.bootstrap);
+        } catch {
+          // Recovery must not block boot.
+        }
+      }
+      pendingExternalSync = false;
+      bootComplete = true;
+      await Promise.all([models.restorePendingJob(), refreshExternalState()]);
+      if (pendingExternalSync) {
+        pendingExternalSync = false;
+        await refreshExternalState();
+      }
       void ai.loadConfig().catch(() => {});
     }
   } finally {
@@ -360,9 +626,45 @@ function handleGlobalKeydown(event: KeyboardEvent): void {
   }
 }
 
+watch(
+  () =>
+    [
+      session.state,
+      session.subscriptionId,
+      session.attaching,
+      session.syncing,
+      session.resyncing,
+    ] as const,
+  ([state, subscriptionId, attaching, syncing, resyncing]) => {
+    if (!externalSyncQueued || attaching || syncing || resyncing || !bootComplete) return;
+    if (state !== "idle" || subscriptionId !== null) return;
+    externalSyncQueued = false;
+    void refreshExternalState();
+  },
+);
+
+watch(
+  () => session.state,
+  (state) => {
+    if (state === "idle" && pendingWindowRelease.value && !prepareReleaseInFlight) {
+      void handlePrepareRelease();
+    }
+  },
+);
+
+watch(
+  () => app.hasExternalBackgroundJobs,
+  (has) => {
+    if (!has && pendingWindowRelease.value && !prepareReleaseInFlight) {
+      void handlePrepareRelease();
+    }
+  },
+);
+
 onMounted(() => {
   void boot();
   window.addEventListener("keydown", handleGlobalKeydown);
+  document.addEventListener("visibilitychange", handleVisibilityChange);
 });
 
 onUnmounted(() => {
@@ -375,7 +677,10 @@ onUnmounted(() => {
   unlistenExitFailed = null;
   unlistenAutostartChanged?.();
   unlistenAutostartChanged = null;
+  unlistenAgentChanged?.();
+  unlistenAgentChanged = null;
   window.removeEventListener("keydown", handleGlobalKeydown);
+  document.removeEventListener("visibilitychange", handleVisibilityChange);
 });
 </script>
 
@@ -494,6 +799,33 @@ onUnmounted(() => {
               >
                 {{ taskCancelLabel }}
               </button>
+            </div>
+          </template>
+        </div>
+        <div
+          v-if="app.hasExternalBackgroundJobs"
+          class="sidebar-task-card"
+          role="status"
+          aria-live="polite"
+          data-testid="external-agent-jobs"
+        >
+          <button
+            v-if="sidebarCollapsed"
+            class="sidebar-task-expand"
+            type="button"
+            :aria-label="`后台 Agent 任务：${externalJobLabels}，点击展开侧边栏`"
+            :title="`后台 Agent 任务：${externalJobLabels}`"
+            @click="expandSidebarFromTask"
+          >
+            <AppIcon name="waveform" :size="18" />
+            <span class="sidebar-task-expand-dot" aria-hidden="true"></span>
+          </button>
+          <template v-else>
+            <div class="sidebar-task-head">
+              <span class="sidebar-task-title">后台 Agent 任务</span>
+            </div>
+            <div class="sidebar-task-foot">
+              <span class="sidebar-task-message">{{ externalJobLabels }}正在运行</span>
             </div>
           </template>
         </div>

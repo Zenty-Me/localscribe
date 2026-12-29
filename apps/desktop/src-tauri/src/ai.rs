@@ -217,6 +217,37 @@ pub fn generate_session_note(
     cancel: &Arc<AtomicBool>,
     emit: &mut dyn FnMut(AiNoteStreamEvent),
 ) -> AppResult<SessionNoteRow> {
+    generate_session_note_with_options(
+        controller,
+        data_dir,
+        job_id,
+        session_id,
+        profile_id,
+        template,
+        custom_instruction,
+        visuals,
+        cookies_browser,
+        true,
+        cancel,
+        emit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn generate_session_note_with_options(
+    controller: &Arc<SessionController>,
+    data_dir: &Path,
+    job_id: &str,
+    session_id: &str,
+    profile_id: Option<&str>,
+    template: AiNoteTemplate,
+    custom_instruction: Option<&str>,
+    visuals: &NoteVisualOptions,
+    cookies_browser: Option<&str>,
+    auto_rename_unnamed: bool,
+    cancel: &Arc<AtomicBool>,
+    emit: &mut dyn FnMut(AiNoteStreamEvent),
+) -> AppResult<SessionNoteRow> {
     let config = load_config(data_dir)?;
     let profile = resolve_profile(&config, profile_id)?;
     validate_profile(&profile)?;
@@ -438,7 +469,8 @@ pub fn generate_session_note(
         source_last_seq: session.last_seq,
     })?;
 
-    if config.auto_rename_unnamed
+    if auto_rename_unnamed
+        && config.auto_rename_unnamed
         && (session.title.trim().is_empty() || session.title.trim() == "未命名会话")
         && !parsed.title.trim().is_empty()
     {

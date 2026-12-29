@@ -439,8 +439,8 @@ describe("session store synchronization", () => {
     const pending = session.pauseSession();
     const req = transport.pauseSessionRequests[0];
     transport.subscriptionAck = makeSubscriptionAck({
-      state: "idle",
-      active: null,
+      state: "loading",
+      active: makeActive({ session_id: "sess-2", state: "loading" }),
       last_seq: "5",
     });
     transport.snapshotQueue.push(
@@ -459,7 +459,7 @@ describe("session store synchronization", () => {
     await pending;
 
     expect(session.sessionId).toBe("sess-2");
-    expect(session.state).toBe("idle");
+    expect(session.state).toBe("loading");
   });
 
   it("attaches cleanly to a newly started loading session before SQLite row exists and ingests live events from seq 1", async () => {

@@ -556,6 +556,7 @@ function disarmExportFocusIfNoDialog(): void {
 }
 
 async function exportLive(format: ExportFormat): Promise<void> {
+  if (session.snapshotSyncPending || session.retryingSave) return;
   exportFocusCandidate = exportButtonEl.value;
   overwriteOpenedFromExport = false;
   showExportMenu.value = false;
@@ -569,6 +570,7 @@ async function exportLive(format: ExportFormat): Promise<void> {
     await session.exportSession(id, format, {
       title: session.session?.title ?? null,
       expectedLastSeq: session.lastAppliedSeq,
+      followLiveSeq: true,
     });
   } catch (e) {
     app.pushToast(`导出失败：${toAppError(e).message}`, "error");
@@ -982,11 +984,35 @@ function dismissConflict(): void {
       </div>
     </div>
 
+    <div
+      v-if="session.unsavedCount === 0 && session.snapshotSyncPending"
+      class="banner banner-warn snapshot-sync-bar"
+      role="status"
+    >
+      <div>
+        <strong>转写文字已保存，等待同步最新内容</strong>
+        <p class="field-hint">
+          {{ session.retrySaveNotice ?? "界面尚未同步最新文字，请刷新后再导出。" }}
+        </p>
+      </div>
+      <div class="unsaved-actions">
+        <button
+          class="btn btn-primary btn-small"
+          type="button"
+          :disabled="session.syncing"
+          @click="refreshSaveStatus"
+        >
+          {{ session.syncing ? "正在刷新…" : "刷新状态" }}
+        </button>
+      </div>
+    </div>
+
     <!-- Direct Bridge: Stop -> One-click AI Organize -->
     <div
       v-if="
         session.state === 'idle' &&
         session.unsavedCount === 0 &&
+        !session.snapshotSyncPending &&
         session.stoppedSummary &&
         session.stoppedSummary.saved_count > 0 &&
         (session.stoppedSummary.unsaved_count ?? 0) === 0
@@ -1063,7 +1089,7 @@ function dismissConflict(): void {
             ref="exportButtonEl"
             class="btn btn-ghost btn-small"
             type="button"
-            :disabled="exportingFormat !== null"
+            :disabled="exportingFormat !== null || session.retryingSave || session.snapshotSyncPending"
             :aria-expanded="showExportMenu"
             @click="showExportMenu = !showExportMenu"
           >
