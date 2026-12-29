@@ -8,6 +8,7 @@ pub mod media;
 pub mod paths;
 pub mod probe;
 pub mod state;
+pub mod updater;
 pub mod video;
 
 use std::path::Component;
@@ -345,6 +346,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .register_uri_scheme_protocol("localscribe-asset", |ctx, request| {
             let app = ctx.app_handle();
             let Some(state) = app.try_state::<Arc<AppState>>() else {
@@ -504,6 +506,8 @@ pub fn run() {
             commands::cancel_video_import,
             commands::capture_video_frame,
             commands::generate_note_image,
+            updater::check_update,
+            updater::download_and_install_update,
         ])
         .build(tauri::generate_context!())
         .expect("error while building localscribe desktop")

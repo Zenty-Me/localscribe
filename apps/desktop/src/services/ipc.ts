@@ -65,6 +65,19 @@ import type {
   WireEvent,
 } from "@/types/protocol";
 
+export interface UpdateInfo {
+  current_version: string;
+  version: string;
+  body: string | null;
+  date: string | null;
+}
+
+export type UpdateProgressEvent =
+  | { event: "started"; content_length: number | null }
+  | { event: "progress"; downloaded: number; content_length: number | null }
+  | { event: "finished" }
+  | { event: "installing" };
+
 export interface IpcTransport {
   getBootstrap(): Promise<BootstrapPayload>;
   getStatus(): Promise<StatusPayload>;
@@ -117,6 +130,8 @@ export interface IpcTransport {
   cancelVideoImport(req: CancelVideoImportReq): Promise<void>;
   captureVideoFrame(req: CaptureVideoFrameReq): Promise<AssetCaptureResult>;
   generateNoteImage(req: GenerateNoteImageReq): Promise<AssetCaptureResult>;
+  checkUpdate(): Promise<UpdateInfo | null>;
+  downloadAndInstallUpdate(onProgress: (event: UpdateProgressEvent) => void): Promise<void>;
   confirmWindowClose(req?: ConfirmWindowCloseReq): Promise<void>;
   cancelWindowClose(req?: CancelWindowCloseReq): Promise<void>;
   releaseWindow(): Promise<boolean>;
@@ -399,6 +414,18 @@ class TauriIpcTransport implements IpcTransport {
 
   generateNoteImage(req: GenerateNoteImageReq): Promise<AssetCaptureResult> {
     return invoke<AssetCaptureResult>("generate_note_image", { req });
+  }
+
+  async checkUpdate(): Promise<UpdateInfo | null> {
+    const info = await invoke<UpdateInfo | null>("check_update");
+    return info ?? null;
+  }
+
+  async downloadAndInstallUpdate(
+    onProgress: (event: UpdateProgressEvent) => void,
+  ): Promise<void> {
+    const channel = new Channel<UpdateProgressEvent>(onProgress);
+    await invoke<void>("download_and_install_update", { onProgress: channel });
   }
 
   confirmWindowClose(req?: ConfirmWindowCloseReq): Promise<void> {

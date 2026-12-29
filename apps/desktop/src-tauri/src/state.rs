@@ -737,6 +737,69 @@ impl AppState {
         self.spawn_graceful_exit(Some(app_handle), Duration::ZERO, true);
     }
 
+    pub fn prepare_for_update(&self) -> AppResult<()> {
+        {
+            let _admission = self.admission.lock();
+            if self.closing_in_progress.load(Ordering::SeqCst)
+                || self.window_releasing.load(Ordering::SeqCst)
+            {
+                return Err(AppError::new(
+                    ErrorCode::InvalidState,
+                    Stage::Bootstrap,
+                    "应用正在退出或准备更新，请稍后再试",
+                ));
+            }
+            if !self.can_release_window(false) {
+                let message = if let Some(reason) = self.exit_block_reason() {
+                    format!("无法安装更新：{reason}，请等待完成后再试")
+                } else if let Ok(status) = self.controller.get_status() {
+                    if status.unsaved_count > 0 {
+                        format!(
+                            "当前有 {} 条未保存的转录，请先重试保存、导出或放弃后再更新",
+                            status.unsaved_count
+                        )
+                    } else if status.state != SessionState::Idle {
+                        "录音进行中，请先停止录音后再更新".to_string()
+                    } else {
+                        "当前有操作正在进行，请稍后再试".to_string()
+                    }
+                } else {
+                    "无法确认当前状态，请稍后再试".to_string()
+                };
+                return Err(AppError::new(
+                    ErrorCode::InvalidState,
+                    Stage::Bootstrap,
+                    message,
+                ));
+            }
+            self.closing_in_progress.store(true, Ordering::SeqCst);
+        }
+        let outcome = self.controller.shutdown_gracefully(SHUTDOWN_TIMEOUT_MS);
+        let ready = match (&outcome, self.controller.get_status()) {
+            (Ok(_), Ok(status)) => status.state == SessionState::Idle && status.unsaved_count == 0,
+            _ => false,
+        };
+        if ready {
+            self.allow_exit.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
+        self.cancel_update_exit();
+        match outcome {
+            Err(err) => Err(err),
+            Ok(_) => Err(AppError::new(
+                ErrorCode::InvalidState,
+                Stage::Bootstrap,
+                "无法确认未保存状态或后台任务已结束，已取消更新",
+            )),
+        }
+    }
+
+    pub fn cancel_update_exit(&self) {
+        let _admission = self.admission.lock();
+        self.allow_exit.store(false, Ordering::SeqCst);
+        self.closing_in_progress.store(false, Ordering::SeqCst);
+    }
+
     /// Reserve shutdown while the caller already holds the admission lock.
     pub fn reserve_agent_quit_locked(&self) -> AppResult<()> {
         if self.closing_in_progress.load(Ordering::SeqCst) {
@@ -1000,6 +1063,46 @@ mod tests {
         assert!(!state.can_release_window(false));
         state.closing_in_progress.store(false, Ordering::SeqCst);
         assert!(state.can_release_window(false));
+    }
+
+    #[test]
+    fn prepare_for_update_rejects_background_jobs_and_resets_on_failure() {
+        let (_temp, state) = test_state();
+
+        state.prepare_for_update().expect("prepare idle");
+        assert!(state.allow_exit.load(Ordering::SeqCst));
+        assert!(state.closing_in_progress.load(Ordering::SeqCst));
+
+        state.cancel_update_exit();
+        assert!(!state.allow_exit.load(Ordering::SeqCst));
+        assert!(!state.closing_in_progress.load(Ordering::SeqCst));
+
+        state.in_flight_ops.store(1, Ordering::SeqCst);
+        let err = state.prepare_for_update().expect_err("in-flight ops block update");
+        assert!(err.message.contains("无法安装更新"));
+        assert!(!state.allow_exit.load(Ordering::SeqCst));
+        assert!(!state.closing_in_progress.load(Ordering::SeqCst));
+        state.in_flight_ops.store(0, Ordering::SeqCst);
+
+        state.active_ai_jobs.lock().insert(
+            "ai-1".to_string(),
+            JobRecord {
+                job_id: "ai-1".to_string(),
+                source: "gui".to_string(),
+                session_id: None,
+                cancel: Arc::new(AtomicBool::new(false)),
+            },
+        );
+        let err = state.prepare_for_update().expect_err("active jobs block update");
+        assert!(err.message.contains("AI 整理任务正在运行"));
+        assert!(!state.closing_in_progress.load(Ordering::SeqCst));
+        state.active_ai_jobs.lock().clear();
+
+        state.closing_in_progress.store(true, Ordering::SeqCst);
+        assert!(state.prepare_for_update().is_err());
+        state.closing_in_progress.store(false, Ordering::SeqCst);
+        assert!(state.prepare_for_update().is_ok());
+        state.cancel_update_exit();
     }
 
     #[test]

@@ -15,7 +15,7 @@ import type {
 } from "@/types/protocol";
 
 export type ViewId = "live" | "history" | "models" | "diagnostics" | "settings";
-export type SettingsTab = "ai" | "models" | "diagnostics";
+export type SettingsTab = "ai" | "models" | "diagnostics" | "update";
 export type ToastKind = "info" | "success" | "warning" | "error";
 
 export interface PendingOrganizeTarget {

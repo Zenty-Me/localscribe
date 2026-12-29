@@ -5,6 +5,7 @@ import type { SettingsTab } from "@/stores/app";
 import { useAiStore } from "@/stores/ai";
 import ModelsView from "@/views/ModelsView.vue";
 import DiagnosticsView from "@/views/DiagnosticsView.vue";
+import UpdateView from "@/views/UpdateView.vue";
 import { summarizeError } from "@/services/errors";
 
 const app = useAppStore();
@@ -17,6 +18,7 @@ const TABS: ReadonlyArray<{ id: SettingsTab; label: string }> = [
   { id: "ai", label: "AI 整理模型" },
   { id: "models", label: "语音识别模型" },
   { id: "diagnostics", label: "引擎与偏好" },
+  { id: "update", label: "软件更新" },
 ];
 
 async function retryLoad(): Promise<void> {
@@ -128,8 +130,12 @@ onMounted(() => {
       <ModelsView />
     </div>
 
-    <div v-else class="settings-subview">
+    <div v-else-if="app.settingsTab === 'diagnostics'" class="settings-subview">
       <DiagnosticsView />
+    </div>
+
+    <div v-else class="settings-subview">
+      <UpdateView />
     </div>
   </section>
 </template>

@@ -27,9 +27,21 @@
       "csp": "default-src 'self'; img-src 'self' data: blob: asset: localscribe-asset: http://localscribe-asset.localhost https://localscribe-asset.localhost; style-src 'self' 'unsafe-inline'; font-src 'self' data:; script-src 'self'"
     }
   },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEEwM0NDNzEyQUQzRUJEMUEKUldRYXZUNnRFc2M4b05vMFFrN1hPVUpMV1hLYVpJdk8rLy8rSDBrUis4YlhsenpyYlY0WFN2RWwK",
+      "endpoints": [
+        "https://github.com/Zenty-Me/localscribe/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "quiet"
+      }
+    }
+  },
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "createUpdaterArtifacts": true,
     "resources": {
       "resources/native/win-x64/*": "native/win-x64/"
     },

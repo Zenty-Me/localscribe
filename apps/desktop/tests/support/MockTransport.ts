@@ -1,4 +1,4 @@
-import type { ExitFailedPayload, IpcTransport } from "@/services/ipc";
+import type { ExitFailedPayload, IpcTransport, UpdateInfo, UpdateProgressEvent } from "@/services/ipc";
 import type {
   AckRenderReq,
   AgentChangedPayload,
@@ -147,6 +147,13 @@ export class MockTransport implements IpcTransport {
   deleteNoteRequests: DeleteNoteReq[] = [];
   exportNoteImpl: ((req: ExportNoteReq) => Promise<ExportReceipt>) | null = null;
   exportNoteRequests: ExportNoteReq[] = [];
+  updateInfo: UpdateInfo | null = null;
+  checkUpdateImpl: (() => Promise<UpdateInfo | null>) | null = null;
+  checkUpdateCalls = 0;
+  downloadUpdateImpl:
+    | ((onProgress: (event: UpdateProgressEvent) => void) => Promise<void>)
+    | null = null;
+  downloadUpdateCalls = 0;
   confirmWindowCloseCalls = 0;
   confirmWindowCloseRequests: ConfirmWindowCloseReq[] = [];
   cancelWindowCloseRequests: CancelWindowCloseReq[] = [];
@@ -545,6 +552,19 @@ export class MockTransport implements IpcTransport {
       local_path: "ai_mock.png",
       caption: req.caption ?? "AI 配图",
     };
+  }
+
+  async checkUpdate(): Promise<UpdateInfo | null> {
+    this.checkUpdateCalls += 1;
+    if (this.checkUpdateImpl) return this.checkUpdateImpl();
+    return this.updateInfo;
+  }
+
+  async downloadAndInstallUpdate(
+    onProgress: (event: UpdateProgressEvent) => void,
+  ): Promise<void> {
+    this.downloadUpdateCalls += 1;
+    if (this.downloadUpdateImpl) return this.downloadUpdateImpl(onProgress);
   }
 
   async confirmWindowClose(req?: ConfirmWindowCloseReq): Promise<void> {
